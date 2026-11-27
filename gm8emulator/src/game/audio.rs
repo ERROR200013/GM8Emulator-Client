@@ -1,6 +1,7 @@
 mod mixer;
 mod mp3;
 
+use crate::game::{VideoCaptureConfig, VideoFormat};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -8,7 +9,7 @@ use std::{
     process::{self, Child, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, SyncSender},
         Arc,
     },
 };
@@ -48,7 +49,7 @@ pub struct SoundParams {
 
 pub struct AudioManager {
     mixer: Option<Mixer>,
-    sample_sender: Option<Sender<Sample>>,
+    sample_sender: Option<SyncSender<Sample>>,
     mixer_handle: MixerHandle,
     mixer_channel_count: ChannelCount,
     mixer_sample_rate: SampleRate,
@@ -57,6 +58,7 @@ pub struct AudioManager {
     end_times: HashMap<i32, Option<u128>>,
     multimedia_end: Option<(i32, Option<u128>)>,
     audio_recorder: Option<Child>,
+    capture_sample_rem: u32,
 }
 
 pub struct InterprocessSource {
@@ -90,21 +92,23 @@ impl Source for InterprocessSource {
 }
 
 impl AudioManager {
-    pub fn new(do_output: bool, capture_audio: bool) -> Self {
-        // TODO: not all these unwraps
-        let session = Session::new(Api::SoundIo).unwrap();
-        let device = session.default_output_device().unwrap();
+    pub fn new(
+        do_output: bool,
+        monitor_speakers: bool,
+        capture_cfg: Option<&VideoCaptureConfig>,
+    ) -> Result<Self, String> {
+        let session = Session::new(Api::SoundIo).map_err(|e| format!("Audio session error: {:?}", e))?;
+        let device = session
+            .default_output_device()
+            .map_err(|e| format!("Audio output device error: {:?}", e))?;
         let sample_rate = device.sample_rate();
         let channel_count = device.channel_count();
         let global_volume = Arc::new(AtomicU32::from(1.0f32.to_bits()));
         let (mixer, mixer_handle) = Mixer::new(sample_rate, channel_count, global_volume.clone());
-        let (sample_sender, sample_receiver) = mpsc::channel();
 
-        let interprocess_source = InterprocessSource::new(sample_receiver, channel_count, sample_rate);
-
-        let audio_recorder = capture_audio.then(|| {
-            process::Command::new("ffmpeg")
-                .arg("-y")
+        if let Some(cfg) = capture_cfg {
+            let mut cmd = process::Command::new(&cfg.ffmpeg_bin);
+            cmd.arg("-y")
                 .arg("-f")
                 .arg("f32le")
                 .arg("-ar")
@@ -112,25 +116,49 @@ impl AudioManager {
                 .arg("-ac")
                 .arg(channel_count.to_string())
                 .arg("-i")
-                .arg("-")
-                .arg("capture.flac")
+                .arg("-");
+            match cfg.format {
+                VideoFormat::Mkv => {
+                    cmd.arg("-c:a").arg("flac");
+                },
+                VideoFormat::Mp4 => {
+                    cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
+                },
+            }
+            cmd.arg(&cfg.temp_audio_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("Failed to open FFmpeg stdin")
-        });
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let audio_recorder = cmd.spawn().map_err(|e| {
+                format!(
+                    "Failed to start FFmpeg audio encoder ({}): {}",
+                    cfg.ffmpeg_bin.display(),
+                    e
+                )
+            })?;
 
-        if capture_audio {
-            std::thread::spawn(move || {
-                let stream = session.open_output_stream(device).unwrap();
+            let sample_sender = if do_output && monitor_speakers {
+                let cap = ((u32::from(sample_rate) as usize) * usize::from(u16::from(channel_count)).max(1)) / 2;
+                let (tx, rx) = mpsc::sync_channel(cap.max(1024));
+                let interprocess_source = InterprocessSource::new(rx, channel_count, sample_rate);
+                std::thread::spawn(move || {
+                    if let Ok(stream) = session.open_output_stream(device) {
+                        let _ = stream.play(interprocess_source);
+                    }
+                });
+                Some(tx)
+            } else {
+                None
+            };
 
-                stream.play(interprocess_source).unwrap();
-            });
-
-            return Self {
+            Ok(Self {
                 mixer: Some(mixer),
-                sample_sender: Some(sample_sender),
+                sample_sender,
                 mixer_handle,
                 mixer_channel_count: channel_count,
                 mixer_sample_rate: sample_rate,
@@ -138,16 +166,17 @@ impl AudioManager {
                 global_volume,
                 end_times: HashMap::new(),
                 multimedia_end: None,
-                audio_recorder: audio_recorder,
-            };
+                audio_recorder: Some(audio_recorder),
+                capture_sample_rem: 0,
+            })
         } else {
             std::thread::spawn(move || {
-                let stream = session.open_output_stream(device).unwrap();
-
-                stream.play(mixer).unwrap();
+                if let Ok(stream) = session.open_output_stream(device) {
+                    let _ = stream.play(mixer);
+                }
             });
 
-            Self {
+            Ok(Self {
                 mixer: None,
                 sample_sender: None,
                 mixer_handle,
@@ -157,37 +186,54 @@ impl AudioManager {
                 global_volume,
                 end_times: HashMap::new(),
                 multimedia_end: None,
-                audio_recorder: audio_recorder,
-            }
+                audio_recorder: None,
+                capture_sample_rem: 0,
+            })
         }
     }
 
     pub fn capture_audio(&mut self) {
         if let Some(mixer) = &mut self.mixer {
-            // samplerate / framerate * channels
-            const AUDIO_SAMPLES_PER_FRAME: usize = 48000 / 50 * 2;
-            let mut audio_output: [Sample; AUDIO_SAMPLES_PER_FRAME] = [0.0; AUDIO_SAMPLES_PER_FRAME];
+            let sr = u32::from(self.mixer_sample_rate);
+            let ch = usize::from(u16::from(self.mixer_channel_count)).max(1);
+            let num = sr + self.capture_sample_rem;
+            let frames = (num / 50) as usize;
+            self.capture_sample_rem = num % 50;
+            let mut audio_output: Vec<Sample> = vec![0.0; frames * ch];
 
-            let stdin = self.audio_recorder.as_mut().unwrap().stdin.as_mut().expect("Failed to open stdin");
             mixer.write_samples(&mut audio_output);
-
-            unsafe {
-                let samples = std::slice::from_raw_parts(audio_output.as_ptr() as *const u8, audio_output.len() * 4);
-                stdin.write_all(samples).unwrap();
+            if let Some(stdin) = self.audio_recorder.as_mut().and_then(|c| c.stdin.as_mut()) {
+                let samples =
+                    unsafe { std::slice::from_raw_parts(audio_output.as_ptr() as *const u8, audio_output.len() * 4) };
+                let _ = stdin.write_all(samples);
             }
 
-            if let Some(sample_sender) = &self.sample_sender {
-                audio_output.iter().for_each(|s| {
-                    sample_sender.send(*s).unwrap();
-                })
+            if self.do_output {
+                if let Some(sample_sender) = &self.sample_sender {
+                    for &s in &audio_output {
+                        let _ = sample_sender.try_send(s);
+                    }
+                }
             }
         }
     }
 
     pub fn stop_audio_capture(&mut self) {
-        if let Some(recorder) = self.audio_recorder.take() {
-            recorder.wait_with_output().expect("audio recorder should close");
+        if let Some(mut recorder) = self.audio_recorder.take() {
+            drop(recorder.stdin.take());
+            let _ = recorder.wait_with_output();
         }
+    }
+
+    pub fn set_output_enabled(&mut self, enabled: bool) {
+        self.do_output = enabled;
+        if !enabled {
+            let _ = self.mixer_handle.stop_all();
+        }
+    }
+
+    pub fn output_enabled(&self) -> bool {
+        self.do_output
     }
 
     pub fn add_mp3(&mut self, file: Box<[u8]>, sound_id: i32) -> Option<Mp3Handle> {

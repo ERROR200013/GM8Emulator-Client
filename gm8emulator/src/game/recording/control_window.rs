@@ -1,8 +1,10 @@
 use crate::{
+    client_settings::tr,
     game::{
         recording::{
             keybinds::Binding,
-            window::{EmulatorContext, Window},
+            overlay::{find_primary_player_position_cfg, TrajectoryPoint},
+            window::{EmulatorContext, FrameStepperRequest, Window},
             InputMode, KeyState,
         },
         replay::{self, Frame, FrameRng},
@@ -18,6 +20,9 @@ pub struct ControlWindow {
     rerecord_text: String,
     rng_select: RNGSelect,
     seed_base: (i32, i32, i32),
+    playing_tas: bool,
+    playback_accum: f64,
+    last_tick: std::time::Instant,
 }
 
 impl Window for ControlWindow {
@@ -26,7 +31,9 @@ impl Window for ControlWindow {
     }
 
     fn show_window(&mut self, info: &mut EmulatorContext) {
-        info.frame.window(self.name()).position([8.0, 8.0], imgui::Condition::FirstUseEver).build(|| {
+        let lang = info.client_settings.language;
+        let win_title = format!("{}###Control", tr(lang, "Control", "Управление"));
+        info.frame.window(win_title).position([8.0, 8.0], imgui::Condition::FirstUseEver).build(|| {
             self.update_texts(info);
 
             let run_until_frame = if let Some(frame) = *info.run_until_frame {
@@ -42,16 +49,132 @@ impl Window for ControlWindow {
 
             let content_width = info.frame.content_region_avail()[0];
 
-            if (info.frame.button_with_size("Advance", [content_width, 20.0])
+            let adv_lbl = format!("{}###Advance", tr(lang, "Advance", "След. кадр"));
+            if (info.frame.button_with_size(&adv_lbl, [content_width, 20.0])
                 || info.keybind_pressed(Binding::Advance)
                 || run_until_frame
               ) && *info.game_running
                 && info.err_string.is_none()
             {
-                self.advance_frame(info);
+                self.playing_tas = false;
+                info.game.audio.set_output_enabled(false);
+                self.advance_frame_internal(info, false);
             }
 
-            if (info.frame.button_with_size("Quick Save", [content_width, 20.0])
+            let has_future_frames = info.config.current_frame < info.replay.frame_count();
+            let play_label = if self.playing_tas {
+                format!("{}###PlayPauseTAS", tr(lang, "Pause TAS", "Пауза TAS"))
+            } else {
+                format!("{}###PlayPauseTAS", tr(lang, "Play TAS", "Играть TAS"))
+            };
+            let play_btn_col = if self.playing_tas {
+                [0.24, 0.56, 0.34, 1.0]
+            } else if has_future_frames {
+                [0.20, 0.42, 0.68, 1.0]
+            } else {
+                [0.22, 0.24, 0.28, 0.7]
+            };
+            let col_tok = info.frame.push_style_color(imgui::StyleColor::Button, play_btn_col);
+            if info.frame.button_with_size(&play_label, [content_width, 20.0]) {
+                if self.playing_tas {
+                    self.playing_tas = false;
+                    self.playback_accum = 0.0;
+                    info.game.audio.set_output_enabled(false);
+                } else if has_future_frames && *info.game_running && info.err_string.is_none() {
+                    *info.run_until_frame = None;
+                    self.playing_tas = true;
+                    self.playback_accum = 0.0;
+                    self.last_tick = std::time::Instant::now();
+                }
+            }
+            col_tok.end();
+
+            let half_w = ((content_width - 4.0) * 0.5).floor();
+            let back_lbl = format!("< -1 ({})###StepBackBtn", info.keybindings.binding_display(Binding::StepBackward));
+            let fwd_lbl = format!("+1 > ({})###StepFwdBtn", info.keybindings.binding_display(Binding::StepForward));
+            if (info.frame.button_with_size(&back_lbl, [half_w, 20.0]) || info.keybind_pressed(Binding::StepBackward))
+                && info.config.current_frame > 0
+                && *info.startup_successful
+                && info.err_string.is_none()
+            {
+                self.playing_tas = false;
+                self.playback_accum = 0.0;
+                *info.run_until_frame = None;
+                info.game.audio.set_output_enabled(false);
+                *info.frame_stepper_req = FrameStepperRequest::Backward;
+            }
+            info.frame.same_line();
+            if (info.frame.button_with_size(&fwd_lbl, [content_width - half_w - 4.0, 20.0])
+                || info.keybind_pressed(Binding::StepForward))
+                && *info.game_running
+                && info.err_string.is_none()
+            {
+                self.playing_tas = false;
+                self.playback_accum = 0.0;
+                *info.run_until_frame = None;
+                info.game.audio.set_output_enabled(false);
+                if info.config.current_frame < info.replay.frame_count() {
+                    *info.frame_stepper_req = FrameStepperRequest::Forward;
+                } else {
+                    self.advance_frame_internal(info, false);
+                }
+            }
+
+            if info.frame.is_key_pressed(imgui::Key::Escape) && self.playing_tas {
+                self.playing_tas = false;
+                self.playback_accum = 0.0;
+                info.game.audio.set_output_enabled(false);
+            }
+
+            if self.playing_tas {
+                if !*info.game_running
+                    || info.err_string.is_some()
+                    || info.config.current_frame >= info.replay.frame_count()
+                {
+                    self.playing_tas = false;
+                    self.playback_accum = 0.0;
+                    info.game.audio.set_output_enabled(false);
+                } else {
+                    let now = std::time::Instant::now();
+                    let dt = (now - self.last_tick).as_secs_f64().min(0.25);
+                    self.last_tick = now;
+                    self.playback_accum += dt;
+
+                    let eff_fps = info.replay_settings.effective_playback_fps(info.game.room.speed);
+                    let step_dt = 1.0 / f64::from(eff_fps);
+                    info.game.audio.set_output_enabled(true);
+                    let mut steps = 0usize;
+                    while self.playback_accum >= step_dt
+                        && steps < 8
+                        && *info.game_running
+                        && info.err_string.is_none()
+                        && info.config.current_frame < info.replay.frame_count()
+                    {
+                        self.playback_accum -= step_dt;
+                        self.advance_frame_internal(info, true);
+                        steps += 1;
+                    }
+                    if steps >= 8 {
+                        self.playback_accum = 0.0;
+                    }
+
+                    if info.config.current_frame >= info.replay.frame_count()
+                        || !*info.game_running
+                        || info.err_string.is_some()
+                    {
+                        self.playing_tas = false;
+                        self.playback_accum = 0.0;
+                        info.game.audio.set_output_enabled(false);
+                        if info.config.current_frame >= info.replay.frame_count() && info.config.is_read_only {
+                            info.config.is_read_only = false;
+                            info.config.save();
+                        }
+                    }
+                }
+            }
+
+            let qs_lbl = format!("{}###QuickSave", tr(lang, "Quick Save", "Быстрое сохр."));
+            if (info.frame.button_with_size(&qs_lbl, [content_width, 20.0])
                 || info.keybind_pressed(Binding::Quicksave)
               ) && *info.game_running
                 && info.err_string.is_none()
@@ -59,15 +182,20 @@ impl Window for ControlWindow {
                 info.savestate_save(info.config.quicksave_slot);
             }
 
-            if info.frame.button_with_size("Load Quicksave", [content_width, 20.0])
+            let ql_lbl = format!("{}###LoadQuicksave", tr(lang, "Load Quicksave", "Загрузить сохр."));
+            if info.frame.button_with_size(&ql_lbl, [content_width, 20.0])
                 || info.keybind_pressed(Binding::Quickload)
             {
+                self.playing_tas = false;
+                self.playback_accum = 0.0;
+                info.game.audio.set_output_enabled(false);
                 if *info.startup_successful {
                     info.savestate_load(info.config.quicksave_slot);
                 }
             }
 
-            if info.frame.button_with_size("Export to .gmtas", [content_width, 20.0])
+            let exp_lbl = format!("{}###ExportGmtas", tr(lang, "Export to .gmtas", "Экспорт в .gmtas"));
+            if info.frame.button_with_size(&exp_lbl, [content_width, 20.0])
                 || info.keybind_pressed(Binding::ExportGmtas)
             {
                 let mut filepath = info.project_path.clone();
@@ -87,11 +215,12 @@ impl Window for ControlWindow {
             }
 
             let frame_text = match info.config.is_read_only {
-                true => format!("Frame: {}/{}", info.config.current_frame, info.replay.frame_count()),
-                false => format!("Frame: {}", info.config.current_frame),
+                true => format!("{}: {}/{}", tr(lang, "Frame", "Кадр"), info.config.current_frame, info.replay.frame_count()),
+                false => format!("{}: {}", tr(lang, "Frame", "Кадр"), info.config.current_frame),
             };
             info.frame.text(&frame_text);
 
+            let seed_y = info.frame.cursor_pos()[1];
             if info.new_rand.is_some() {
                 info.frame.text_colored([1.0, 0.5, 0.5, 1.0], &self.seed_text);
             } else {
@@ -101,10 +230,10 @@ impl Window for ControlWindow {
             info.frame.text(&info.fps_text);
 
             let keyboard_label = match info.config.full_keyboard {
-                true => "Simple Keyboard###KeyboardLayout",
-                false => "Full Keyboard###KeyboardLayout",
+                true => format!("{}###KeyboardLayout", tr(lang, "Simple Keyboard", "Простая клавиатура")),
+                false => format!("{}###KeyboardLayout", tr(lang, "Full Keyboard", "Полная клавиатура")),
             };
-            if info.frame.button_with_size(keyboard_label, [content_width, 20.0])
+            if info.frame.button_with_size(&keyboard_label, [content_width, 20.0])
                 || info.keybind_pressed(Binding::ToggleKeyboard)
             {
                 info.config.full_keyboard = !info.config.full_keyboard;
@@ -112,10 +241,10 @@ impl Window for ControlWindow {
             }
 
             let input_label = match info.config.input_mode {
-                InputMode::Direct => "Switch to mouse input###InputMethod",
-                InputMode::Mouse => "Switch to direct input###InputMethod",
+                InputMode::Direct => format!("{}###InputMethod", tr(lang, "Switch to mouse input", "Перекл. на ввод мышью")),
+                InputMode::Mouse => format!("{}###InputMethod", tr(lang, "Switch to direct input", "Перекл. на прямой ввод")),
             };
-            if info.frame.button_with_size(input_label, [content_width, 20.0])
+            if info.frame.button_with_size(&input_label, [content_width, 20.0])
                 || info.keybind_pressed(Binding::ToggleDirect)
             {
                 info.config.input_mode = match info.config.input_mode {
@@ -125,10 +254,10 @@ impl Window for ControlWindow {
             }
 
             let read_only_label = match info.config.is_read_only {
-                true => "Switch to Read/Write###IsReadOnly",
-                false => "Switch to Read-only###IsReadOnly",
+                true => format!("{}###IsReadOnly", tr(lang, "Switch to Read/Write", "Вкл. запись (Read/Write)")),
+                false => format!("{}###IsReadOnly", tr(lang, "Switch to Read-only", "Режим чтения (Read-only)")),
             };
-            if info.frame.button_with_size(read_only_label, [content_width, 20.0])
+            if info.frame.button_with_size(&read_only_label, [content_width, 20.0])
                 || info.keybind_pressed(Binding::ToggleReadOnly)
             {
                 info.config.is_read_only = !info.config.is_read_only;
@@ -136,15 +265,15 @@ impl Window for ControlWindow {
             }
 
             let mouse_set_label = match info.config.set_mouse_using_textbox {
-                true => "Set Mouse: textbox###mouse_set_label",
-                false => "Set Mouse: clicking###mouse_set_label",
+                true => format!("{}###mouse_set_label", tr(lang, "Set Mouse: textbox", "Мышь: ввод цифр")),
+                false => format!("{}###mouse_set_label", tr(lang, "Set Mouse: clicking", "Мышь: клик")),
             };
-            if info.frame.button_with_size(mouse_set_label, [content_width, 20.0]) {
+            if info.frame.button_with_size(&mouse_set_label, [content_width, 20.0]) {
                 info.config.set_mouse_using_textbox = !info.config.set_mouse_using_textbox;
                 info.config.save();
             }
 
-            if info.frame.button_with_size_and_pos(">", Vec2(18.0, 18.0), Vec2(content_width - 18.0, 138.0))
+            if info.frame.button_with_size_and_pos(">", Vec2(18.0, 18.0), Vec2(content_width - 18.0, seed_y))
                 || info.keybind_pressed(Binding::NextRand)
             {
                 if let Some(rand) = &mut info.new_rand {
@@ -165,18 +294,19 @@ impl Window for ControlWindow {
     }
 
     fn show_context_menu(&mut self, info: &mut EmulatorContext) -> bool {
+        let lang = info.client_settings.language;
         let current_increment = if let Some(FrameRng::Increment(amount)) = info.new_rand { *amount } else { 0 };
-        *info.new_rand = if info.new_rand.is_some() && info.frame.menu_item("Reset") {
+        *info.new_rand = if info.new_rand.is_some() && info.frame.menu_item(tr(lang, "Reset", "Сбросить")) {
             None
-        } else if info.frame.menu_item("+1 RNG call") {
+        } else if info.frame.menu_item(tr(lang, "+1 RNG call", "+1 сдвиг RNG")) {
             Some(FrameRng::Increment(current_increment + 1))
-        } else if info.frame.menu_item("+5 RNG calls") {
+        } else if info.frame.menu_item(tr(lang, "+5 RNG calls", "+5 сдвигов RNG")) {
             Some(FrameRng::Increment(current_increment + 5))
-        } else if info.frame.menu_item("+10 RNG calls") {
+        } else if info.frame.menu_item(tr(lang, "+10 RNG calls", "+10 сдвигов RNG")) {
             Some(FrameRng::Increment(current_increment + 10))
-        } else if info.frame.menu_item("+50 RNG calls") {
+        } else if info.frame.menu_item(tr(lang, "+50 RNG calls", "+50 сдвигов RNG")) {
             Some(FrameRng::Increment(current_increment + 50))
-        } else if info.frame.menu_item("Pick RNG") {
+        } else if info.frame.menu_item(tr(lang, "Pick RNG", "Выбрать RNG")) {
             info.request_modal(&mut self.rng_select);
             return false;
         } else {
@@ -205,11 +335,15 @@ impl ControlWindow {
             seed_text: format!("Seed: {}", 0),
             rng_select: RNGSelect::new("Pick RNG"),
             seed_base: (0, 0, 0), // Stores (base_seed, cycles, result_seed) to not have to re-calculate that every frame
+            playing_tas: false,
+            playback_accum: 0.0,
+            last_tick: std::time::Instant::now(),
         }
     }
 
     fn update_texts(&mut self, info: &mut EmulatorContext) {
-        self.rerecord_text = format!("Re-Records: {}", info.config.rerecords);
+        let lang = info.client_settings.language;
+        self.rerecord_text = format!("{}: {}", tr(lang, "Re-Records", "Перезаписи"), info.config.rerecords);
         if let Some(rand) = info.new_rand {
             self.seed_text = match *rand {
                 FrameRng::Increment(amount) => {
@@ -220,50 +354,54 @@ impl ControlWindow {
                         }
                         self.seed_base = (info.game.rand.seed(), amount, rng.seed());
                     }
-                    format!("Seed: +{} ({})", self.seed_base.1, self.seed_base.2)
+                    format!("{}: +{} ({})", tr(lang, "Seed", "Сид"), self.seed_base.1, self.seed_base.2)
                 },
                 FrameRng::Override(new_seed) => {
                     if new_seed == info.game.rand.seed() {
                         *info.new_rand = None; // Unset new seed if the game's seed is already set to it
                     }
-                    format!("Seed: {}", new_seed)
+                    format!("{}: {}", tr(lang, "Seed", "Сид"), new_seed)
                 },
             }
         } else {
-            self.seed_text = format!("Seed: {}", info.game.rand.seed());
+            self.seed_text = format!("{}: {}", tr(lang, "Seed", "Сид"), info.game.rand.seed());
         }
     }
 
+    #[allow(dead_code)]
     fn advance_frame(&mut self, info: &mut EmulatorContext) {
+        self.advance_frame_internal(info, false);
+    }
+
+    fn advance_frame_internal(&mut self, info: &mut EmulatorContext, force_replay_existing: bool) {
         info.game.input.mouse_step();
 
+        let consume_events = (info.config.is_read_only || force_replay_existing)
+            && info.replay.get_frame(info.config.current_frame).is_some();
         let frame: &mut Frame;
         let mut current_frame: Frame;
 
-        if info.config.is_read_only && matches!(info.replay.get_frame(info.config.current_frame), Some(_)) {
+        if consume_events {
             current_frame = info.replay.get_frame(info.config.current_frame).unwrap().clone();
             frame = &mut current_frame;
         } else {
             if info.config.is_read_only {
-                // We're advancing at the end of the current replay while in read-only mode, possible options:
-                // don't advance
-                // switch to read/write
-                // => add onto it but stay in read-only
-                // TODO: make that a setting -- Probably the best option but for now I'll go with adding onto it
-                // TODO: pause the playback once it reached the end in read-only mode whenever a real-time mode has been implemented.
+                // Playback reached the end in Read-Only mode: automatically switch to Read/Write
+                // so continuing TAS creation records events and new inputs without panicking.
+                info.config.is_read_only = false;
+                info.config.save();
+            }
 
-                // Assert to make sure we're actually at the end of the replay.
-                // Should always be true unless replay.get_frame() returned None in the middle of the replay
-                //  or we're somehow in a state where the current frame is outside the bounds of the replay.
-                // In both cases something is very much wrong.
-                assert_eq!(info.config.current_frame, info.replay.frame_count());
-                // info.config.is_read_only = false;
-                // info.config.save();
+            if info.config.current_frame > info.replay.frame_count() {
+                info.config.current_frame = info.replay.frame_count();
             }
 
             // if we write a new frame in the middle of the recording, truncate all following frames
             if info.replay.frame_count() > info.config.current_frame {
                 info.replay.truncate_frames(info.config.current_frame);
+                info.record_history.truncate_after(info.config.current_frame);
+                info.config.rerecords += 1;
+                info.config.save();
             }
 
             let new_frame = info.replay.new_frame();
@@ -282,16 +420,64 @@ impl ControlWindow {
             frame = new_frame;
         }
 
-        info.game.set_input_from_frame(frame);
+        let prev_frame = info.config.current_frame;
+        if info.record_trajectory.len() <= prev_frame {
+            info.record_trajectory.resize(prev_frame + 1, None);
+        }
+        if info.record_trajectory[prev_frame].is_none() {
+            if let Some((room_id, x, y)) = find_primary_player_position_cfg(
+                info.game,
+                info.object_classifier,
+                info.record_settings.player_object_override,
+                &info.record_settings.object_overrides,
+                info.record_settings.revision,
+                2,
+            ) {
+                info.record_trajectory[prev_frame] = Some(TrajectoryPoint {
+                    room_id,
+                    x,
+                    y,
+                    is_action_frame: false,
+                });
+            }
+        }
 
-        if let Some(error) = self.run_frame(info.game, info.renderer_state) {
+        info.game.set_input_from_frame(frame);
+        info.game.replay_consume_events = consume_events;
+        let step_err = self.run_frame(info.game, info.renderer_state);
+        info.game.replay_consume_events = false;
+
+        if let Some(error) = step_err {
             *info.err_string = Some(error);
             *info.game_running = false;
         }
 
         info.config.current_frame += 1;
 
-        if !info.config.is_read_only {
+        if info.record_trajectory.len() <= info.config.current_frame {
+            info.record_trajectory.resize(info.config.current_frame + 1, None);
+        }
+        if let Some((room_id, x, y)) = find_primary_player_position_cfg(
+            info.game,
+            info.object_classifier,
+            info.record_settings.player_object_override,
+            &info.record_settings.object_overrides,
+            info.record_settings.revision,
+            2,
+        ) {
+            let has_action = frame
+                .inputs
+                .iter()
+                .any(|inp| matches!(inp, replay::Input::KeyPress(_) | replay::Input::MousePress(_)));
+            info.record_trajectory[info.config.current_frame] = Some(TrajectoryPoint {
+                room_id,
+                x,
+                y,
+                is_action_frame: has_action,
+            });
+        }
+
+        if !consume_events {
             for ev in info.game.stored_events.iter() {
                 frame.events.push(ev.clone());
             }
@@ -299,14 +485,20 @@ impl ControlWindow {
         info.game.stored_events.clear();
         for (i, state) in info.keyboard_state.iter_mut().enumerate() {
             state.reset_to(info.game.input.keyboard_check_direct(i as u8));
+            if !matches!(state, KeyState::NeutralDoubleEveryFrame | KeyState::HeldDoubleEveryFrame) {
+                info.armed_special[i] = false;
+            }
         }
         for (i, state) in info.mouse_state.iter_mut().enumerate() {
             state.reset_to(info.game.input.mouse_check_button(i as i8 + 1));
+            if !matches!(state, KeyState::NeutralDoubleEveryFrame | KeyState::HeldDoubleEveryFrame) {
+                info.armed_mouse_special[i] = false;
+            }
         }
 
         // Fake frame limiter stuff (don't actually frame-limit in record mode)
         if let GameClock::SpoofedNanos(t) = &mut info.game.clock {
-            *t += 1_000_000_000 / info.game.room.speed as u128;
+            *t += 1_000_000_000 / info.game.room.speed.max(1) as u128;
         }
         if info.game.frame_counter == info.game.room.speed {
             info.game.fps = info.game.room.speed;
@@ -324,14 +516,8 @@ impl ControlWindow {
             info.config.ui_width.into(),
             info.config.ui_height.into(),
         );
-        info.game.renderer.clear_view(
-            if *info.clean_state {
-                crate::game::recording::CLEAR_COLOUR_GOOD
-            } else {
-                crate::game::recording::CLEAR_COLOUR_BAD
-            },
-            1.0,
-        );
+        let (_, clear_good, _, clear_bad) = info.client_settings.active_palette().studio_grid_colours();
+        info.game.renderer.clear_view(if *info.clean_state { clear_good } else { clear_bad }, 1.0);
         *info.renderer_state = info.game.renderer.state();
         info.game.renderer.set_state(info.ui_renderer_state);
         info.clear_context_menu();
@@ -339,6 +525,14 @@ impl ControlWindow {
         *info.new_mouse_pos = None;
 
         info.update_instance_reports();
+
+        let checkpoint_frame = info.config.current_frame;
+        let clean_state = *info.clean_state;
+        info.record_history.record_checkpoint(checkpoint_frame, || {
+            let mut rep = info.replay.clone();
+            rep.truncate_frames(checkpoint_frame);
+            crate::game::savestate::SaveState::from(info.game, rep, info.renderer_state.clone(), clean_state)
+        });
     }
 
     fn update_keyboard_state(&self, keyboard_state: &mut [KeyState; 256], frame: &mut Frame) {

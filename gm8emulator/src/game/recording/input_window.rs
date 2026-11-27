@@ -61,10 +61,21 @@ impl InputWindows {
 
     fn show_input_windows(&mut self, info: &mut EmulatorContext) {
         let config = &info.config;
+        let lang = info.client_settings.language;
         let frame = info.frame;
 
         frame
-            .window(if config.full_keyboard { "Keyboard###FullKeyboard" } else { "Keyboard###SimpleKeyboard" })
+            .window(if config.full_keyboard {
+                if lang == crate::client_settings::Language::Russian {
+                    "Клавиатура###FullKeyboard"
+                } else {
+                    "Keyboard###FullKeyboard"
+                }
+            } else if lang == crate::client_settings::Language::Russian {
+                "Клавиатура###SimpleKeyboard"
+            } else {
+                "Keyboard###SimpleKeyboard"
+            })
             .resizable(false)
             .scroll_bar(false)
             .scrollable(false)
@@ -76,7 +87,7 @@ impl InputWindows {
             });
 
         frame
-            .window("Mouse")
+            .window(crate::client_settings::tr(lang, "Mouse###Mouse", "Мышь###Mouse"))
             .position([2.0, 210.0], imgui::Condition::FirstUseEver)
             .size([300.0, 138.0], imgui::Condition::Always)
             .build(|| self.render_mouse_window(info));
@@ -93,6 +104,7 @@ impl InputWindows {
     fn render_keyboard_window(&mut self, info: &mut EmulatorContext) {
         let win_frame_height = info.win_frame_height;
         let win_padding = info.win_padding;
+        let dummy_col = crate::client_settings::VisualColors::to_colour(info.client_settings.visual_colors.btn_neutral);
         let frame = info.frame;
 
         if info.config.full_keyboard {
@@ -152,7 +164,7 @@ impl InputWindows {
             self.render_keyboard_button(info, "Pause", button_size, cur_x, cur_y, Key::Pause);
             cur_x = content_min.0;
             cur_y = (content_max.1 - (win_padding.1 * 2.0)).ceil() - (button_height * 5.0 + 4.0);
-            self.render_dummy_button(frame, "`", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "`", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, "1", button_size, cur_x, cur_y, Key::Alpha1);
             cur_x += button_width + 1.0;
@@ -176,7 +188,7 @@ impl InputWindows {
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, "-", button_size, cur_x, cur_y, Key::Minus);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "=", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "=", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
             self.render_keyboard_button(
                 info,
@@ -223,9 +235,9 @@ impl InputWindows {
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, "P", button_size, cur_x, cur_y, Key::P);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "[", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "[", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "]", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "]", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
             self.render_keyboard_button(
                 info,
@@ -270,11 +282,11 @@ impl InputWindows {
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, "L", button_size, cur_x, cur_y, Key::L);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, ";", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, ";", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "'", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "'", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "#", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "#", button_size, cur_x, cur_y, dummy_col);
             cur_x = content_min.0;
             cur_y += button_height + 1.0;
             self.render_keyboard_button(
@@ -286,7 +298,7 @@ impl InputWindows {
                 Key::LeftShift,
             );
             cur_x += button_width * 2.0 + 1.0;
-            self.render_dummy_button(frame, "\\", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "\\", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, "Z", button_size, cur_x, cur_y, Key::Z);
             cur_x += button_width + 1.0;
@@ -306,7 +318,7 @@ impl InputWindows {
             cur_x += button_width + 1.0;
             self.render_keyboard_button(info, ".", button_size, cur_x, cur_y, Key::Period);
             cur_x += button_width + 1.0;
-            self.render_dummy_button(frame, "/", button_size, cur_x, cur_y);
+            self.render_dummy_button(frame, "/", button_size, cur_x, cur_y, dummy_col);
             cur_x += button_width + 1.0;
             self.render_keyboard_button(
                 info,
@@ -431,6 +443,7 @@ impl InputWindows {
 
     /// Renders the mouse state menu into an imgui window
     fn render_mouse_window(&mut self, info: &mut EmulatorContext) {
+        let lang = info.client_settings.language;
         let frame = info.frame;
 
         frame.rect(
@@ -444,13 +457,21 @@ impl InputWindows {
         self.render_mouse_button(info, "Left", button_size, 4.0, 65.0, 0);
         self.render_mouse_button(info, "Middle", button_size, 48.0, 65.0, 2);
         self.render_mouse_button(info, "Right", button_size, 92.0, 65.0, 1);
-        if frame.button_with_size_and_pos("Set Mouse", Vec2(150.0, 20.0), Vec2(150.0, 50.0))
+        let set_mouse_lbl = format!("{}##btn_set_mouse", crate::client_settings::tr(lang, "Set Mouse", "Позиция мыши"));
+        if frame.button_with_size_and_pos(&set_mouse_lbl, Vec2(150.0, 20.0), Vec2(150.0, 50.0))
             || info.keybind_pressed(Binding::SetMouse)
         {
             if *info.game_running {
                 *info.setting_mouse_pos = true;
             } else {
-                *info.err_string = Some("The game is not running. Please load a savestate.".into());
+                *info.err_string = Some(
+                    crate::client_settings::tr(
+                        lang,
+                        "The game is not running. Please load a savestate.",
+                        "Игра не запущена. Пожалуйста, загрузите сохранение.",
+                    )
+                    .to_owned(),
+                );
             }
         }
 
@@ -478,19 +499,65 @@ impl InputWindows {
         let EmulatorContext {
             frame,
             keyboard_state,
+            armed_special,
             config,
+            keybindings,
+            record_settings,
+            client_settings,
             ..
         } = info;
 
         let vk = input::ramen2vk(code);
-        let imgui_key = input::ramen2imgui(code).unwrap(); // We only display keys that actually have a mapping
+        let phys_key = record_settings.physical_key_for(code);
         let state = &mut keyboard_state[usize::from(vk)];
         let clicked = frame.invisible_button_with_size_and_pos(name, size, Vec2(x, y));
         let hovered = frame.is_item_hovered();
+        let active_special = if keybindings.keybind_down(Binding::FuncPressRelease, frame) {
+            Some(recording::SpecialInputFunc::PressRelease)
+        } else if keybindings.keybind_down(Binding::FuncPressReleasePress, frame) {
+            Some(recording::SpecialInputFunc::PressReleasePress)
+        } else if keybindings.keybind_down(Binding::FuncTapEveryFrame, frame) {
+            Some(recording::SpecialInputFunc::TapEveryFrame)
+        } else if keybindings.keybind_down(Binding::FuncCactusRelease, frame) {
+            Some(recording::SpecialInputFunc::CactusRelease)
+        } else {
+            None
+        };
+        let pressed_special = if keybindings.keybind_pressed(Binding::FuncPressRelease, frame) {
+            Some(recording::SpecialInputFunc::PressRelease)
+        } else if keybindings.keybind_pressed(Binding::FuncPressReleasePress, frame) {
+            Some(recording::SpecialInputFunc::PressReleasePress)
+        } else if keybindings.keybind_pressed(Binding::FuncTapEveryFrame, frame) {
+            Some(recording::SpecialInputFunc::TapEveryFrame)
+        } else if keybindings.keybind_pressed(Binding::FuncCactusRelease, frame) {
+            Some(recording::SpecialInputFunc::CactusRelease)
+        } else {
+            None
+        };
+
         match config.input_mode {
             InputMode::Mouse => {
                 if clicked {
-                    state.click();
+                    if let Some(func) = active_special {
+                        state.apply_special(func);
+                        armed_special[usize::from(vk)] = state.badge().is_some();
+                    } else {
+                        state.click();
+                        armed_special[usize::from(vk)] = false;
+                    }
+                } else if hovered && !frame.io().want_text_input {
+                    let toggle_pressed = keybindings.keybind_pressed(Binding::ToggleHoveredInput, frame);
+                    let own_key_pressed = !keybindings.is_reserved_hotkey(phys_key, frame)
+                        && !record_settings.is_physical_hijacked_by_other_slot(code, phys_key)
+                        && frame.is_key_pressed(phys_key);
+                    apply_hover_bind_in_mouse_mode(
+                        state,
+                        &mut armed_special[usize::from(vk)],
+                        true,
+                        toggle_pressed,
+                        own_key_pressed,
+                        pressed_special,
+                    );
                 }
                 if frame.is_mouse_clicked(imgui::MouseButton::Right) && hovered {
                     frame.focus_current_window();
@@ -499,39 +566,57 @@ impl InputWindows {
                 if frame.is_mouse_clicked(imgui::MouseButton::Middle) && hovered {
                     frame.focus_current_window();
                     *state = if state.is_held() { KeyState::HeldWillDouble } else { KeyState::NeutralWillDouble };
+                    armed_special[usize::from(vk)] = state.badge().is_some();
                 }
             },
             InputMode::Direct => {
-                if frame.is_key_pressed(imgui_key) {
-                    *state = match state {
-                        // if neutral and setting would stay neutral => will press
-                        KeyState::Neutral | KeyState::NeutralWillDouble | KeyState::NeutralWillCactus => {
-                            KeyState::NeutralWillPress
-                        },
-                        // if held but would release => keep held
-                        KeyState::HeldWillRelease | KeyState::HeldWillTriple => KeyState::Held,
-                        // otherwise just keep the state
-                        _ => *state,
-                    };
-                } else if frame.is_key_released(imgui_key) {
-                    *state = match state {
-                        // if held and setting would stay held => will release
-                        KeyState::Held | KeyState::HeldWillDouble | KeyState::HeldDoubleEveryFrame => {
-                            KeyState::HeldWillRelease
-                        },
-                        // if neutral but would press => keep neutral
-                        KeyState::NeutralWillPress | KeyState::NeutralWillTriple => KeyState::Neutral,
-                        // otherwise just keep the state
-                        _ => *state,
-                    };
+                let skip_direct = keybindings.is_reserved_hotkey(phys_key, frame)
+                    || record_settings.is_physical_hijacked_by_other_slot(code, phys_key)
+                    || active_special.is_some();
+                if !skip_direct {
+                    if frame.is_key_pressed(phys_key) {
+                        *state = match state {
+                            // if neutral and setting would stay neutral => will press
+                            KeyState::Neutral | KeyState::NeutralWillDouble | KeyState::NeutralWillCactus => {
+                                KeyState::NeutralWillPress
+                            },
+                            // if held but would release => keep held
+                            KeyState::HeldWillRelease | KeyState::HeldWillTriple => KeyState::Held,
+                            // otherwise just keep the state
+                            _ => *state,
+                        };
+                        armed_special[usize::from(vk)] = false;
+                    } else if frame.is_key_released(phys_key) && !armed_special[usize::from(vk)] {
+                        *state = match state {
+                            // if held and setting would stay held => will release
+                            KeyState::Held | KeyState::HeldWillDouble | KeyState::HeldDoubleEveryFrame => {
+                                KeyState::HeldWillRelease
+                            },
+                            // if neutral but would press => keep neutral
+                            KeyState::NeutralWillPress | KeyState::NeutralWillTriple => KeyState::Neutral,
+                            // otherwise just keep the state
+                            _ => *state,
+                        };
+                    }
                 }
             },
         }
-        state.draw_keystate(*frame, Vec2(x, y), size);
+        state.draw_keystate_colored(*frame, Vec2(x, y), size, &client_settings.visual_colors);
+        if hovered && matches!(config.input_mode, InputMode::Mouse) {
+            let wp = Vec2::from(frame.window_pos());
+            frame.rect_outline(Vec2(x, y) + wp, Vec2(x, y) + size + wp, Colour::new(1.0, 0.92, 0.45), u8::MAX);
+        }
         frame.text_centered(name, Vec2(x, y) + Vec2(size.0 / 2.0, size.1 / 2.0));
+        if let Some(badge) = state.badge() {
+            let win_pos = Vec2::from(frame.window_pos());
+            let bpos = Vec2(x + 2.0, y + size.1 - 13.0) + win_pos;
+            frame
+                .get_window_draw_list()
+                .add_text([bpos.0, bpos.1], imgui::ImColor32::from_rgba(255, 255, 150, 245), badge);
+        }
         if hovered {
             frame.set_cursor_pos([8.0, 22.0]);
-            frame.text(state.repr());
+            frame.text(state.repr_localized(client_settings.language));
         }
     }
 
@@ -548,14 +633,59 @@ impl InputWindows {
         let EmulatorContext {
             frame,
             mouse_state,
+            armed_mouse_special,
+            config,
+            keybindings,
+            client_settings,
             ..
         } = info;
 
-        let state: &mut KeyState = &mut mouse_state[button as usize];
-        if frame.invisible_button_with_size_and_pos(name, size, Vec2(x, y)) {
-            state.click();
-        }
+        let idx = button as usize;
+        let state: &mut KeyState = &mut mouse_state[idx];
+        let clicked = frame.invisible_button_with_size_and_pos(name, size, Vec2(x, y));
         let hovered = frame.is_item_hovered();
+        let active_special = if keybindings.keybind_down(Binding::FuncPressRelease, frame) {
+            Some(recording::SpecialInputFunc::PressRelease)
+        } else if keybindings.keybind_down(Binding::FuncPressReleasePress, frame) {
+            Some(recording::SpecialInputFunc::PressReleasePress)
+        } else if keybindings.keybind_down(Binding::FuncTapEveryFrame, frame) {
+            Some(recording::SpecialInputFunc::TapEveryFrame)
+        } else if keybindings.keybind_down(Binding::FuncCactusRelease, frame) {
+            Some(recording::SpecialInputFunc::CactusRelease)
+        } else {
+            None
+        };
+        let pressed_special = if keybindings.keybind_pressed(Binding::FuncPressRelease, frame) {
+            Some(recording::SpecialInputFunc::PressRelease)
+        } else if keybindings.keybind_pressed(Binding::FuncPressReleasePress, frame) {
+            Some(recording::SpecialInputFunc::PressReleasePress)
+        } else if keybindings.keybind_pressed(Binding::FuncTapEveryFrame, frame) {
+            Some(recording::SpecialInputFunc::TapEveryFrame)
+        } else if keybindings.keybind_pressed(Binding::FuncCactusRelease, frame) {
+            Some(recording::SpecialInputFunc::CactusRelease)
+        } else {
+            None
+        };
+
+        if clicked {
+            if let Some(func) = active_special {
+                state.apply_special(func);
+                armed_mouse_special[idx] = state.badge().is_some();
+            } else {
+                state.click();
+                armed_mouse_special[idx] = false;
+            }
+        } else if hovered && matches!(config.input_mode, InputMode::Mouse) && !frame.io().want_text_input {
+            let toggle_pressed = keybindings.keybind_pressed(Binding::ToggleHoveredInput, frame);
+            apply_hover_bind_in_mouse_mode(
+                state,
+                &mut armed_mouse_special[idx],
+                true,
+                toggle_pressed,
+                false,
+                pressed_special,
+            );
+        }
         if frame.is_mouse_clicked(imgui::MouseButton::Right) && hovered {
             frame.focus_current_window();
             self.request_context_menu(ContextMenuType::Mouse(button));
@@ -563,35 +693,137 @@ impl InputWindows {
         if frame.is_mouse_clicked(imgui::MouseButton::Middle) && hovered {
             frame.focus_current_window();
             *state = if state.is_held() { KeyState::HeldWillDouble } else { KeyState::NeutralWillDouble };
+            armed_mouse_special[idx] = state.badge().is_some();
         }
-        state.draw_keystate(*frame, Vec2(x, y), size);
+        state.draw_keystate_colored(*frame, Vec2(x, y), size, &client_settings.visual_colors);
+        if hovered && matches!(config.input_mode, InputMode::Mouse) {
+            let wp = Vec2::from(frame.window_pos());
+            frame.rect_outline(Vec2(x, y) + wp, Vec2(x, y) + size + wp, Colour::new(1.0, 0.92, 0.45), u8::MAX);
+        }
         frame.text_centered(name, Vec2(x, y) + Vec2(size.0 / 2.0, size.1 / 2.0));
+        if let Some(badge) = state.badge() {
+            let win_pos = Vec2::from(frame.window_pos());
+            let bpos = Vec2(x + 2.0, y + size.1 - 13.0) + win_pos;
+            frame
+                .get_window_draw_list()
+                .add_text([bpos.0, bpos.1], imgui::ImColor32::from_rgba(255, 255, 150, 245), badge);
+        }
         if hovered {
             frame.set_cursor_pos([8.0, 22.0]);
-            frame.text(state.repr());
+            frame.text(state.repr_localized(client_settings.language));
         }
     }
 
     /// Renders a single "dummy" button which does nothing, used only to fill space on the keyboard layout
-    fn render_dummy_button(&mut self, frame: &imgui::Ui, name: &str, size: Vec2<f32>, x: f32, y: f32) {
+    fn render_dummy_button(
+        &mut self,
+        frame: &imgui::Ui,
+        name: &str,
+        size: Vec2<f32>,
+        x: f32,
+        y: f32,
+        neutral_col: Colour,
+    ) {
         let pos = Vec2::from(frame.window_pos());
         frame.invisible_button_with_size_and_pos(name, size, Vec2(x, y));
-        frame.rect(Vec2(x, y) + pos, Vec2(x, y) + size + pos, recording::BTN_NEUTRAL_COL, 190);
+        frame.rect(Vec2(x, y) + pos, Vec2(x, y) + size + pos, neutral_col, 190);
         frame.rect_outline(Vec2(x, y) + pos, Vec2(x, y) + size + pos, Colour::new(0.4, 0.4, 0.65), u8::MAX);
         frame.text_centered(name, Vec2(x, y) + Vec2(size.0 / 2.0, size.1 / 2.0));
     }
 
     fn display_context_menu(&mut self, info: &mut EmulatorContext) -> bool {
+        let lang = info.client_settings.language;
         match self.context_menu_type {
             Some(ContextMenuType::Key(key)) => {
-                let key_state = &mut info.keyboard_state[usize::from(input::ramen2vk(key))];
-                key_state.menu(info.frame)
+                let vk = usize::from(input::ramen2vk(key));
+                let key_state = &mut info.keyboard_state[vk];
+                let keep_open = key_state.menu_localized(info.frame, lang);
+                if !keep_open {
+                    info.armed_special[vk] = key_state.badge().is_some();
+                }
+                keep_open
             },
             Some(ContextMenuType::Mouse(button)) => {
-                let key_state = &mut info.mouse_state[button as usize];
-                key_state.menu(info.frame)
+                let idx = button as usize;
+                let key_state = &mut info.mouse_state[idx];
+                let keep_open = key_state.menu_localized(info.frame, lang);
+                if !keep_open {
+                    info.armed_mouse_special[idx] = key_state.badge().is_some();
+                }
+                keep_open
             },
             None => false,
         }
+    }
+}
+
+pub fn apply_hover_bind_in_mouse_mode(
+    state: &mut KeyState,
+    armed_flag: &mut bool,
+    hovered: bool,
+    toggle_bind_pressed: bool,
+    own_key_pressed: bool,
+    pressed_special: Option<recording::SpecialInputFunc>,
+) -> bool {
+    if !hovered {
+        return false;
+    }
+    if let Some(func) = pressed_special {
+        state.apply_special(func);
+        *armed_flag = state.badge().is_some();
+        true
+    } else if toggle_bind_pressed || own_key_pressed {
+        state.click();
+        *armed_flag = false;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_hover_bind_in_mouse_mode;
+    use crate::game::recording::{KeyState, SpecialInputFunc};
+
+    #[test]
+    fn hover_bind_in_mouse_mode_applies_toggle_and_special_functions() {
+        let mut ks = KeyState::Neutral;
+        let mut armed = false;
+
+        // Nothing happens when not hovered
+        assert!(!apply_hover_bind_in_mouse_mode(
+            &mut ks,
+            &mut armed,
+            false,
+            true,
+            true,
+            Some(SpecialInputFunc::PressRelease),
+        ));
+        assert!(matches!(ks, KeyState::Neutral));
+        assert!(!armed);
+
+        // Hover + special function arms it for the next frame
+        assert!(apply_hover_bind_in_mouse_mode(
+            &mut ks,
+            &mut armed,
+            true,
+            false,
+            false,
+            Some(SpecialInputFunc::PressReleasePress),
+        ));
+        assert!(matches!(ks, KeyState::NeutralWillTriple));
+        assert!(armed);
+        assert_eq!(ks.badge(), Some("P-R-P"));
+
+        // Hover + ToggleHoveredInput clicks/resets back cleanly
+        assert!(apply_hover_bind_in_mouse_mode(&mut ks, &mut armed, true, true, false, None));
+        assert!(matches!(ks, KeyState::Neutral));
+        assert!(!armed);
+
+        // Hover + own physical key toggles press/neutral on next frame
+        assert!(apply_hover_bind_in_mouse_mode(&mut ks, &mut armed, true, false, true, None));
+        assert!(matches!(ks, KeyState::NeutralWillPress));
+        assert!(!armed);
     }
 }

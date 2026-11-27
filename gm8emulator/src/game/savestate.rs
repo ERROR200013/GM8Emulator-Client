@@ -297,6 +297,10 @@ impl SaveState {
         self.replay
     }
 
+    pub fn replay(&self) -> &Replay {
+        &self.replay
+    }
+
     /// Loads a SaveState from a file. The format will always match the one used by `save_to_file()`.
     pub fn from_file(path: &PathBuf, buffer: &mut Buffer) -> Result<Self, ReadError> {
         match File::open(path).map(|f| (f.metadata().map(|m| m.len() as usize + 1).unwrap_or(0), f)) {

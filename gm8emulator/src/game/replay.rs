@@ -184,7 +184,7 @@ impl Replay {
     // Mouse position will be the same as the previous frame unless this is the first frame,
     // in which case it will be (0, 0)
     pub fn insert_new_frame(&mut self, index: usize) -> &mut Frame {
-        let (mouse_x, mouse_y) = match self.frames.get(index-1) {
+        let (mouse_x, mouse_y) = match index.checked_sub(1).and_then(|i| self.frames.get(i)) {
             Some(frame) => (frame.mouse_x, frame.mouse_y),
             None => (0, 0),
         };
@@ -233,5 +233,19 @@ impl Replay {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Replay;
+
+    #[test]
+    fn insert_new_frame_at_zero_does_not_underflow() {
+        let mut rep = Replay::new(0, 123);
+        rep.insert_new_frame(0);
+        assert_eq!(rep.frame_count(), 1);
+        rep.insert_new_frame(0);
+        assert_eq!(rep.frame_count(), 2);
     }
 }

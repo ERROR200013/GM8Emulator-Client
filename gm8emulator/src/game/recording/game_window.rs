@@ -145,6 +145,42 @@ impl GameWindow {
 
                 info.frame.callback(callback, &mut self.callback_data);
 
+                let params = crate::game::recording::overlay::RecordOverlayParams {
+                    current_frame: info.config.current_frame,
+                    total_frames: info.replay.frame_count(),
+                    is_read_only: info.config.is_read_only,
+                    measured_fps: info.frame.io().framerate,
+                    show_frames: info.record_settings.show_frames,
+                    show_fps_in_frames: info.record_settings.show_fps_in_frames,
+                    show_trajectory: info.record_settings.show_trajectory_in_record,
+                    show_hitboxes: info.record_settings.show_hitboxes,
+                    show_player_hitbox: info.record_settings.show_player_hitbox,
+                    show_hazard_hitbox: info.record_settings.show_hazard_hitbox,
+                    show_solid_hitbox: info.record_settings.show_solid_hitbox,
+                    show_trigger_hitbox: info.record_settings.show_trigger_hitbox,
+                    show_other_hitbox: info.record_settings.show_other_hitbox,
+                    enable_visual_triggers: info.record_settings.enable_visual_triggers,
+                    show_trigger_labels: info.record_settings.show_trigger_labels,
+                    show_invisible_colliders: info.record_settings.show_invisible_colliders,
+                    visual_colors: &info.client_settings.visual_colors,
+                    hitbox_shape: info.record_settings.hitbox_shape,
+                    hitbox_fill_alpha: info.record_settings.hitbox_fill_alpha,
+                    player_object_override: info.record_settings.player_object_override,
+                    player_mask_override: info.record_settings.player_mask_override,
+                    object_overrides: &info.record_settings.object_overrides,
+                    settings_revision: info.record_settings.revision,
+                    trajectory: info.record_trajectory,
+                };
+                crate::game::recording::overlay::draw_record_overlays(
+                    info.frame,
+                    info.game,
+                    [self.callback_data.x as f32, self.callback_data.y as f32],
+                    [w as f32, h as f32],
+                    info.object_classifier,
+                    info.mesh_cache,
+                    &params,
+                );
+
                 if *info.setting_mouse_pos && !info.config.set_mouse_using_textbox {
                     let Vec2(mouse_x, mouse_y) = info.frame.mouse_pos();
                     let position =

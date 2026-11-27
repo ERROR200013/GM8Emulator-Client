@@ -261,24 +261,82 @@ impl Game {
     ) -> gml::Result<()> {
         self.renderer.set_view(src_x, src_y, src_w, src_h, angle, port_x, port_y, port_w, port_h);
 
-        if self.room.show_colour {
+        if !self.render_filter.show_backgrounds {
+            self.renderer.clear_view(crate::types::Colour::new(0.08, 0.09, 0.12), 1.0);
+        } else if self.room.show_colour {
             self.renderer.clear_view(self.room.colour, 1.0);
         } else {
             self.renderer.clear_zbuf();
         }
 
+        fn should_mute_instance_visuals(game: &Game, idx: usize) -> bool {
+            if game.surface_target.is_some()
+                || (game.render_filter.show_transitions_fades && game.render_filter.show_effects_particles)
+            {
+                return false;
+            }
+            let inst = game.room.instance_list.get(idx);
+            if inst.solid.get() {
+                return false;
+            }
+            let Some(obj) = game.assets.objects.get_asset(inst.object_index.get()) else {
+                return false;
+            };
+            let name = obj.name.decode(game.encoding).to_ascii_lowercase();
+            if crate::game::recording::overlay::is_hazard_name(&name)
+                || crate::game::recording::overlay::score_player_name(&name) > 0
+            {
+                return false;
+            }
+            if !game.render_filter.show_transitions_fades {
+                const FADE_WORDS: &[&str] = &[
+                    "fade",
+                    "transition",
+                    "flash",
+                    "dark",
+                    "blackout",
+                    "curtain",
+                    "vignette",
+                    "blind",
+                    "tint",
+                    "fog",
+                    "roomfade",
+                    "warpfade",
+                    "screenflash",
+                ];
+                if FADE_WORDS.iter().any(|w| name.contains(w)) {
+                    return true;
+                }
+            }
+            if !game.render_filter.show_effects_particles {
+                const EFFECT_WORDS: &[&str] = &[
+                    "particle", "weather", "rain", "snow", "confetti", "mist", "smoke", "sparkle",
+                ];
+                if EFFECT_WORDS.iter().any(|w| name.contains(w)) {
+                    return true;
+                }
+            }
+            false
+        }
+
         fn draw_instance(game: &mut Game, idx: usize) -> gml::Result<()> {
             let instance = game.room.instance_list.get(idx);
             if instance.visible.get() {
+                let mute = should_mute_instance_visuals(game, idx);
+                let prev_sup = if mute { game.renderer.set_suppress_draws(true) } else { false };
                 game.renderer.set_depth(instance.depth.get().into_inner() as f32);
-                if game.custom_draw_objects.contains(&instance.object_index.get()) {
+                let res = if game.custom_draw_objects.contains(&instance.object_index.get()) {
                     // Custom draw event
                     game.run_instance_event(gml::ev::DRAW, 0, idx, idx, None)
                 } else {
                     // Default draw action
                     let _ = game.draw_instance_default(idx);
                     Ok(())
+                };
+                if mute {
+                    game.renderer.set_suppress_draws(prev_sup);
                 }
+                res
             } else {
                 Ok(())
             }
@@ -289,6 +347,8 @@ impl Game {
             if tile.visible.get() {
                 if let Some(Some(background)) = game.assets.backgrounds.get(tile.background_index.get() as usize) {
                     if let Some(atlas) = background.atlas_ref {
+                        let mute = !game.render_filter.show_tiles;
+                        let prev_sup = if mute { game.renderer.set_suppress_draws(true) } else { false };
                         game.renderer.set_depth(tile.depth.get().into_inner() as f32);
                         game.renderer.draw_sprite_partial(
                             atlas,
@@ -303,14 +363,22 @@ impl Game {
                             0.0,
                             tile.blend.get(),
                             tile.alpha.get().into(),
-                        )
+                        );
+                        if mute {
+                            game.renderer.set_suppress_draws(prev_sup);
+                        }
                     }
                 }
             }
         }
 
         fn draw_part_syst(game: &mut Game, id: i32) {
+            let mute = !game.render_filter.show_effects_particles;
+            let prev_sup = if mute { game.renderer.set_suppress_draws(true) } else { false };
             game.particles.draw_system(id, &mut game.renderer, &game.assets, true);
+            if mute {
+                game.renderer.set_suppress_draws(prev_sup);
+            }
         }
 
         // Extent for drawing tiles in case view is rotated
@@ -319,6 +387,8 @@ impl Game {
     
         // draw backgrounds
         self.renderer.set_depth(12000.0);
+        let mute_bg = !self.render_filter.show_backgrounds;
+        let prev_bg_sup = if mute_bg { self.renderer.set_suppress_draws(true) } else { false };
         for background in self.room.backgrounds.iter().filter(|x| x.visible && !x.is_foreground) {
             if let Some(bg_asset) = self.assets.backgrounds.get_asset(background.background_id) {
                 if let Some(atlas_ref) = bg_asset.atlas_ref {
@@ -335,6 +405,9 @@ impl Game {
                     );
                 }
             }
+        }
+        if mute_bg {
+            self.renderer.set_suppress_draws(prev_bg_sup);
         }
 
         self.room.instance_list.draw_sort();
@@ -392,6 +465,8 @@ impl Game {
 
         // draw foregrounds
         self.renderer.set_depth(-12000.0);
+        let mute_fg = !self.render_filter.show_foregrounds;
+        let prev_fg_sup = if mute_fg { self.renderer.set_suppress_draws(true) } else { false };
         for background in self.room.backgrounds.clone().iter().filter(|x| x.visible && x.is_foreground) {
             if let Some(bg_asset) = self.assets.backgrounds.get_asset(background.background_id) {
                 if let Some(atlas_ref) = bg_asset.atlas_ref {
@@ -409,6 +484,9 @@ impl Game {
                 }
             }
         }
+        if mute_fg {
+            self.renderer.set_suppress_draws(prev_fg_sup);
+        }
 
         self.renderer.set_depth(-13000.0);
         if let Some(sprite) = self.assets.sprites.get_asset(self.cursor_sprite) {
@@ -420,6 +498,7 @@ impl Game {
             }
         }
 
+        self.renderer.set_suppress_draws(false);
         Ok(())
     }
 

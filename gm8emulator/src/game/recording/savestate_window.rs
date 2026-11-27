@@ -1,6 +1,7 @@
 use imgui::StyleColor;
 
 use crate::{
+    client_settings::{tr, Language},
     game::recording::{
         keybinds::Binding,
         window::{EmulatorContext, Window},
@@ -12,6 +13,7 @@ use crate::{
 // Savestates window
 pub struct SaveStateWindow {
     capacity: usize,
+    cached_lang: Option<Language>,
     save_text: Vec<String>,
     load_text: Vec<String>,
     select_text: Vec<String>,
@@ -23,8 +25,22 @@ impl Window for SaveStateWindow {
     }
 
     fn show_window(&mut self, info: &mut EmulatorContext) {
+        let lang = info.client_settings.language;
+        if self.cached_lang != Some(lang) {
+            self.cached_lang = Some(lang);
+            let s = tr(lang, "Save", "Сохр.");
+            let l = tr(lang, "Load", "Загр.");
+            let sel = tr(lang, "Select", "Выбор");
+            for i in 0..self.capacity {
+                self.save_text[i] = format!("{} {}###Save{}", s, i + 1, i + 1);
+                self.load_text[i] = format!("{} {}###Load{}", l, i + 1, i + 1);
+                self.select_text[i] = format!("{}###Select{}", sel, i + 1);
+            }
+        }
+
+        let title = format!("{}###Savestates", tr(lang, "Savestates", "Сохранения"));
         info.frame
-            .window("Savestates")
+            .window(&title)
             .position([306.0, 8.0], imgui::Condition::FirstUseEver)
             .size([225.0, 330.0], imgui::Condition::FirstUseEver)
             .build(|| {
@@ -116,8 +132,9 @@ impl SaveStateWindow {
     pub fn new(capacity: usize) -> Self {
         SaveStateWindow {
             capacity: capacity,
-            save_text: (0..capacity).map(|i| format!("Save {}", i + 1)).collect::<Vec<_>>(),
-            load_text: (0..capacity).map(|i| format!("Load {}", i + 1)).collect::<Vec<_>>(),
+            cached_lang: None,
+            save_text: (0..capacity).map(|i| format!("Save {}###Save{}", i + 1, i + 1)).collect::<Vec<_>>(),
+            load_text: (0..capacity).map(|i| format!("Load {}###Load{}", i + 1, i + 1)).collect::<Vec<_>>(),
             select_text: (0..capacity).map(|i| format!("Select###Select{}", i + 1)).collect::<Vec<_>>(),
         }
     }

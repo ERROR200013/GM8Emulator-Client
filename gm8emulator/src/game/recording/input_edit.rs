@@ -925,7 +925,7 @@ impl InputEditWindow {
     fn delete_frames(&mut self, replay: &mut Replay, start: usize, end: usize) {
         assert!(start <= end, "delete_frames: start must be less or equal to end");
 
-        if end == replay.frame_count() - 1 {
+        if replay.frame_count() == 0 || end + 1 >= replay.frame_count() {
             replay.truncate_frames(start);
         } else {
             for _ in start..end + 1 {

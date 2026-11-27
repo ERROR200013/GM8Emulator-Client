@@ -1,9 +1,13 @@
 use crate::{
+    client_settings::ClientSettings,
     game::{
         recording::{
             instance_report::InstanceReport,
             keybinds::{Binding, Keybindings},
+            overlay::{ColliderMeshCache, ObjectClassifier, TrajectoryPoint},
             popup_dialog::Dialog,
+            record_settings::{RecordFrameHistory, RecordSettings},
+            replay_settings::ReplaySettings,
             KeyState, ProjectConfig, WindowKind,
         },
         replay::{FrameRng, Replay},
@@ -14,6 +18,13 @@ use crate::{
     render::RendererState,
 };
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameStepperRequest {
+    None,
+    Backward,
+    Forward,
+}
 
 pub struct EmulatorContext<'a> {
     pub game: &'a mut Game,
@@ -28,6 +39,8 @@ pub struct EmulatorContext<'a> {
 
     pub keyboard_state: &'a mut [KeyState; 256],
     pub mouse_state: &'a mut [KeyState; 3],
+    pub armed_special: &'a mut [bool; 256],
+    pub armed_mouse_special: &'a mut [bool; 3],
     pub savestate: &'a mut SaveState,
     pub renderer_state: &'a mut RendererState,
     pub save_buffer: &'a mut savestate::Buffer,
@@ -41,12 +54,21 @@ pub struct EmulatorContext<'a> {
     pub ui_renderer_state: &'a RendererState,
     pub startup_successful: &'a bool,
     pub project_path: &'a PathBuf,
+    pub keybind_path: &'a PathBuf,
 
     pub win_padding: Vec2<f32>,
     pub win_frame_height: f32,
     pub win_border_size: f32,
 
     pub keybindings: &'a mut Keybindings,
+    pub replay_settings: &'a mut ReplaySettings,
+    pub record_settings: &'a mut RecordSettings,
+    pub client_settings: &'a mut ClientSettings,
+    pub record_history: &'a mut RecordFrameHistory,
+    pub object_classifier: &'a mut ObjectClassifier,
+    pub mesh_cache: &'a mut ColliderMeshCache,
+    pub record_trajectory: &'a mut Vec<Option<TrajectoryPoint>>,
+    pub frame_stepper_req: &'a mut FrameStepperRequest,
 
     // These probably shouldn't be pub. I just don't know how to initialize the struct otherwise.
     pub(crate) _clear_context_menu: bool,
@@ -221,6 +243,7 @@ impl EmulatorContext<'_> {
     }
 
     fn savestate_load_from_state(&mut self, state: SaveState) {
+        let state_backup = state.clone();
         *self.clean_state = state.clean_state;
         let (new_replay, new_renderer_state) = state.load_into(self.game);
         *self.renderer_state = new_renderer_state;
@@ -231,6 +254,8 @@ impl EmulatorContext<'_> {
         for (i, state) in self.mouse_state.iter_mut().enumerate() {
             *state = if self.game.input.mouse_check_button(i as i8 + 1) { KeyState::Held } else { KeyState::Neutral };
         }
+        self.armed_special.fill(false);
+        self.armed_mouse_special.fill(false);
 
         self.clear_context_menu();
         *self.new_rand = None;
@@ -240,13 +265,19 @@ impl EmulatorContext<'_> {
 
         self.config.current_frame = new_replay.frame_count();
 
+        let mut valid_replay = true;
         if self.config.is_read_only {
             if !self.replay.contains_part(&new_replay) {
                 *self.err_string = Some("Savestate is not part of recording.\nPlease load a savestate that's part of the current recording or try again in Read/Write mode.".into());
                 *self.game_running = false;
+                valid_replay = false;
             }
         } else {
             *self.replay = new_replay;
+            self.record_history.truncate_after(self.config.current_frame);
+        }
+        if valid_replay {
+            self.record_history.seed(self.config.current_frame, state_backup);
         }
         self.config.rerecords += 1;
         self.config.save();

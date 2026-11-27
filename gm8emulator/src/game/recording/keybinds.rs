@@ -1,4 +1,5 @@
 use crate::{
+    client_settings::{tr, Language},
     game::recording::window::{EmulatorContext, Openable, Window},
     imgui_key_utils::{ImGuiKeyDef, ImguiKeyCustomFunctions},
     imgui_utils::{TableColumnSetupCustomFunction, UiCustomFunction},
@@ -12,7 +13,7 @@ use std::{
     default::Default,
     fmt::{Display, Error, Formatter},
     fs::File,
-    path::PathBuf,
+    path::Path,
 };
 
 #[derive(Ord, PartialOrd, Eq, PartialEq, Hash, Debug, Clone, Copy, Serialize, Deserialize)]
@@ -29,30 +30,47 @@ pub enum Binding {
     ExportGmtas,
     ToggleMacros,
     SetMouse,
+    StepBackward,
+    StepForward,
+    FuncPressRelease,
+    FuncPressReleasePress,
+    FuncTapEveryFrame,
+    FuncCactusRelease,
+    ToggleHoveredInput,
 }
 
 impl Display for Binding {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
-        match self {
-            Self::Advance => write!(f, "Advance Frame"),
-            Self::Quicksave => write!(f, "Save Quicksave"),
-            Self::Quickload => write!(f, "Load Quicksave"),
-            Self::SelectNext => write!(f, "Select next savestate"),
-            Self::SelectPrevious => write!(f, "Select previous savestate"),
-            Self::ToggleReadOnly => write!(f, "Toggle Read-Only"),
-            Self::ToggleDirect => write!(f, "Toggle direct/mouse input"),
-            Self::ToggleKeyboard => write!(f, "Toggle full keyboard"),
-            Self::NextRand => write!(f, "Cycle RNG"),
-            Self::ExportGmtas => write!(f, "Export .gmtas"),
-            Self::ToggleMacros => write!(f, "Toggle \"Run Macro\""),
-            Self::SetMouse => write!(f, "Set Mouse"),
-            //_ => write!(f, "{:?}", self),
-        }
+        f.write_str(self.localized_label(Language::English))
     }
 }
 
 impl Binding {
-    fn default_binding(&self) -> Option<KeyCombination> {
+    pub fn localized_label(&self, lang: Language) -> &'static str {
+        match self {
+            Self::Advance => tr(lang, "Advance Frame", "Следующий кадр"),
+            Self::Quicksave => tr(lang, "Save Quicksave", "Быстрое сохранение"),
+            Self::Quickload => tr(lang, "Load Quicksave", "Быстрая загрузка"),
+            Self::SelectNext => tr(lang, "Select next savestate", "Следующий слот сохранения"),
+            Self::SelectPrevious => tr(lang, "Select previous savestate", "Предыдущий слот сохранения"),
+            Self::ToggleReadOnly => tr(lang, "Toggle Read-Only", "Переключить Read-Only"),
+            Self::ToggleDirect => tr(lang, "Toggle direct/mouse input", "Переключить Direct / Mouse ввод"),
+            Self::ToggleKeyboard => tr(lang, "Toggle full keyboard", "Полная / компактная клавиатура"),
+            Self::NextRand => tr(lang, "Cycle RNG", "Прокрутить RNG"),
+            Self::ExportGmtas => tr(lang, "Export .gmtas", "Экспорт .gmtas"),
+            Self::ToggleMacros => tr(lang, "Toggle \"Run Macro\"", "Окно макросов"),
+            Self::SetMouse => tr(lang, "Set Mouse", "Задать позицию мыши"),
+            Self::StepBackward => tr(lang, "Frame Step Backward (-1)", "Степпер: -1 кадр назад"),
+            Self::StepForward => tr(lang, "Frame Step Forward (+1)", "Степпер: +1 кадр вперёд"),
+            Self::FuncPressRelease => tr(lang, "Input Fn: Press, Release", "Функция ввода: Press, Release"),
+            Self::FuncPressReleasePress => tr(lang, "Input Fn: Press, Release, Press", "Функция ввода: Press, Release, Press"),
+            Self::FuncTapEveryFrame => tr(lang, "Input Fn: Tap Every Frame", "Функция ввода: Tap Every Frame"),
+            Self::FuncCactusRelease => tr(lang, "Input Fn: Cactus-Release", "Функция ввода: Cactus-Release"),
+            Self::ToggleHoveredInput => tr(lang, "Mouse Hover: Toggle Input", "Режим мыши (наведение): Вкл/Выкл ввод"),
+        }
+    }
+
+    pub fn default_binding(&self) -> Option<KeyCombination> {
         match self {
             Self::Advance => Some(KeyCombination::from(&vec![imgui::Key::Space])),
             Self::Quickload => Some(KeyCombination::from(&vec![imgui::Key::W])),
@@ -68,7 +86,13 @@ impl Binding {
             },
             Self::ToggleMacros => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::Alpha1])),
             Self::SetMouse => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::M])),
-            //_ => None,
+            Self::StepBackward => Some(KeyCombination::from(&vec![imgui::Key::X])),
+            Self::StepForward => Some(KeyCombination::from(&vec![imgui::Key::C])),
+            Self::FuncPressRelease => Some(KeyCombination::from(&vec![imgui::Key::Alpha1])),
+            Self::FuncPressReleasePress => Some(KeyCombination::from(&vec![imgui::Key::Alpha2])),
+            Self::FuncTapEveryFrame => Some(KeyCombination::from(&vec![imgui::Key::Alpha3])),
+            Self::FuncCactusRelease => Some(KeyCombination::from(&vec![imgui::Key::Alpha4])),
+            Self::ToggleHoveredInput => Some(KeyCombination::from(&vec![imgui::Key::V])),
         }
     }
 }
@@ -116,13 +140,6 @@ pub struct Keybindings {
     bindings: BTreeMap<Binding, Option<KeyCombination>>,
 }
 
-pub struct KeybindWindow {
-    current_binding: Option<Binding>,
-    current_keys: KeyCombination,
-    last_keycodes: Vec<imgui::Key>,
-    is_open: bool,
-}
-
 impl Keybindings {
     fn set_default_bindings(bindings: &mut BTreeMap<Binding, Option<KeyCombination>>) {
         // todo: find a way to iterate enums and automate this.
@@ -146,6 +163,13 @@ impl Keybindings {
         insert!(Binding::ExportGmtas);
         insert!(Binding::ToggleMacros);
         insert!(Binding::SetMouse);
+        insert!(Binding::StepBackward);
+        insert!(Binding::StepForward);
+        insert!(Binding::FuncPressRelease);
+        insert!(Binding::FuncPressReleasePress);
+        insert!(Binding::FuncTapEveryFrame);
+        insert!(Binding::FuncCactusRelease);
+        insert!(Binding::ToggleHoveredInput);
     }
 
     pub fn keybind_pressed(&self, bind: Binding, frame: &imgui::Ui) -> bool {
@@ -157,6 +181,54 @@ impl Keybindings {
                 _ => false,
             }
         }
+    }
+
+    pub fn keybind_down(&self, bind: Binding, frame: &imgui::Ui) -> bool {
+        if self.bindings_disabled {
+            false
+        } else {
+            match self.bindings.get(&bind) {
+                Some(Some(keys)) => keys.down(frame),
+                _ => false,
+            }
+        }
+    }
+
+    pub fn keybind_contains_key(&self, bind: Binding, key: imgui::Key) -> bool {
+        matches!(self.bindings.get(&bind), Some(Some(kc)) if kc.keycodes.contains(&key))
+    }
+
+    pub fn binding_display(&self, bind: Binding) -> String {
+        match self.bindings.get(&bind) {
+            Some(Some(kc)) => kc.to_string(),
+            _ => "Not set".to_owned(),
+        }
+    }
+
+    pub fn is_reserved_hotkey(&self, key: imgui::Key, frame: &imgui::Ui) -> bool {
+        if self.bindings_disabled {
+            return false;
+        }
+        const RESERVED: &[Binding] = &[
+            Binding::Advance,
+            Binding::Quicksave,
+            Binding::Quickload,
+            Binding::StepBackward,
+            Binding::StepForward,
+            Binding::FuncPressRelease,
+            Binding::FuncPressReleasePress,
+            Binding::FuncTapEveryFrame,
+            Binding::FuncCactusRelease,
+        ];
+        RESERVED.iter().any(|bind| {
+            if let Some(Some(kc)) = self.bindings.get(bind) {
+                kc.modifiers_match(frame)
+                    && kc.keycodes.contains(&key)
+                    && kc.keycodes.iter().all(|k| *k == key || frame.is_key_index_down(*k as _))
+            } else {
+                false
+            }
+        })
     }
 
     pub fn update_binding(&mut self, bind: Binding, keys: Option<KeyCombination>) {
@@ -177,20 +249,38 @@ impl Keybindings {
         self.disable_bindings = true;
     }
 
-    pub fn from_file_or_default(path: &PathBuf) -> Self {
+    pub fn reset_all_defaults(&mut self) {
+        for (binding, slot) in &mut self.bindings {
+            *slot = binding.default_binding();
+        }
+        Self::set_default_bindings(&mut self.bindings);
+    }
+
+    pub fn save_to_file(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(f) = File::create(path) {
+            let _ = bincode::serialize_into(f, self);
+        }
+    }
+
+    pub fn from_file_or_default(path: &Path) -> Self {
         let default_keybindings = Self::default();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
 
         let mut keybindings = if path.exists() {
-            match bincode::deserialize_from(File::open(&path).expect("Couldn't read key bindings")) {
-                Ok(keybindings) => keybindings,
-                Err(_) => {
+            match File::open(path).ok().and_then(|f| bincode::deserialize_from(f).ok()) {
+                Some(keybindings) => keybindings,
+                None => {
                     println!("Warning: Couldn't parse key bindings. Using default bindings.");
                     default_keybindings
                 },
             }
         } else {
-            bincode::serialize_into(File::create(&path).expect("Couldn't write key bindings"), &default_keybindings)
-                .expect("Couldn't serialize key bindings");
+            default_keybindings.save_to_file(path);
             default_keybindings
         };
 
@@ -231,42 +321,16 @@ impl Window for KeybindWindow {
     }
 
     fn show_window(&mut self, info: &mut EmulatorContext) {
-        let window_padding_style = info.frame.push_style_var(StyleVar::WindowPadding([0.0, 4.0]));
+        let lang = info.client_settings.language;
+        let window_padding_style = info.frame.push_style_var(StyleVar::WindowPadding([4.0, 4.0]));
         let mut is_open = self.is_open;
-        info.frame.window("Keybindings").opened(&mut is_open).build(|| {
-            if let Some(table) = info.frame.begin_table_header_with_flags(
-                "Keybindings",
-                [
-                    TableColumnSetup::new("Action"),
-                    TableColumnSetup::new("Keybind"),
-                    TableColumnSetup::with_flags_and_init_width_or_weight(
-                        "Set",
-                        TableColumnFlags::WIDTH_FIXED,
-                        Self::CONTROL_BUTTON_WIDTH,
-                    ),
-                    TableColumnSetup::with_flags_and_init_width_or_weight(
-                        "Default",
-                        TableColumnFlags::WIDTH_FIXED,
-                        Self::CONTROL_BUTTON_WIDTH,
-                    ),
-                ],
-                TableFlags::ROW_BG | TableFlags::BORDERS,
-            ) {
-                for (binding, keys) in &mut info.keybindings.bindings {
-                    self.binding_entry(binding, keys, info.frame);
-                }
-
-                table.end();
-            }
+        let title = format!("{}###Keybindings", tr(lang, "Keybindings", "Горячие клавиши"));
+        info.frame.window(&title).opened(&mut is_open).build(|| {
+            let save_path = info.keybind_path.as_path();
+            self.editor.draw_table(info.frame, info.keybindings, save_path, lang, "Keybindings##win_tbl");
         });
         self.is_open = is_open;
         window_padding_style.end();
-
-        // disable all bindings while recording a new one.
-        if matches!(self.current_binding, Some(_)) {
-            info.keybindings.disable_bindings();
-            self.update_current_keys(info.frame, info.keybindings);
-        }
     }
 
     fn is_open(&self) -> bool {
@@ -274,9 +338,15 @@ impl Window for KeybindWindow {
     }
 }
 
-impl KeybindWindow {
+pub struct KeybindEditorState {
+    current_binding: Option<Binding>,
+    current_keys: KeyCombination,
+    last_keycodes: Vec<imgui::Key>,
+}
+
+impl KeybindEditorState {
     const CANCEL_COLOR: [f32; 4] = [0.5, 0.6, 0.7, 1.0];
-    const CONTROL_BUTTON_WIDTH: f32 = 60.0;
+    const CONTROL_BUTTON_WIDTH: f32 = 54.0;
     const CONTROL_BUTTON_HEIGHT: f32 = 20.0;
 
     pub fn new() -> Self {
@@ -289,24 +359,102 @@ impl KeybindWindow {
                 shift: false,
                 keycodes: Vec::new(),
             },
-            is_open: true,
         }
     }
 
-    fn binding_entry(&mut self, binding: &Binding, keys: &mut Option<KeyCombination>, frame: &imgui::Ui) {
+    pub fn is_capturing(&self) -> bool {
+        self.current_binding.is_some()
+    }
+
+    pub fn draw_table(
+        &mut self,
+        frame: &imgui::Ui,
+        keybindings: &mut Keybindings,
+        save_path: &Path,
+        lang: Language,
+        table_id: &str,
+    ) -> bool {
+        let mut modified = false;
+
+        if frame.small_button(&format!(
+            "{}###btn_reset_kb",
+            tr(lang, "Reset All Keybinds to Defaults", "Сбросить все бинды")
+        )) {
+            keybindings.reset_all_defaults();
+            self.current_binding = None;
+            modified = true;
+        }
+        frame.same_line();
+        frame.text_disabled(tr(lang, "(Esc while setting = clear)", "(Esc при назначении = очистить)"));
+
+        if let Some(table) = frame.begin_table_header_with_flags(
+            table_id,
+            [
+                TableColumnSetup::new(tr(lang, "Action", "Действие")),
+                TableColumnSetup::new(tr(lang, "Keybind", "Клавиша")),
+                TableColumnSetup::with_flags_and_init_width_or_weight(
+                    tr(lang, "Set", "Назн."),
+                    TableColumnFlags::WIDTH_FIXED,
+                    Self::CONTROL_BUTTON_WIDTH,
+                ),
+                TableColumnSetup::with_flags_and_init_width_or_weight(
+                    tr(lang, "Clear", "Очист."),
+                    TableColumnFlags::WIDTH_FIXED,
+                    Self::CONTROL_BUTTON_WIDTH,
+                ),
+                TableColumnSetup::with_flags_and_init_width_or_weight(
+                    tr(lang, "Default", "Сброс"),
+                    TableColumnFlags::WIDTH_FIXED,
+                    Self::CONTROL_BUTTON_WIDTH,
+                ),
+            ],
+            TableFlags::ROW_BG | TableFlags::BORDERS,
+        ) {
+            for (binding, keys) in &mut keybindings.bindings {
+                modified |= self.binding_entry(binding, keys, frame, lang);
+            }
+            table.end();
+        }
+
+        // Disable all bindings while recording a new one.
+        if self.current_binding.is_some() {
+            keybindings.disable_bindings();
+            modified |= self.update_current_keys(frame, keybindings);
+        }
+
+        if modified {
+            keybindings.save_to_file(save_path);
+        }
+        modified
+    }
+
+    fn binding_entry(
+        &mut self,
+        binding: &Binding,
+        keys: &mut Option<KeyCombination>,
+        frame: &imgui::Ui,
+        lang: Language,
+    ) -> bool {
+        let mut modified = false;
         frame.table_next_column();
-        frame.text(format!("{}", binding));
+        frame.text(binding.localized_label(lang));
 
         frame.table_next_column();
-        let is_setting_binding = matches!(self.current_binding, Some(_));
-        let text = if is_setting_binding && *binding == self.current_binding.unwrap() {
-            frame.text_colored(Self::CANCEL_COLOR, self.current_keys.to_string());
-            "Cancel"
+        let is_setting_binding = self.current_binding == Some(*binding);
+        let text = if is_setting_binding {
+            if self.current_keys.is_valid() {
+                frame.text_colored(Self::CANCEL_COLOR, self.current_keys.to_string());
+            } else {
+                frame.text_colored([1.0, 0.85, 0.35, 1.0], tr(lang, "Press key(s)...", "Нажмите клавишу..."));
+            }
+            tr(lang, "Cancel", "Отмена")
         } else {
-            let name =
-                if let Some(keycombination) = keys { keycombination.to_string() } else { String::from("Not set") };
+            let name = keys
+                .as_ref()
+                .map(|kc| kc.to_string())
+                .unwrap_or_else(|| tr(lang, "Not set", "Не задано").to_owned());
             frame.text(name);
-            "Set"
+            tr(lang, "Set", "Назн.")
         };
 
         frame.table_next_column();
@@ -325,77 +473,121 @@ impl KeybindWindow {
 
         frame.table_next_column();
         if frame.button_with_size(
-            format!("Default###default{}", binding),
+            format!("{}###clr_{}", tr(lang, "Clear", "Очист."), binding),
+            [Self::CONTROL_BUTTON_WIDTH, Self::CONTROL_BUTTON_HEIGHT],
+        ) {
+            *keys = None;
+            if self.current_binding == Some(*binding) {
+                self.current_binding = None;
+            }
+            modified = true;
+        }
+
+        frame.table_next_column();
+        if frame.button_with_size(
+            format!("{}###default{}", tr(lang, "Default", "Сброс"), binding),
             [Self::CONTROL_BUTTON_WIDTH, Self::CONTROL_BUTTON_HEIGHT],
         ) {
             *keys = binding.default_binding();
-            self.current_binding = None;
+            if self.current_binding == Some(*binding) {
+                self.current_binding = None;
+            }
+            modified = true;
         }
+        modified
     }
 
-    fn update_current_keys(&mut self, frame: &imgui::Ui, bindings: &mut Keybindings) {
+    fn update_current_keys(&mut self, frame: &imgui::Ui, bindings: &mut Keybindings) -> bool {
+        let Some(bind) = self.current_binding else {
+            return false;
+        };
         if frame.is_key_pressed(imgui::Key::Escape) {
-            bindings.update_binding(self.current_binding.unwrap(), None);
+            bindings.update_binding(bind, None);
             self.current_binding = None;
-        } else {
-            let keys = frame.get_held_keys(false, true);
-            if keys.len() == 0 {
-                // if we have pressed keys before, update the keybinding and the key combination is valid
-                if self.last_keycodes.len() != 0 && self.current_keys.is_valid() {
-                    bindings.update_binding(self.current_binding.unwrap(), Some(self.current_keys.clone()));
-                    self.current_binding = None;
-                }
-            } else {
-                // figure out which keys have been newly pressed
-                let new_keys: Vec<imgui::Key> = keys
-                    .iter()
-                    .filter_map(|key| if !self.last_keycodes.contains(key) { Some(*key) } else { None })
-                    .collect();
-                if new_keys.len() > 0 {
-                    // setup new keys, order them by when they were pressed, filter buttons that are no longer pressed
-                    self.last_keycodes = self
-                        .last_keycodes
-                        .iter()
-                        .chain(new_keys.iter())
-                        .filter_map(|key| if keys.contains(key) { Some(*key) } else { None })
-                        .collect();
-                    self.current_keys = KeyCombination::from(&self.last_keycodes);
-                }
+            return true;
+        }
+        let keys = frame.get_held_keys(false, true);
+        if keys.is_empty() {
+            if !self.last_keycodes.is_empty() && self.current_keys.is_valid() {
+                bindings.update_binding(bind, Some(self.current_keys.clone()));
+                self.current_binding = None;
+                return true;
             }
+        } else {
+            let new_keys: Vec<imgui::Key> = keys
+                .iter()
+                .filter_map(|key| if !self.last_keycodes.contains(key) { Some(*key) } else { None })
+                .collect();
+            if !new_keys.is_empty() {
+                self.last_keycodes = self
+                    .last_keycodes
+                    .iter()
+                    .chain(new_keys.iter())
+                    .filter_map(|key| if keys.contains(key) { Some(*key) } else { None })
+                    .collect();
+                self.current_keys = KeyCombination::from(&self.last_keycodes);
+            }
+        }
+        false
+    }
+}
+
+pub struct KeybindWindow {
+    editor: KeybindEditorState,
+    is_open: bool,
+}
+
+impl KeybindWindow {
+    pub fn new() -> Self {
+        Self {
+            editor: KeybindEditorState::new(),
+            is_open: true,
         }
     }
 }
 
 impl KeyCombination {
-    pub fn pressed(&self, frame: &imgui::Ui) -> bool {
-        let mut pressed = false;
-
-        // only check if a button is pressed if that button is required. Ignore additionally pressed modifier keys.
-        if !(self.ctrl && !frame.io().key_ctrl)
-            && !(self.alt && !frame.io().key_alt)
-            && !(self.shift && !frame.io().key_shift)
+    fn modifiers_match(&self, frame: &imgui::Ui) -> bool {
+        if (self.ctrl && !frame.io().key_ctrl)
+            || (self.alt && !frame.io().key_alt)
+            || (self.shift && !frame.io().key_shift)
         {
-            if self.keycodes.len() == 1 {
-                pressed = frame.is_key_index_pressed(self.keycodes[0] as _);
-            } else {
-                for (i, key) in self.keycodes.iter().enumerate() {
-                    if i == self.keycodes.len() - 1 {
-                        // check if the final key was just pressed
-                        // todo: check last key instead of no repeat?
-                        pressed = frame.is_key_index_pressed_no_repeat(*key as _);
-                    } else if !frame.is_key_index_down(*key as _) {
-                        // and break if any of the other keys aren't.
-                        break;
-                    }
+            return false;
+        }
+        if self.keycodes.len() == 1 && ((!self.ctrl && frame.io().key_ctrl) || (!self.alt && frame.io().key_alt)) {
+            return false;
+        }
+        true
+    }
+
+    pub fn pressed(&self, frame: &imgui::Ui) -> bool {
+        if !self.modifiers_match(frame) {
+            return false;
+        }
+        let mut pressed = false;
+        if self.keycodes.len() == 1 {
+            pressed = frame.is_key_index_pressed(self.keycodes[0] as _);
+        } else {
+            for (i, key) in self.keycodes.iter().enumerate() {
+                if i == self.keycodes.len() - 1 {
+                    pressed = frame.is_key_index_pressed_no_repeat(*key as _);
+                } else if !frame.is_key_index_down(*key as _) {
+                    break;
                 }
             }
         }
-
         pressed
     }
 
+    pub fn down(&self, frame: &imgui::Ui) -> bool {
+        if self.keycodes.is_empty() || !self.modifiers_match(frame) {
+            return false;
+        }
+        self.keycodes.iter().all(|key| frame.is_key_index_down(*key as _))
+    }
+
     pub fn is_valid(&self) -> bool {
-        self.keycodes.len() > 0
+        !self.keycodes.is_empty()
     }
 }
 

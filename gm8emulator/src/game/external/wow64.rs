@@ -64,11 +64,15 @@ impl ChildProcess {
             ))
         }
         let mut child = if cfg!(windows) {
-            process::Command::new(process_path)
-                .arg(dll::PROTOCOL_VERSION.to_string())
+            #[cfg(windows)]
+            use std::os::windows::process::CommandExt;
+            let mut cmd = process::Command::new(process_path);
+            cmd.arg(dll::PROTOCOL_VERSION.to_string())
                 .stdin(process::Stdio::piped())
-                .stdout(process::Stdio::piped())
-                .spawn()
+                .stdout(process::Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            cmd.spawn()
         } else {
             let mut wineprefix = std::env::current_dir().unwrap();
             wineprefix.push("opengmk-wine");
