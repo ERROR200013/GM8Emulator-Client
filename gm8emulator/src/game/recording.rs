@@ -2632,6 +2632,13 @@ impl UIState<'_> {
             match std::mem::replace(&mut self.frame_stepper_req, FrameStepperRequest::None) {
                 FrameStepperRequest::Backward => self.step_record_backward(),
                 FrameStepperRequest::Forward => self.step_record_forward(),
+                FrameStepperRequest::SeekTo(target) => {
+                    if self.startup_successful {
+                        self.err_string = None;
+                        self.game_running = true;
+                        self.seek_record_frame(target);
+                    }
+                },
                 FrameStepperRequest::None => {},
             }
 

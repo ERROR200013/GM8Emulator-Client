@@ -26,6 +26,7 @@ pub enum FrameStepperRequest {
     None,
     Backward,
     Forward,
+    SeekTo(usize),
 }
 
 pub struct EmulatorContext<'a> {
