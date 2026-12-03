@@ -1211,12 +1211,19 @@ impl RendererTrait for RendererImpl {
             .and_then(|rect| self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| *o))
         {
             unsafe {
-                let mut prev_read_fbo = 0;
-                self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
-                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, fbo_id);
+                let mut prev_draw_fbo = 0;
+                self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+                let scissor_was_enabled = self.gl.IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
+                if scissor_was_enabled {
+                    self.gl.Disable(gl::SCISSOR_TEST);
+                }
+                self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo_id);
                 self.gl.ClearColor(col.r as f32, col.g as f32, col.b as f32, 1.0);
                 self.gl.Clear(gl::COLOR_BUFFER_BIT);
-                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as _);
+                self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, prev_draw_fbo as _);
+                if scissor_was_enabled {
+                    self.gl.Enable(gl::SCISSOR_TEST);
+                }
             }
         }
         self.mark_dynamic_textures_dirty();

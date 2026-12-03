@@ -1748,16 +1748,18 @@ impl Game {
         let (bg_index, x, y, w, h, colour, alpha) = expect_args!(args, [int, real, real, real, real, int, real])?;
         if let Some(background) = self.assets.backgrounds.get_asset(bg_index) {
             if let Some(atlas_ref) = background.atlas_ref {
-                self.renderer.draw_sprite(
-                    atlas_ref,
-                    x.into(),
-                    y.into(),
-                    (w / background.width.into()).into(),
-                    (h / background.height.into()).into(),
-                    0.0,
-                    colour,
-                    alpha.into(),
-                );
+                if background.width > 0 && background.height > 0 {
+                    self.renderer.draw_sprite(
+                        atlas_ref,
+                        x.into(),
+                        y.into(),
+                        (w / background.width.into()).into(),
+                        (h / background.height.into()).into(),
+                        0.0,
+                        colour,
+                        alpha.into(),
+                    );
+                }
             }
             Ok(Default::default())
         } else {
@@ -2372,18 +2374,22 @@ impl Game {
     pub fn draw_surface_stretched(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, x, y, w, h) = expect_args!(args, [int, any, any, real, real])?;
         if let Some(surf) = self.surfaces.get(surf_id) {
-            let xscale = w / surf.width.into();
-            let yscale = h / surf.height.into();
-            self.draw_surface_ext(&[
-                surf_id.into(),
-                x,
-                y,
-                xscale.into(),
-                yscale.into(),
-                0.into(),
-                0xffffff.into(),
-                1.into(),
-            ])
+            if surf.width > 0 && surf.height > 0 {
+                let xscale = w / surf.width.into();
+                let yscale = h / surf.height.into();
+                self.draw_surface_ext(&[
+                    surf_id.into(),
+                    x,
+                    y,
+                    xscale.into(),
+                    yscale.into(),
+                    0.into(),
+                    0xffffff.into(),
+                    1.into(),
+                ])
+            } else {
+                Ok(Default::default())
+            }
         } else {
             Ok(Default::default())
         }
@@ -2392,9 +2398,13 @@ impl Game {
     pub fn draw_surface_stretched_ext(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, x, y, w, h, colour, alpha) = expect_args!(args, [int, any, any, real, real, any, any])?;
         if let Some(surf) = self.surfaces.get(surf_id) {
-            let xscale = w / surf.width.into();
-            let yscale = h / surf.height.into();
-            self.draw_surface_ext(&[surf_id.into(), x, y, xscale.into(), yscale.into(), 0.into(), colour, alpha])
+            if surf.width > 0 && surf.height > 0 {
+                let xscale = w / surf.width.into();
+                let yscale = h / surf.height.into();
+                self.draw_surface_ext(&[surf_id.into(), x, y, xscale.into(), yscale.into(), 0.into(), colour, alpha])
+            } else {
+                Ok(Default::default())
+            }
         } else {
             Ok(Default::default())
         }

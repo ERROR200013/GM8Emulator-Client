@@ -6,6 +6,34 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DrawLayer {
+    Instance,
+    Tile,
+    Particle,
+}
+
+fn select_next_draw_layer(inst_depth: Option<Real>, tile_depth: Option<Real>, part_depth: Option<Real>) -> DrawLayer {
+    let cmp_opt = |a: Option<Real>, b: Option<Real>| -> std::cmp::Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => a.cmp_nan_first(&b),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    };
+    if part_depth.is_some()
+        && cmp_opt(part_depth, inst_depth).is_ge()
+        && cmp_opt(part_depth, tile_depth).is_ge()
+    {
+        DrawLayer::Particle
+    } else if tile_depth.is_some() && cmp_opt(tile_depth, inst_depth).is_gt() {
+        DrawLayer::Tile
+    } else {
+        DrawLayer::Instance
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Halign {
     Left,
@@ -463,17 +491,19 @@ impl Game {
                     let inst_depth = idx_opt_inst.map(|h| self.room.instance_list.get(h).depth.get());
                     let tile_depth = idx_opt_tile.map(|h| self.room.tile_list.get(h).depth.get());
                     let part_depth = idx_opt_part.map(|h| self.particles.get_system(h).unwrap().depth);
-                    if part_depth < inst_depth && part_depth < tile_depth {
-                        if inst_depth < tile_depth {
+                    match select_next_draw_layer(inst_depth, tile_depth, part_depth) {
+                        DrawLayer::Particle => {
+                            draw_part_syst(self, idx_opt_part.unwrap());
+                            iter_part_v = iter_part.next(&self.particles);
+                        },
+                        DrawLayer::Tile => {
                             draw_tile(self, idx_opt_tile.unwrap());
                             iter_tile_v = iter_tile.next(&self.room.tile_list);
-                        } else {
+                        },
+                        DrawLayer::Instance => {
                             draw_instance(self, idx_opt_inst.unwrap())?;
                             iter_inst_v = iter_inst.next(&self.room.instance_list);
-                        }
-                    } else {
-                        draw_part_syst(self, idx_opt_part.unwrap());
-                        iter_part_v = iter_part.next(&self.particles);
+                        },
                     }
                 },
             }
@@ -671,5 +701,45 @@ impl Game {
 
             cursor_y += line_height;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_layer_depth_ordering_respects_missing_layers_and_nan() {
+        // Particle foreground (-100) vs background instance (+100) with no tiles -> instance draws first
+        assert_eq!(
+            select_next_draw_layer(Some(Real::from(100.0)), None, Some(Real::from(-100.0))),
+            DrawLayer::Instance
+        );
+
+        // Particle depth in the middle -> highest depth draws first: Instance (100), Particle (50), Tile (0)
+        assert_eq!(
+            select_next_draw_layer(Some(Real::from(100.0)), Some(Real::from(0.0)), Some(Real::from(50.0))),
+            DrawLayer::Instance
+        );
+        assert_eq!(
+            select_next_draw_layer(None, Some(Real::from(0.0)), Some(Real::from(50.0))),
+            DrawLayer::Particle
+        );
+        assert_eq!(
+            select_next_draw_layer(None, Some(Real::from(0.0)), None),
+            DrawLayer::Tile
+        );
+
+        // Particle deepest -> particle draws first
+        assert_eq!(
+            select_next_draw_layer(Some(Real::from(100.0)), Some(Real::from(50.0)), Some(Real::from(200.0))),
+            DrawLayer::Particle
+        );
+
+        // NaN depth should never panic
+        let nan = Real::from(f64::NAN);
+        let _ = select_next_draw_layer(Some(nan), Some(Real::from(10.0)), Some(Real::from(-5.0)));
+        let _ = select_next_draw_layer(Some(Real::from(10.0)), Some(nan), Some(Real::from(-5.0)));
+        let _ = select_next_draw_layer(Some(Real::from(10.0)), Some(Real::from(0.0)), Some(nan));
     }
 }

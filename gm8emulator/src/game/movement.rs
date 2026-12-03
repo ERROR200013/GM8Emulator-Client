@@ -106,7 +106,7 @@ impl Game {
                         },
                         _ => {
                             // Stop
-                            instance.path_position.set(1.into());
+                            instance.path_position.set(if reversed { Real::from(0.0) } else { Real::from(1.0) });
                             instance.path_index.set(-1);
                         },
                     }

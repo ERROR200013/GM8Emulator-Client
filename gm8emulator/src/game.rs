@@ -1948,7 +1948,7 @@ impl Game {
         // Update some stored vars
         let mut room_state = room_state;
         std::mem::swap(&mut self.room, &mut room_state);
-        if self.room.persistent && !self.game_start {
+        if room_state.persistent && !self.game_start {
             self.stored_rooms.push(room_state);
         }
         // clearing input here breaks direct keyboard checks, so just step instead
@@ -1958,9 +1958,11 @@ impl Game {
         self.particles.effect_clear();
         self.cursor_sprite_frame = 0;
 
-        // Load all tiles in new room
-        for tile in room.tiles.iter() {
-            self.room.tile_list.insert(tile.clone());
+        // Load all tiles in new room, unless they already exist due to persistence
+        if !is_stored {
+            for tile in room.tiles.iter() {
+                self.room.tile_list.insert(tile.clone());
+            }
         }
 
         // Load all instances in new room, unless they already exist due to persistence
@@ -3153,6 +3155,9 @@ impl Game {
         // AABB passed - now we do precise pixel checks in the intersection of the two rectangles.
         // Collision cannot be true if either instance does not have a sprite.
         if let (Some(sprite1), Some(sprite2)) = (sprite1, sprite2) {
+            if sprite1.colliders.is_empty() || sprite2.colliders.is_empty() {
+                return false;
+            }
             // Get the colliders we're going to be colliding with
             let collider1 = match if sprite1.per_frame_colliders {
                 sprite1

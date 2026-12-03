@@ -171,6 +171,7 @@ pub fn end_replay_batch(
     ui_height: u16,
 ) {
     game.renderer.set_suppress_draws(false);
+    game.renderer.reset_target();
     game.renderer
         .resize_framebuffer(u32::from(ui_width.max(1)), u32::from(ui_height.max(1)), true);
     game.renderer.set_view(
@@ -200,6 +201,7 @@ pub fn step_replay_frame(
     begin_replay_batch(game, renderer_state);
     let err = step_replay_frame_in_batch(game, replay_frame, false);
 
+    game.renderer.reset_target();
     game.renderer
         .resize_framebuffer(u32::from(ui_width.max(1)), u32::from(ui_height.max(1)), true);
     if restore_ui_state {
