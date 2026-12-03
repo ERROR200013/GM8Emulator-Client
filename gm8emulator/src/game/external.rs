@@ -3,7 +3,7 @@ mod dummy;
 pub mod win32;
 mod wow64;
 
-use crate::{gml, gml::Function, types::ID};
+use crate::{game::audio::ext_audio::ExtAudioDll, gml, gml::Function, types::ID};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -22,6 +22,7 @@ pub use native::NativeExternal;
 pub enum Call {
     Dummy(gml::Value),
     Emulated(Function),
+    AudioEmulated(ExtAudioDll),
     Native(NativeExternal),
     Ipc(ipc::IpcExternal),
 }
@@ -55,6 +56,9 @@ impl ExternalManager {
     }
 
     fn make_call(&mut self, signature: &dll::ExternalSignature) -> Result<Call, String> {
+        if let Some(audio_dll) = Self::detect_audio_dll(&signature.dll) {
+            return Ok(Call::AudioEmulated(audio_dll));
+        }
         if let Some(dummy) = self.should_dummy(&signature) {
             return Ok(Call::Dummy(dummy))
         }
@@ -62,6 +66,21 @@ impl ExternalManager {
             Ok(Call::Native(self.native_manager.define(&signature)?))
         } else {
             Ok(Call::Ipc(self.ipc_manager.define(&signature)?))
+        }
+    }
+
+    fn detect_audio_dll(dll: &str) -> Option<ExtAudioDll> {
+        let norm = dll.replace('\\', "/");
+        let name = Path::new(&norm).file_name().and_then(|oss| oss.to_str()).unwrap_or(dll);
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("fmod") {
+            Some(ExtAudioDll::GmFmodSimple)
+        } else if lower == "ssound.dll" || lower == "supersound.dll" {
+            Some(ExtAudioDll::SuperSound)
+        } else if lower == "caster.dll" {
+            Some(ExtAudioDll::Caster)
+        } else {
+            None
         }
     }
 

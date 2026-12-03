@@ -1,3 +1,4 @@
+pub mod ext_audio;
 mod mixer;
 mod mp3;
 mod resampler;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::Write,
+    path::Path,
     process::{self, Child, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -27,10 +29,11 @@ use udon::{
 };
 
 use self::{
+    ext_audio::{ExtAudioDll, ExtAudioManager, ExtAudioSnapshot, MixerEmitCtx},
     mixer::{Mixer, MixerHandle},
     mp3::Mp3Player,
     resampler::{LinearResampler, SkipSource},
-    wav_compat::{detect_and_normalize_audio, DetectedAudio},
+    wav_compat::{detect_and_normalize_audio, transcode_to_wav_with_ffmpeg, DetectedAudio, FfmpegAudioInput},
 };
 
 fn default_sound_params() -> Arc<SoundParams> {
@@ -72,6 +75,7 @@ pub struct AudioManager {
     multimedia_end: Option<(i32, Option<u128>)>,
     play_start_times: HashMap<i32, u128>,
     multimedia_start_time: Option<(i32, u128)>,
+    ext_audio: ExtAudioManager,
     audio_recorder: Option<Child>,
     capture_sample_rem: u32,
 }
@@ -197,6 +201,7 @@ impl AudioManager {
                 multimedia_end: None,
                 play_start_times: HashMap::new(),
                 multimedia_start_time: None,
+                ext_audio: ExtAudioManager::new(),
                 audio_recorder: Some(audio_recorder),
                 capture_sample_rem: 0,
             })
@@ -228,6 +233,7 @@ impl AudioManager {
                 multimedia_end: None,
                 play_start_times: HashMap::new(),
                 multimedia_start_time: None,
+                ext_audio: ExtAudioManager::new(),
                 audio_recorder: None,
                 capture_sample_rem: 0,
             })
@@ -253,6 +259,7 @@ impl AudioManager {
             multimedia_end: None,
             play_start_times: HashMap::new(),
             multimedia_start_time: None,
+            ext_audio: ExtAudioManager::new(),
             audio_recorder: None,
             capture_sample_rem: 0,
         }
@@ -349,7 +356,7 @@ impl AudioManager {
         use_3d: bool,
         exclusive: bool,
     ) -> FileType {
-        match detect_and_normalize_audio(ext, data.clone()) {
+        let loaded = match detect_and_normalize_audio(ext, data.clone()) {
             DetectedAudio::Mp3(bytes) => {
                 self.add_mp3(bytes, sound_id).map(FileType::Mp3).unwrap_or(FileType::None)
             },
@@ -360,13 +367,23 @@ impl AudioManager {
             DetectedAudio::Unknown => {
                 if let Some(wav) = self.add_wav(data.clone(), sound_id, volume, use_3d, exclusive) {
                     FileType::Wav(wav)
-                } else if let Some(mp3) = self.add_mp3(data, sound_id) {
+                } else if let Some(mp3) = self.add_mp3(data.clone(), sound_id) {
                     FileType::Mp3(mp3)
                 } else {
                     FileType::None
                 }
             },
+        };
+        if !matches!(loaded, FileType::None) {
+            return loaded;
         }
+        // Fallback: transcode .ogg/.flac/.wma/quirky containers via FFmpeg into PCM WAV
+        if let Some(wav_bytes) = transcode_to_wav_with_ffmpeg(FfmpegAudioInput::Bytes(&data)) {
+            if let Some(wav) = self.add_wav(wav_bytes, sound_id, volume, use_3d, exclusive) {
+                return FileType::Wav(wav);
+            }
+        }
+        FileType::None
     }
 
     pub fn play_mp3(&mut self, handle: &Mp3Handle, start_time: u128) {
@@ -487,7 +504,7 @@ impl AudioManager {
         self.multimedia_end = None;
         self.multimedia_start_time = None;
         if self.should_emit() {
-            let _ = self.mixer_handle.stop_all();
+            let _ = self.mixer_handle.stop_builtin();
         }
     }
 
@@ -676,6 +693,53 @@ impl AudioManager {
                 _ => (),
             }
         }
+
+        let emit_ctx = MixerEmitCtx {
+            handle: &self.mixer_handle,
+            sample_rate: self.mixer_sample_rate,
+            channel_count: self.mixer_channel_count,
+            should_emit: self.should_emit(),
+        };
+        self.ext_audio.sync_to_mixer(&emit_ctx, current_time);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_external_audio(
+        &mut self,
+        dll: ExtAudioDll,
+        symbol: &str,
+        ret_type: crate::game::external::dll::ValueType,
+        args: &[crate::gml::Value],
+        decode_str: &dyn Fn(&crate::gml::String) -> String,
+        search_dirs: &[&Path],
+        current_time_ns: u128,
+        speculative_sim: bool,
+    ) -> crate::gml::Value {
+        let emit_ctx = MixerEmitCtx {
+            handle: &self.mixer_handle,
+            sample_rate: self.mixer_sample_rate,
+            channel_count: self.mixer_channel_count,
+            should_emit: self.should_emit() && !speculative_sim,
+        };
+        self.ext_audio.call(
+            dll,
+            symbol,
+            ret_type,
+            args,
+            decode_str,
+            search_dirs,
+            current_time_ns,
+            speculative_sim,
+            &emit_ctx,
+        )
+    }
+
+    pub fn ext_audio_snapshot(&self) -> ExtAudioSnapshot {
+        self.ext_audio.snapshot()
+    }
+
+    pub fn restore_ext_audio_snapshot(&mut self, snap: ExtAudioSnapshot) {
+        self.ext_audio.restore_snapshot(snap);
     }
 
     pub fn set_global_volume(&self, vol: f64) {
@@ -714,6 +778,7 @@ impl AudioManager {
         self.multimedia_end = state.multimedia_end;
         self.play_start_times.clear();
         self.multimedia_start_time = None;
+        self.ext_audio.reset_logical();
     }
 
     pub fn global_volume_bits(&self) -> u32 {
@@ -1087,5 +1152,199 @@ mod tests {
             faded_amp,
             buf[0]
         );
+    }
+
+    fn val_real(v: crate::gml::Value) -> f64 {
+        match v {
+            crate::gml::Value::Real(r) => f64::from(r),
+            _ => panic!("expected Real"),
+        }
+    }
+
+    fn val_str(v: crate::gml::Value) -> String {
+        match v {
+            crate::gml::Value::Str(s) => s.decode(encoding_rs::UTF_8).into_owned(),
+            _ => panic!("expected Str"),
+        }
+    }
+
+    #[test]
+    fn gmfmodsimple_emulation_plays_scales_survives_stop_builtin_and_stops() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_fmod_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("bgm.wav");
+        std::fs::write(&wav_path, build_test_pcm16_wav(4800, 48000, 16384)).unwrap();
+
+        let mut mgr = AudioManager::new_for_test(48000, 2, true);
+        let dec = |s: &crate::gml::String| s.decode(encoding_rs::UTF_8).into_owned();
+        let dirs = [dir.as_path()];
+        let rt = crate::game::external::dll::ValueType::Real;
+
+        assert_eq!(val_real(mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODinit", rt, &[], &dec, &dirs, 0, false)), 1.0);
+        let snd = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODSoundAdd",
+            rt,
+            &[crate::gml::Value::Str("BGM.WAV".into()), 0.into(), 1.into()],
+            &dec,
+            &dirs,
+            0,
+            false,
+        ));
+        assert!(snd >= 1.0);
+
+        // Start paused -> verify paused=1 produces 0 output -> set volume 0.5 -> unpause -> mixes ~0.25!
+        let inst = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODSoundLoop",
+            rt,
+            &[snd.into(), 1.into()],
+            &dec,
+            &dirs,
+            0,
+            false,
+        ));
+        assert!(inst >= 1.0);
+        let mut buf = [0.0f32; 64];
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert_eq!(buf[0], 0.0);
+
+        mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODInstanceSetVolume", rt, &[inst.into(), 0.5.into()], &dec, &dirs, 0, false);
+        mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODInstanceSetPaused", rt, &[inst.into(), 0.into()], &dec, &dirs, 0, false);
+        assert_eq!(val_real(mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODInstanceIsPlaying", rt, &[inst.into()], &dec, &dirs, 100, false)), 1.0);
+
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        let expected_half = (16384.0 / 32767.0) * 0.5;
+        assert!((buf[0] - expected_half).abs() < 1e-3, "got {}, expected {}", buf[0], expected_half);
+
+        // Built-in GM8 sound_stop_all() must NOT kill FMOD music!
+        mgr.stop_all();
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert!((buf[0] - expected_half).abs() < 1e-3);
+
+        // FMODGroupSetVolume scales it live
+        mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODGroupSetVolume", rt, &[0.into(), 0.5.into()], &dec, &dirs, 200, false);
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        let expected_quarter = (16384.0 / 32767.0) * 0.25;
+        assert!((buf[0] - expected_quarter).abs() < 1e-3);
+
+        // Stopping FMOD instance silences it cleanly
+        mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODInstanceStop", rt, &[inst.into()], &dec, &dirs, 300, false);
+        assert_eq!(val_real(mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODInstanceIsPlaying", rt, &[inst.into()], &dec, &dirs, 300, false)), 0.0);
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert_eq!(buf[0], 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supersound_and_caster_emulation_mix_and_stop() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_sscaster_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("track.wav"), build_test_pcm16_wav(4800, 48000, 16384)).unwrap();
+
+        let mut mgr = AudioManager::new_for_test(48000, 2, true);
+        let dec = |s: &crate::gml::String| s.decode(encoding_rs::UTF_8).into_owned();
+        let dirs = [dir.as_path()];
+        let rt = crate::game::external::dll::ValueType::Real;
+        let st = crate::game::external::dll::ValueType::Str;
+
+        // SuperSound
+        assert_eq!(val_str(mgr.call_external_audio(ExtAudioDll::SuperSound, "SS_Init", st, &[], &dec, &dirs, 0, false)), "Yes");
+        let ss = val_real(mgr.call_external_audio(ExtAudioDll::SuperSound, "SS_LoadSound", rt, &[crate::gml::Value::Str("track.wav".into())], &dec, &dirs, 0, false));
+        assert!(ss >= 1.0);
+        mgr.call_external_audio(ExtAudioDll::SuperSound, "SS_LoopSound", rt, &[ss.into()], &dec, &dirs, 0, false);
+        mgr.call_external_audio(ExtAudioDll::SuperSound, "SS_SetSoundVol", rt, &[ss.into(), 5000.into()], &dec, &dirs, 0, false);
+        let mut buf = [0.0f32; 64];
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        let expected_half = (16384.0 / 32767.0) * 0.5;
+        assert!((buf[0] - expected_half).abs() < 1e-3);
+        mgr.call_external_audio(ExtAudioDll::SuperSound, "SS_StopSound", rt, &[ss.into()], &dec, &dirs, 0, false);
+
+        // Caster
+        let cs = val_real(mgr.call_external_audio(ExtAudioDll::Caster, "caster_load", rt, &[crate::gml::Value::Str("track.wav".into())], &dec, &dirs, 0, false));
+        assert!(cs >= 1.0);
+        mgr.call_external_audio(ExtAudioDll::Caster, "caster_loop", rt, &[cs.into(), 0.5.into()], &dec, &dirs, 0, false);
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert!((buf[0] - expected_half).abs() < 1e-3);
+        mgr.call_external_audio(ExtAudioDll::Caster, "caster_stop_all", rt, &[], &dec, &dirs, 0, false);
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert_eq!(buf[0], 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_ogg_decode_fallback_and_videodump_av_sync() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_ogg_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_wav = dir.join("src.wav");
+        let ogg_path = dir.join("bgm.ogg");
+
+        // Build 1.2s of 440Hz sine WAV so Vorbis cleanly encodes non-DC signal
+        let sr = 44100u32;
+        let frames = (sr as usize) * 6 / 5;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = ((i as f64) * 2.0 * std::f64::consts::PI * 440.0 / f64::from(sr)).sin();
+            pcm.extend_from_slice(&((s * 12000.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&src_wav, build_wav(1, 1, sr, 16, &[], &pcm)).unwrap();
+
+        let ffmpeg_bin = crate::game::resolve_ffmpeg_bin(Path::new(".")).expect("FFmpeg must exist for test");
+        let status = std::process::Command::new(&ffmpeg_bin)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src_wav)
+            .args(["-c:a", "libvorbis", "-q:a", "4"])
+            .arg(&ogg_path)
+            .status()
+            .expect("run ffmpeg vorbis");
+        assert!(status.success(), "FFmpeg vorbis encoding must succeed");
+
+        // 1. Direct built-in load_sound_data(".ogg", ...) fallback
+        let mut mgr = AudioManager::new_for_test(48000, 2, true);
+        let ogg_bytes = std::fs::read(&ogg_path).unwrap().into_boxed_slice();
+        let ft = mgr.load_sound_data(b".ogg", ogg_bytes, 0, 1.0, false, false);
+        assert!(matches!(ft, FileType::Wav(_)), "load_sound_data must decode .ogg via FFmpeg fallback");
+
+        // 2. External FMODSoundAdd("bgm.ogg") + VideoDump 50-frame capture_audio sync (exact 48,000 stereo frames!)
+        let dec = |s: &crate::gml::String| s.decode(encoding_rs::UTF_8).into_owned();
+        let dirs = [dir.as_path()];
+        let rt = crate::game::external::dll::ValueType::Real;
+        let fmod_snd = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODSoundAdd",
+            rt,
+            &[crate::gml::Value::Str("bgm.ogg".into()), 0.into(), 1.into()],
+            &dec,
+            &dirs,
+            0,
+            false,
+        ));
+        assert!(fmod_snd >= 1.0);
+        mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODSoundLoop", rt, &[fmod_snd.into()], &dec, &dirs, 0, false);
+
+        // Also play a built-in WAV SFX simultaneously
+        let sfx = mgr.add_wav(build_test_pcm16_wav(4800, 48000, 4096), 1, 1.0, false, false).unwrap();
+        mgr.play_wav(&sfx, 0);
+
+        let cap_wav = dir.join("cap.f32");
+        let (tx, rx) = mpsc::sync_channel::<Sample>(128 * 1024);
+        mgr.sample_sender = Some(tx);
+        for _ in 0..50 {
+            mgr.capture_audio();
+        }
+        drop(mgr.sample_sender.take());
+        let captured: Vec<f32> = rx.try_iter().collect();
+        // 50 frames @ 50fps = 1.000s => 48000 stereo frames * 2 channels = 96000 samples exact!
+        assert_eq!(captured.len(), 96000);
+        let peak = captured.iter().copied().fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(peak > 0.1, "VideoDump captured audio must include mixed FMOD OGG + SFX (peak {})", peak);
+        let _ = cap_wav;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

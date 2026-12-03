@@ -1,6 +1,7 @@
 use crate::{
     game::{
-        audio::AudioState, draw, external, includedfile::IncludedFile, model::Model, particle,
+        audio::{ext_audio::ExtAudioSnapshot, AudioState},
+        draw, external, includedfile::IncludedFile, model::Model, particle,
         pathfinding::{MpGrid, PotentialStepSettings}, replay::Event as ReplayEvent, surface::Surface,
         transition::UserTransition, Assets, Game, GameClock, Replay, RoomState, Version,
     },
@@ -479,6 +480,7 @@ pub struct SimSnapshot {
     unscaled_height: u32,
     audio_state: AudioState,
     audio_global_volume_bits: u32,
+    ext_audio_state: ExtAudioSnapshot,
     open_ini: Option<(ini::Ini, gml::String)>,
     stored_events: VecDeque<ReplayEvent>,
     replay_consume_events: bool,
@@ -581,6 +583,7 @@ impl SimSnapshot {
             unscaled_height: game.unscaled_height,
             audio_state: game.audio.state(),
             audio_global_volume_bits: game.audio.global_volume_bits(),
+            ext_audio_state: game.audio.ext_audio_snapshot(),
             open_ini: game.open_ini.clone(),
             stored_events: game.stored_events.clone(),
             replay_consume_events: game.replay_consume_events,
@@ -690,6 +693,7 @@ impl SimSnapshot {
         game.clock = self.clock.clone();
         game.audio.set_state(self.audio_state.clone());
         game.audio.set_global_volume_bits(self.audio_global_volume_bits);
+        game.audio.restore_ext_audio_snapshot(self.ext_audio_state.clone());
         game.scaling = self.scaling;
         game.unscaled_width = self.unscaled_width;
         game.unscaled_height = self.unscaled_height;

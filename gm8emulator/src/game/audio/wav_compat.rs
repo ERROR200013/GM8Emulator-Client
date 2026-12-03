@@ -8,6 +8,77 @@ pub enum DetectedAudio {
     Unknown,
 }
 
+pub enum FfmpegAudioInput<'a> {
+    Bytes(&'a [u8]),
+    FilePath(&'a std::path::Path),
+}
+
+fn cached_ffmpeg_bin() -> Option<&'static std::path::PathBuf> {
+    static FFMPEG_BIN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FFMPEG_BIN
+        .get_or_init(|| {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            crate::game::resolve_ffmpeg_bin(&exe_dir).ok()
+        })
+        .as_ref()
+}
+
+/// Decodes arbitrary audio containers (.ogg, .flac, .wma, .m4a, .opus, or quirky .wav/.mp3)
+/// into canonical 44.1kHz stereo 16-bit PCM WAV bytes via FFmpeg.
+pub fn transcode_to_wav_with_ffmpeg(input: FfmpegAudioInput<'_>) -> Option<Box<[u8]>> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let ffmpeg_bin = cached_ffmpeg_bin()?;
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.arg("-v").arg("error").arg("-nostdin");
+    match input {
+        FfmpegAudioInput::FilePath(path) => {
+            cmd.arg("-i").arg(path).stdin(Stdio::null());
+        },
+        FfmpegAudioInput::Bytes(_) => {
+            cmd.arg("-i").arg("pipe:0").stdin(Stdio::piped());
+        },
+    }
+    cmd.args(["-vn", "-sn", "-dn", "-ar", "44100", "-ac", "2", "-f", "s16le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let writer_handle = if let FfmpegAudioInput::Bytes(bytes) = input {
+        let mut stdin = child.stdin.take()?;
+        let owned = bytes.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&owned);
+            drop(stdin);
+        }))
+    } else {
+        None
+    };
+
+    let mut pcm = Vec::new();
+    let read_res = stdout.read_to_end(&mut pcm);
+    if let Some(h) = writer_handle {
+        let _ = h.join();
+    }
+    let status = child.wait().ok()?;
+    if read_res.is_err() || !status.success() || pcm.is_empty() {
+        return None;
+    }
+
+    build_canonical_wav(1, 2, 44100, 16, &pcm)
+}
+
 const SUBTYPE_PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
 const SUBTYPE_FLOAT: [u8; 16] = [3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
 const SUBTYPE_ALAW: [u8; 16] = [6, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
@@ -192,7 +263,7 @@ fn parse_and_normalize_wav(data: Box<[u8]>) -> DetectedAudio {
     }
 }
 
-fn build_canonical_wav(
+pub(super) fn build_canonical_wav(
     format_tag: u16,
     channels: u16,
     sample_rate: u32,

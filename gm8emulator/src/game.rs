@@ -2059,10 +2059,6 @@ impl Game {
         // Run room start event for each instance
         self.run_other_event(4)?;
 
-        if self.play_type != PlayType::Record && self.video_recorder.is_some() {
-            self.write_video_frame_pixels();
-        }
-
         if self.scene_change.is_some() {
             // GM8 would have a memory leak here. We're not doing that.
             if let Some(surf) = self.surfaces.remove(trans_surf_old) {
@@ -2479,6 +2475,32 @@ impl Game {
             match &external.call {
                 external::Call::Dummy(x) => Ok(x.clone()),
                 &external::Call::Emulated(func) => func.invoke(self, context, args),
+                external::Call::AudioEmulated(dll_kind) => {
+                    let dll_kind = *dll_kind;
+                    let sym = external.signature.symbol.clone();
+                    let ret_type = external.signature.type_return;
+                    let encoding = match self.gm_version {
+                        Version::GameMaker8_0 => self.encoding,
+                        Version::GameMaker8_1 => encoding_rs::UTF_8,
+                    };
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let temp_path = PathBuf::from(self.temp_directory.decode(encoding).into_owned());
+                    let prog_path = PathBuf::from(self.program_directory.decode(encoding).into_owned());
+                    let search_dirs = [cwd.as_path(), temp_path.as_path(), prog_path.as_path()];
+                    let now = self.clock.as_nanos();
+                    let spec = self.speculative_sim;
+                    let decode_fn = |s: &gml::String| s.decode(encoding).into_owned();
+                    Ok(self.audio.call_external_audio(
+                        dll_kind,
+                        &sym,
+                        ret_type,
+                        args,
+                        &decode_fn,
+                        &search_dirs,
+                        now,
+                        spec,
+                    ))
+                },
                 external::Call::Native(_) => {
                     if self.speculative_sim {
                         return match external.signature.type_return {

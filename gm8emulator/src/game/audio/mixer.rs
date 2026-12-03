@@ -34,6 +34,7 @@ enum Command {
     AddExclusive { source: Box<dyn Source + Send + 'static>, params: Arc<SoundParams>, id: i32 },
     Fade { id: i32, params: Arc<SoundParams>, target_vol: f32, duration_frames: u64 },
     Stop(i32),
+    StopBuiltIn,
     StopAll,
 }
 
@@ -98,6 +99,15 @@ impl Source for Mixer {
                     self.fades.retain(|f| f.id != id);
                     if let Some((_, _, x)) = &self.exclusive_source {
                         if *x == id {
+                            self.exclusive_source = None;
+                        }
+                    }
+                },
+                Command::StopBuiltIn => {
+                    self.sources.retain(|(_, _, x)| *x < 0);
+                    self.fades.retain(|f| f.id < 0);
+                    if let Some((_, _, x)) = &self.exclusive_source {
+                        if *x >= 0 {
                             self.exclusive_source = None;
                         }
                     }
@@ -200,6 +210,11 @@ impl MixerHandle {
     /// Stops all sounds with a certain ID
     pub fn stop(&self, id: i32) -> Result<(), Error> {
         self.0.send(Command::Stop(id)).map_err(|_| Error::SendError)
+    }
+
+    /// Stops all built-in GM8 sounds (`id >= 0`), leaving external DLL audio (`id < 0`) playing
+    pub fn stop_builtin(&self) -> Result<(), Error> {
+        self.0.send(Command::StopBuiltIn).map_err(|_| Error::SendError)
     }
 
     /// Stops all sounds
