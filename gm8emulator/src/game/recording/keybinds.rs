@@ -42,7 +42,21 @@ pub enum Binding {
     ToggleMagnifier,
     ToggleBulletPrediction,
     ToggleWindowTrick,
+    WindowTrickArm,
+    WindowTrickApplyAdvance,
+    WindowTrickHold,
+    WindowTrickReleaseAll,
+    WindowTrickCancel,
 }
+
+pub const WINDOW_TRICK_BINDINGS: &[Binding] = &[
+    Binding::ToggleWindowTrick,
+    Binding::WindowTrickArm,
+    Binding::WindowTrickApplyAdvance,
+    Binding::WindowTrickHold,
+    Binding::WindowTrickReleaseAll,
+    Binding::WindowTrickCancel,
+];
 
 impl Display for Binding {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
@@ -76,7 +90,12 @@ impl Binding {
             Self::ToggleFuturePreview => tr(lang, "Toggle Future Trajectory Preview", "Предсказание траектории (вкл/выкл)"),
             Self::ToggleMagnifier => tr(lang, "Toggle Pixel Magnifier", "Экранная лупа (вкл/выкл)"),
             Self::ToggleBulletPrediction => tr(lang, "Toggle Bullet Trajectory Prediction", "Предсказание траектории пуль (вкл/выкл)"),
-            Self::ToggleWindowTrick => tr(lang, "Toggle Window Trick", "Окно Window Trick"),
+            Self::ToggleWindowTrick => tr(lang, "Window Trick: Toggle Window", "Window Trick: Открыть/закрыть окно"),
+            Self::WindowTrickArm => tr(lang, "Window Trick: Arm Next Frame", "Window Trick: Подготовить на кадр"),
+            Self::WindowTrickApplyAdvance => tr(lang, "Window Trick: Apply & Advance +1", "Window Trick: Применить +1 кадр"),
+            Self::WindowTrickHold => tr(lang, "Window Trick: Hold (Window Drag)", "Window Trick: Зажать (удержание окна)"),
+            Self::WindowTrickReleaseAll => tr(lang, "Window Trick: Release All Keys", "Window Trick: Отпустить все клавиши"),
+            Self::WindowTrickCancel => tr(lang, "Window Trick: Cancel Armed Jump", "Window Trick: Отменить скачок"),
         }
     }
 
@@ -107,7 +126,14 @@ impl Binding {
             Self::ToggleFuturePreview => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::P])),
             Self::ToggleMagnifier => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::G])),
             Self::ToggleBulletPrediction => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::B])),
-            Self::ToggleWindowTrick => None,
+            Self::ToggleWindowTrick => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::W])),
+            Self::WindowTrickArm => Some(KeyCombination::from(&vec![imgui::Key::ModAlt, imgui::Key::W])),
+            Self::WindowTrickApplyAdvance => {
+                Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::ModAlt, imgui::Key::W]))
+            },
+            Self::WindowTrickHold => Some(KeyCombination::from(&vec![imgui::Key::F6])),
+            Self::WindowTrickReleaseAll => Some(KeyCombination::from(&vec![imgui::Key::ModAlt, imgui::Key::R])),
+            Self::WindowTrickCancel => Some(KeyCombination::from(&vec![imgui::Key::ModAlt, imgui::Key::Backspace])),
         }
     }
 }
@@ -190,6 +216,11 @@ impl Keybindings {
         insert!(Binding::ToggleMagnifier);
         insert!(Binding::ToggleBulletPrediction);
         insert!(Binding::ToggleWindowTrick);
+        insert!(Binding::WindowTrickArm);
+        insert!(Binding::WindowTrickApplyAdvance);
+        insert!(Binding::WindowTrickHold);
+        insert!(Binding::WindowTrickReleaseAll);
+        insert!(Binding::WindowTrickCancel);
     }
 
     pub fn keybind_pressed(&self, bind: Binding, frame: &imgui::Ui) -> bool {
@@ -239,6 +270,12 @@ impl Keybindings {
             Binding::FuncPressReleasePress,
             Binding::FuncTapEveryFrame,
             Binding::FuncCactusRelease,
+            Binding::ToggleWindowTrick,
+            Binding::WindowTrickArm,
+            Binding::WindowTrickApplyAdvance,
+            Binding::WindowTrickHold,
+            Binding::WindowTrickReleaseAll,
+            Binding::WindowTrickCancel,
         ];
         RESERVED.iter().any(|bind| {
             if let Some(Some(kc)) = self.bindings.get(bind) {
@@ -274,6 +311,12 @@ impl Keybindings {
             *slot = binding.default_binding();
         }
         Self::set_default_bindings(&mut self.bindings);
+    }
+
+    pub fn reset_subset_defaults(&mut self, subset: &[Binding]) {
+        for bind in subset {
+            self.bindings.insert(*bind, bind.default_binding());
+        }
     }
 
     pub fn save_to_file(&self, path: &Path) {
@@ -409,13 +452,50 @@ impl KeybindEditorState {
         lang: Language,
         table_id: &str,
     ) -> bool {
+        self.draw_table_internal(frame, keybindings, save_path, lang, table_id, None)
+    }
+
+    pub fn draw_filtered_table(
+        &mut self,
+        frame: &imgui::Ui,
+        keybindings: &mut Keybindings,
+        save_path: &Path,
+        lang: Language,
+        table_id: &str,
+        filter: &[Binding],
+    ) -> bool {
+        self.draw_table_internal(frame, keybindings, save_path, lang, table_id, Some(filter))
+    }
+
+    fn draw_table_internal(
+        &mut self,
+        frame: &imgui::Ui,
+        keybindings: &mut Keybindings,
+        save_path: &Path,
+        lang: Language,
+        table_id: &str,
+        filter: Option<&[Binding]>,
+    ) -> bool {
         let mut modified = false;
 
-        if frame.small_button(&format!(
-            "{}###btn_reset_kb",
-            tr(lang, "Reset All Keybinds to Defaults", "Сбросить все бинды")
-        )) {
-            keybindings.reset_all_defaults();
+        let reset_lbl = if filter.is_some() {
+            format!(
+                "{}###btn_reset_kb_{}",
+                tr(lang, "Reset Section Hotkeys", "Сбросить бинды раздела"),
+                table_id
+            )
+        } else {
+            format!(
+                "{}###btn_reset_kb",
+                tr(lang, "Reset All Keybinds to Defaults", "Сбросить все бинды")
+            )
+        };
+        if frame.small_button(&reset_lbl) {
+            if let Some(subset) = filter {
+                keybindings.reset_subset_defaults(subset);
+            } else {
+                keybindings.reset_all_defaults();
+            }
             self.current_binding = None;
             modified = true;
         }
@@ -446,6 +526,11 @@ impl KeybindEditorState {
             TableFlags::ROW_BG | TableFlags::BORDERS,
         ) {
             for (binding, keys) in &mut keybindings.bindings {
+                if let Some(subset) = filter {
+                    if !subset.contains(binding) {
+                        continue;
+                    }
+                }
                 modified |= self.binding_entry(binding, keys, frame, lang);
             }
             table.end();
@@ -692,6 +777,18 @@ mod tests {
         assert_eq!(loaded.binding_display(Binding::ToggleTasAssist), "Ctrl+T");
         assert_eq!(loaded.binding_display(Binding::ToggleFuturePreview), "Ctrl+P");
         assert_eq!(loaded.binding_display(Binding::ToggleMagnifier), "Ctrl+G");
+        assert_eq!(loaded.binding_display(Binding::ToggleWindowTrick), "Ctrl+W");
+        assert_eq!(loaded.binding_display(Binding::WindowTrickArm), "Alt+W");
+        assert_eq!(loaded.binding_display(Binding::WindowTrickApplyAdvance), "Ctrl+Alt+W");
+        assert_eq!(loaded.binding_display(Binding::WindowTrickHold), "F6");
+        assert_eq!(loaded.binding_display(Binding::WindowTrickReleaseAll), "Alt+R");
+        assert_eq!(loaded.binding_display(Binding::WindowTrickCancel), "Alt+Backspace");
+
+        let mut custom = loaded;
+        custom.update_binding(Binding::WindowTrickHold, None);
+        assert_eq!(custom.binding_display(Binding::WindowTrickHold), "Not set");
+        custom.reset_subset_defaults(WINDOW_TRICK_BINDINGS);
+        assert_eq!(custom.binding_display(Binding::WindowTrickHold), "F6");
 
         let _ = std::fs::remove_file(&path);
     }

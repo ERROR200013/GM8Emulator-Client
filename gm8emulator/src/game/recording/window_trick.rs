@@ -1,6 +1,11 @@
 use crate::{
     client_settings::{tr, Language},
-    game::recording::{record_settings::GameKeySlot, window::EmulatorContext, KeyState},
+    game::recording::{
+        keybinds::{Binding, KeybindEditorState, Keybindings, WINDOW_TRICK_BINDINGS},
+        record_settings::{GameKeySlot, RecordSettings},
+        window::EmulatorContext,
+        KeyState,
+    },
     input,
 };
 use imgui::{CollapsingHeader, StyleColor};
@@ -148,8 +153,10 @@ pub struct WindowTrickState {
     pub input_mode: WindowTrickInputMode,
     pub custom_cactus_vk: u8,
     pub hold_start: Option<Instant>,
+    pub hotkey_hold_start: Option<Instant>,
     pub last_hold_ms: u64,
     pub auto_advance_on_hold_release: bool,
+    keybind_editor: KeybindEditorState,
 }
 
 impl WindowTrickState {
@@ -159,14 +166,100 @@ impl WindowTrickState {
             input_mode: WindowTrickInputMode::TimeOnly,
             custom_cactus_vk: input::ramen2vk(GameKeySlot::Jump.target_ramen_key()),
             hold_start: None,
+            hotkey_hold_start: None,
             last_hold_ms: 0,
             auto_advance_on_hold_release: false,
+            keybind_editor: KeybindEditorState::new(),
+        }
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.keybind_editor.is_capturing()
+    }
+
+    pub fn active_hold_ms(&self) -> Option<u64> {
+        self.hotkey_hold_start
+            .or(self.hold_start)
+            .map(|started| (started.elapsed().as_millis() as u64).min(MAX_WINDOW_TRICK_MS as u64))
+    }
+
+    pub fn arm_current(
+        &self,
+        new_time_delta_ms: &mut Option<u64>,
+        keyboard_state: &mut [KeyState; 256],
+        armed_special: &mut [bool; 256],
+    ) {
+        *new_time_delta_ms = (self.delta_ms > 0).then_some(self.delta_ms as u64);
+        apply_window_trick_inputs(
+            self.input_mode,
+            self.custom_cactus_vk,
+            keyboard_state,
+            armed_special,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_hotkeys(
+        &mut self,
+        frame: &imgui::Ui,
+        keybindings: &Keybindings,
+        record_settings: &mut RecordSettings,
+        new_time_delta_ms: &mut Option<u64>,
+        window_trick_advance_req: &mut bool,
+        keyboard_state: &mut [KeyState; 256],
+        armed_special: &mut [bool; 256],
+        can_advance: bool,
+    ) {
+        if keybindings.keybind_pressed(Binding::ToggleWindowTrick, frame) {
+            record_settings.window_trick_open = !record_settings.window_trick_open;
+            record_settings.save();
+        }
+        if keybindings.keybind_pressed(Binding::WindowTrickArm, frame) {
+            self.arm_current(new_time_delta_ms, keyboard_state, armed_special);
+        }
+        if keybindings.keybind_pressed(Binding::WindowTrickApplyAdvance, frame) && can_advance {
+            self.arm_current(new_time_delta_ms, keyboard_state, armed_special);
+            *window_trick_advance_req = true;
+        }
+        if keybindings.keybind_pressed(Binding::WindowTrickReleaseAll, frame) {
+            apply_window_trick_inputs(
+                WindowTrickInputMode::ReleaseAll,
+                self.custom_cactus_vk,
+                keyboard_state,
+                armed_special,
+            );
+        }
+        if keybindings.keybind_pressed(Binding::WindowTrickCancel, frame) {
+            *new_time_delta_ms = None;
+            self.hold_start = None;
+            self.hotkey_hold_start = None;
+        }
+
+        if keybindings.keybind_down(Binding::WindowTrickHold, frame) {
+            if self.hotkey_hold_start.is_none() {
+                self.hotkey_hold_start = Some(Instant::now());
+            }
+        } else if let Some(started) = self.hotkey_hold_start.take() {
+            let elapsed_ms = (started.elapsed().as_millis() as u64).clamp(1, MAX_WINDOW_TRICK_MS as u64);
+            self.last_hold_ms = elapsed_ms;
+            self.delta_ms = elapsed_ms as i32;
+            *new_time_delta_ms = Some(elapsed_ms);
+            apply_window_trick_inputs(
+                self.input_mode,
+                self.custom_cactus_vk,
+                keyboard_state,
+                armed_special,
+            );
+            if self.auto_advance_on_hold_release && can_advance {
+                *window_trick_advance_req = true;
+            }
         }
     }
 
     pub fn draw_window(&mut self, info: &mut EmulatorContext) {
         if !info.record_settings.window_trick_open {
             self.hold_start = None;
+            self.keybind_editor.cancel_capture();
             return;
         }
 
@@ -273,8 +366,10 @@ impl WindowTrickState {
 
                 // Interactive Hold-to-Freeze simulator (mimics dragging the GM8 window titlebar)
                 let avail_w = frame.content_region_avail()[0];
-                let holding_now = self.hold_start.is_some();
-                let hold_label = if let Some(started) = self.hold_start {
+                let active_hold = self.hotkey_hold_start.or(self.hold_start);
+                let holding_now = active_hold.is_some();
+                let hold_bind = info.keybindings.binding_display(Binding::WindowTrickHold);
+                let hold_label = if let Some(started) = active_hold {
                     let live_ms = started.elapsed().as_millis().min(u128::from(MAX_WINDOW_TRICK_MS as u32));
                     format!(
                         "{}: {} ms...###wt_hold_btn",
@@ -283,12 +378,13 @@ impl WindowTrickState {
                     )
                 } else {
                     format!(
-                        "{}###wt_hold_btn",
+                        "{} [{}]###wt_hold_btn",
                         tr(
                             lang,
-                            "Hold Mouse Here (Simulate Window Titlebar Drag)",
-                            "Зажмите мышью (симуляция удержания заголовка окна)"
-                        )
+                            "Hold Mouse/Key (Simulate Window Drag)",
+                            "Зажмите мышь/бинд (удержание окна)"
+                        ),
+                        hold_bind
                     )
                 };
                 let hold_col = frame.push_style_color(
@@ -377,45 +473,60 @@ impl WindowTrickState {
 
                 // 4. Arm / Apply / Cancel Buttons
                 let half_w = ((avail_w - 6.0) * 0.5).floor();
+                let arm_bind = info.keybindings.binding_display(Binding::WindowTrickArm);
                 if frame.button_with_size(
-                    &format!("{}###wt_arm", tr(lang, "Arm for Next Frame", "Подготовить на кадр")),
+                    &format!("{} ({})###wt_arm", tr(lang, "Arm Next", "Подготовить"), arm_bind),
                     [half_w, 24.0],
                 ) {
-                    *info.new_time_delta_ms = (self.delta_ms > 0).then_some(self.delta_ms as u64);
-                    apply_window_trick_inputs(
-                        self.input_mode,
-                        self.custom_cactus_vk,
-                        info.keyboard_state,
-                        info.armed_special,
-                    );
+                    self.arm_current(info.new_time_delta_ms, info.keyboard_state, info.armed_special);
                 }
 
                 frame.same_line();
+                let apply_bind = info.keybindings.binding_display(Binding::WindowTrickApplyAdvance);
                 let apply_tok = frame.push_style_color(StyleColor::Button, [0.70, 0.44, 0.14, 1.0]);
                 if frame.button_with_size(
-                    &format!("{}###wt_apply_adv", tr(lang, "Apply & Advance +1", "Применить +1 кадр")),
+                    &format!("{} ({})###wt_apply_adv", tr(lang, "Apply +1", "Применить +1"), apply_bind),
                     [avail_w - half_w - 6.0, 24.0],
                 ) && *info.game_running
                     && info.err_string.is_none()
                 {
-                    *info.new_time_delta_ms = (self.delta_ms > 0).then_some(self.delta_ms as u64);
-                    apply_window_trick_inputs(
-                        self.input_mode,
-                        self.custom_cactus_vk,
-                        info.keyboard_state,
-                        info.armed_special,
-                    );
+                    self.arm_current(info.new_time_delta_ms, info.keyboard_state, info.armed_special);
                     *info.window_trick_advance_req = true;
                 }
                 apply_tok.end();
 
                 if info.new_time_delta_ms.is_some() {
+                    let cancel_bind = info.keybindings.binding_display(Binding::WindowTrickCancel);
                     if frame.button_with_size(
-                        &format!("{}###wt_cancel", tr(lang, "Cancel Armed Time Jump", "Отменить скачок времени")),
+                        &format!(
+                            "{} ({})###wt_cancel",
+                            tr(lang, "Cancel Armed Time Jump", "Отменить скачок времени"),
+                            cancel_bind
+                        ),
                         [avail_w, 20.0],
                     ) {
                         *info.new_time_delta_ms = None;
                     }
+                }
+
+                frame.separator();
+
+                // 5. Dedicated Window Trick Hotkeys Editor
+                if CollapsingHeader::new(format!(
+                    "{}###wt_hotkeys_hdr",
+                    tr(lang, "Window Trick Hotkeys", "Горячие клавиши Window Trick")
+                ))
+                .build(frame)
+                {
+                    let save_path = info.keybind_path.as_path();
+                    self.keybind_editor.draw_filtered_table(
+                        frame,
+                        info.keybindings,
+                        save_path,
+                        lang,
+                        "WTKeybinds##tbl",
+                        WINDOW_TRICK_BINDINGS,
+                    );
                 }
 
                 frame.separator();
@@ -459,6 +570,9 @@ impl WindowTrickState {
         if is_open != info.record_settings.window_trick_open {
             info.record_settings.window_trick_open = is_open;
             info.record_settings.save();
+            if !is_open {
+                self.keybind_editor.cancel_capture();
+            }
         }
     }
 }
@@ -557,5 +671,29 @@ mod tests {
 
         assert_eq!(loaded.frame_count(), 1);
         assert_eq!(loaded.get_frame(0).unwrap().new_time, Some(13_500_000_000));
+    }
+
+    #[test]
+    fn window_trick_arm_current_helper() {
+        let mut state = WindowTrickState::new();
+        state.delta_ms = 2500;
+        state.input_mode = WindowTrickInputMode::CactusJump;
+
+        let mut delta = None;
+        let mut kb = [KeyState::Neutral; 256];
+        let mut armed = [false; 256];
+        state.arm_current(&mut delta, &mut kb, &mut armed);
+
+        let jump_vk = usize::from(input::ramen2vk(GameKeySlot::Jump.target_ramen_key()));
+        assert_eq!(delta, Some(2500));
+        assert_eq!(kb[jump_vk], KeyState::NeutralWillCactus);
+        assert!(armed[jump_vk]);
+
+        state.delta_ms = 0;
+        state.input_mode = WindowTrickInputMode::ReleaseAll;
+        kb[jump_vk] = KeyState::Held;
+        state.arm_current(&mut delta, &mut kb, &mut armed);
+        assert_eq!(delta, None);
+        assert_eq!(kb[jump_vk], KeyState::HeldWillRelease);
     }
 }

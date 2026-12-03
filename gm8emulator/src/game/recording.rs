@@ -1610,6 +1610,8 @@ impl UIState<'_> {
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
+        self.window_trick.hotkey_hold_start = None;
+        self.window_trick.hold_start = None;
         match target {
             WorkspaceTab::Replay => {
                 self.run_until_frame = None;
@@ -1819,6 +1821,8 @@ impl UIState<'_> {
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
+        self.window_trick.hotkey_hold_start = None;
+        self.window_trick.hold_start = None;
         self.game.render_filter = self.record_settings.to_visual_filter();
 
         self.persist_record_project = true;
@@ -2460,7 +2464,7 @@ impl UIState<'_> {
         } else {
             self.keybindings.update_disable_bindings();
 
-            let was_capturing = self.record_settings_window.is_capturing();
+            let was_capturing = self.record_settings_window.is_capturing() || self.window_trick.is_capturing();
             let visual_filter_changed = self.record_settings_window.draw(
                 frame,
                 self.game,
@@ -2470,18 +2474,29 @@ impl UIState<'_> {
                 &mut self.object_classifier,
                 &mut self.client_settings,
             );
-            if was_capturing || self.record_settings_window.is_capturing() || frame.io().want_text_input {
+            if was_capturing
+                || self.record_settings_window.is_capturing()
+                || self.window_trick.is_capturing()
+                || frame.io().want_text_input
+            {
                 self.keybindings.disable_bindings();
+                self.window_trick.hotkey_hold_start = None;
             } else {
                 self.apply_simultaneous_special_functions(frame);
                 if self.keybindings.keybind_pressed(Binding::ToggleTasAssist, frame) {
                     self.record_settings.tas_assist_open = !self.record_settings.tas_assist_open;
                     self.record_settings.save();
                 }
-                if self.keybindings.keybind_pressed(Binding::ToggleWindowTrick, frame) {
-                    self.record_settings.window_trick_open = !self.record_settings.window_trick_open;
-                    self.record_settings.save();
-                }
+                self.window_trick.process_hotkeys(
+                    frame,
+                    &self.keybindings,
+                    &mut self.record_settings,
+                    &mut self.new_time_delta_ms,
+                    &mut self.window_trick_advance_req,
+                    &mut self.keyboard_state,
+                    &mut self.armed_special,
+                    self.game_running && self.err_string.is_none(),
+                );
                 if self.keybindings.keybind_pressed(Binding::ToggleFuturePreview, frame) {
                     self.record_settings.show_future_preview = !self.record_settings.show_future_preview;
                     self.record_settings.save();
@@ -2511,6 +2526,7 @@ impl UIState<'_> {
                         new_rand: &mut self.new_rand,
                         new_time_delta_ms: &mut self.new_time_delta_ms,
                         window_trick_advance_req: &mut self.window_trick_advance_req,
+                        window_trick_holding_ms: self.window_trick.active_hold_ms(),
                         err_string: &mut self.err_string,
                         replay: &mut self.replay,
                         config: &mut self.config,

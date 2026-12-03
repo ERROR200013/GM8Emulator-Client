@@ -37,6 +37,7 @@ pub struct EmulatorContext<'a> {
     pub new_rand: &'a mut Option<FrameRng>,
     pub new_time_delta_ms: &'a mut Option<u64>,
     pub window_trick_advance_req: &'a mut bool,
+    pub window_trick_holding_ms: Option<u64>,
     pub config: &'a mut ProjectConfig,
     pub err_string: &'a mut Option<String>,
     pub replay: &'a mut Replay,
