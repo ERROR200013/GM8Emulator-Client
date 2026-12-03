@@ -112,7 +112,9 @@ impl UIState<'_> {
                             single InputEditWindow,
                             single ReplaySettingsWindow,
                             multi ConsoleWindow,
-                            multi MacroWindow,
+                        }
+                        if frame.menu_item(tr(lang, "TAS Macros", "Макросы TAS")) {
+                            openable!(@multi MacroWindow);
                         }
                         if frame.menu_item(tr(lang, "TAS Assist / Solvers", "TAS Assist / Брутфорсер")) {
                             self.record_settings.tas_assist_open = true;

@@ -274,7 +274,7 @@ pub enum SpecialInputFunc {
     CactusRelease,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum KeyState {
     Neutral,
     NeutralWillPress,
