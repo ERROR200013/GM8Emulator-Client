@@ -24,6 +24,7 @@ pub use view::View;
 
 use crate::{
     action::Tree,
+    discord_rpc::{self, ActivityMode, ActivitySnapshot, DiscordRpcClient, DiscordRpcSettings},
     asset::{
         self,
         font::{Character, Font},
@@ -44,7 +45,7 @@ use crate::{
     render::{atlas::AtlasBuilder, Renderer, RendererOptions, Scaling},
     tile,
     types::{Colour, ID},
-    util,
+    util::{self, Shared},
 };
 use encoding_rs::Encoding;
 use gm8exe::asset::{
@@ -69,6 +70,250 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VideoFormat {
+    Mp4,
+    Mkv,
+}
+
+impl VideoFormat {
+    pub fn from_path(path: &std::path::Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mkv") => Self::Mkv,
+            _ => Self::Mp4,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+
+    pub fn with_extension(self, path: &std::path::Path) -> PathBuf {
+        let mut p = path.to_path_buf();
+        p.set_extension(self.extension());
+        p
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoCaptureConfig {
+    pub ffmpeg_bin: PathBuf,
+    pub output_path: PathBuf,
+    pub temp_video_path: PathBuf,
+    pub temp_audio_path: PathBuf,
+    pub format: VideoFormat,
+    pub stop_at_frame: Option<usize>,
+    pub auto_close_when_done: bool,
+}
+
+pub fn resolve_ffmpeg_bin(exe_dir: &std::path::Path) -> Result<PathBuf, String> {
+    let local = exe_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+    if local.is_file() {
+        return Ok(local);
+    }
+
+    let check_cmd = |bin: &std::path::Path| -> bool {
+        let mut cmd = Command::new(bin);
+        cmd.arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+
+    let bare = PathBuf::from("ffmpeg");
+    if check_cmd(&bare) {
+        return Ok(bare);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            let cand = PathBuf::from(up).join(".local").join("bin").join("ffmpeg.exe");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+        if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+            let cand = PathBuf::from(la).join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+
+    Err("FFmpeg was not found. Install FFmpeg (in PATH) or place ffmpeg.exe next to gm8emulator.exe.".to_owned())
+}
+
+impl VideoCaptureConfig {
+    pub fn new(
+        exe_dir: &std::path::Path,
+        base_cwd: &std::path::Path,
+        output_path: PathBuf,
+        stop_at_frame: Option<usize>,
+        auto_close_when_done: bool,
+    ) -> Result<Self, String> {
+        let ffmpeg_bin = resolve_ffmpeg_bin(exe_dir)?;
+        let mut abs_output = if output_path.is_absolute() {
+            output_path
+        } else {
+            base_cwd.join(output_path)
+        };
+        let format = VideoFormat::from_path(&abs_output);
+        if abs_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("mp4") && !e.eq_ignore_ascii_case("mkv"))
+            .unwrap_or(true)
+        {
+            abs_output.set_extension(format.extension());
+        }
+        let parent_dir = abs_output.parent().unwrap_or(base_cwd).to_path_buf();
+        std::fs::create_dir_all(&parent_dir)
+            .map_err(|e| format!("Failed to create video output folder '{}': {}", parent_dir.display(), e))?;
+
+        let pid = std::process::id();
+        let temp_video_path = parent_dir.join(format!(".opengmk_vtmp_{}.{}", pid, format.extension()));
+        let audio_ext = match format {
+            VideoFormat::Mp4 => "m4a",
+            VideoFormat::Mkv => "flac",
+        };
+        let temp_audio_path = parent_dir.join(format!(".opengmk_atmp_{}.{}", pid, audio_ext));
+
+        Ok(Self {
+            ffmpeg_bin,
+            output_path: abs_output,
+            temp_video_path,
+            temp_audio_path,
+            format,
+            stop_at_frame,
+            auto_close_when_done,
+        })
+    }
+}
+
+pub fn build_video_encoder_args(cfg: &VideoCaptureConfig, width: u32, height: u32) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let w = width.max(1);
+    let h = height.max(1);
+    let upscale_2x = w < 1280 && h < 1080;
+    let vf = if upscale_2x {
+        "scale=iw*2:ih*2:flags=neighbor,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd"
+    } else {
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd"
+    };
+
+    let mut args: Vec<OsString> = vec![
+        "-y".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        "rgba".into(),
+        "-video_size".into(),
+        format!("{}x{}", w, h).into(),
+        "-framerate".into(),
+        "50".into(),
+        "-an".into(),
+        "-i".into(),
+        "-".into(),
+        "-vf".into(),
+        vf.into(),
+        "-sws_flags".into(),
+        "neighbor+full_chroma_int+accurate_rnd".into(),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-color_range".into(),
+        "tv".into(),
+        "-c:v".into(),
+        "libx264".into(),
+    ];
+
+    match cfg.format {
+        VideoFormat::Mp4 => {
+            args.extend([
+                OsString::from("-profile:v"),
+                OsString::from("high"),
+                OsString::from("-preset"),
+                OsString::from("medium"),
+                OsString::from("-crf"),
+                OsString::from("10"),
+                OsString::from("-x264-params"),
+                OsString::from("aq-mode=2:deblock=-1,-1"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv420p"),
+            ]);
+        },
+        VideoFormat::Mkv => {
+            args.extend([
+                OsString::from("-preset"),
+                OsString::from("medium"),
+                OsString::from("-crf"),
+                OsString::from("8"),
+                OsString::from("-x264-params"),
+                OsString::from("aq-mode=2:deblock=-1,-1"),
+                OsString::from("-pix_fmt"),
+                OsString::from("yuv444p"),
+            ]);
+        },
+    }
+
+    args.push(cfg.temp_video_path.as_os_str().to_os_string());
+    args
+}
+
+pub struct ActiveVideoRecorder {
+    pub config: VideoCaptureConfig,
+    pub child: Child,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> {
+    if let Some(parent) = cfg.output_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut cmd = Command::new(&cfg.ffmpeg_bin);
+    cmd.arg("-y")
+        .arg("-i")
+        .arg(&cfg.temp_video_path)
+        .arg("-i")
+        .arg(&cfg.temp_audio_path)
+        .arg("-c")
+        .arg("copy");
+    if cfg.format == VideoFormat::Mp4 {
+        cmd.arg("-movflags").arg("+faststart");
+    }
+    cmd.arg(&cfg.output_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd.output();
+    let _ = std::fs::remove_file(&cfg.temp_video_path);
+    let _ = std::fs::remove_file(&cfg.temp_audio_path);
+
+    let out = output.map_err(|e| format!("Failed to launch FFmpeg muxer: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("FFmpeg mux failed ({}): {}", out.status, stderr.trim()));
+    }
+    Ok(cfg.output_path.clone())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum GameClock {
@@ -119,14 +364,14 @@ mod game_epoch_serde {
 
 /// Structure which contains all the components of a game.
 pub struct Game {
-    pub compiler: Compiler,
+    pub compiler: Shared<Compiler>,
     pub text_files: HandleArray<file::TextHandle, 32>,
     pub binary_files: HandleArray<file::BinaryHandle, 32>,
     pub rand: Random,
     pub input: Input,
-    pub assets: Assets,
-    pub event_holders: [IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12],
-    pub custom_draw_objects: HashSet<ID>,
+    pub assets: Shared<Assets>,
+    pub event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
+    pub custom_draw_objects: Shared<HashSet<ID>>,
 
     pub renderer: Renderer,
     pub background_colour: Colour,
@@ -144,7 +389,7 @@ pub struct Game {
     pub particles: particle::Manager,
 
     pub room: RoomState,
-    pub stored_rooms: Vec<RoomState>, // persistent rooms which have been backed up
+    pub stored_rooms: Shared<Vec<RoomState>>, // persistent rooms which have been backed up
     pub room_order: Box<[i32]>,
     pub view_current: usize,
     pub scene_change: Option<SceneChange>, // Queued scene change which has been requested by GML, if any
@@ -202,9 +447,10 @@ pub struct Game {
     pub error_last: gml::String,
 
     pub game_id: i32,
+    pub game_exe_path: PathBuf,
     pub program_directory: gml::String,
     pub temp_directory: gml::String,
-    pub included_files: Vec<IncludedFile>,
+    pub included_files: Shared<Vec<IncludedFile>>,
     pub gm_version: Version,
     pub open_ini: Option<(ini::Ini, gml::String)>, // keep the filename for writing
     pub open_file: Option<file::TextHandle>,       // for legacy file functions from GM <= 5.1
@@ -216,10 +462,13 @@ pub struct Game {
     pub esc_close_game: bool,
 
     pub play_type: PlayType,
+    pub replay_consume_events: bool,
+    pub speculative_sim: bool,
+    pub render_filter: ScreenVisualFilter,
     pub stored_events: VecDeque<replay::Event>,
     pub frame_limiter: bool, // whether to limit FPS of gameplay by room_speed
     pub frame_limit_at: usize, // on which frame to start limiting FPS
-    pub ffmpeg_recorder: Option<Child>,
+    pub video_recorder: Option<ActiveVideoRecorder>,
 
     pub audio: audio::AudioManager,
 
@@ -241,6 +490,27 @@ pub struct Game {
     pub unscaled_width: u32,
     // Height the window is supposed to have, assuming it hasn't been resized by the user
     pub unscaled_height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenVisualFilter {
+    pub show_backgrounds: bool,
+    pub show_foregrounds: bool,
+    pub show_effects_particles: bool,
+    pub show_transitions_fades: bool,
+    pub show_tiles: bool,
+}
+
+impl Default for ScreenVisualFilter {
+    fn default() -> Self {
+        Self {
+            show_backgrounds: true,
+            show_foregrounds: true,
+            show_effects_particles: true,
+            show_transitions_fades: true,
+            show_tiles: true,
+        }
+    }
 }
 
 /// Enum indicating which GameMaker version a game was built with
@@ -336,7 +606,7 @@ impl Game {
         encoding: &'static Encoding,
         frame_limiter: bool,
         frame_limit_at: usize,
-        capture_recording: bool,
+        video_capture: Option<VideoCaptureConfig>,
         play_type: PlayType,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Parse file path
@@ -633,36 +903,51 @@ impl Game {
         }
 
         let window = builder.build()?;
-        let ffmpeg_recorder = capture_recording.then(|| {
-            Command::new("ffmpeg")
-                .arg("-y")
-                .arg("-f")
-                .arg("rawvideo")
-                .arg("-pixel_format")
-                .arg("rgba")
-                .arg("-video_size")
-                .arg(format!("{}x{}", width, height))
-                .arg("-framerate")
-                .arg("50")
-                .arg("-an")
-                .arg("-i")
-                .arg("-")
-                .arg("-c:v")
-                .arg("libx264rgb")
-                .arg("-preset")
-                .arg("veryslow")
-                .arg("-qp")
-                .arg("0")
-                .arg("capture.mkv")
+        let video_recorder = if let Some(cfg) = video_capture {
+            let mut cmd = Command::new(&cfg.ffmpeg_bin);
+            cmd.args(build_video_encoder_args(&cfg, width, height))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("Failed to open FFmpeg stdin")
-        });
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let child = cmd.spawn().map_err(|e| {
+                format!(
+                    "Failed to start FFmpeg video encoder ({}): {}",
+                    cfg.ffmpeg_bin.display(),
+                    e
+                )
+            })?;
+            Some(ActiveVideoRecorder {
+                config: cfg,
+                child,
+                width,
+                height,
+            })
+        } else {
+            None
+        };
 
-        // Set up audio manager
-        let mut audio = audio::AudioManager::new(play_type != PlayType::Record, capture_recording);
+        // Set up audio manager (mute speakers while unlocking FPS during video dump, while keeping mixer active!)
+        let monitor_speakers = video_recorder.is_none() || frame_limiter;
+        let mut audio = match audio::AudioManager::new(
+            play_type != PlayType::Record,
+            monitor_speakers,
+            video_recorder.as_ref().map(|r| &r.config),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(mut rec) = video_recorder {
+                    drop(rec.child.stdin.take());
+                    let _ = rec.child.wait();
+                    let _ = std::fs::remove_file(&rec.config.temp_video_path);
+                }
+                return Err(e.into());
+            },
+        };
 
         // TODO: specific flags here (make wb mutable)
 
@@ -1271,7 +1556,7 @@ impl Game {
         renderer.push_atlases(atlases)?;
 
         let mut game = Self {
-            compiler,
+            compiler: Shared::new(compiler),
             text_files: HandleArray::new(),
             binary_files: HandleArray::new(),
             rand,
@@ -1284,9 +1569,20 @@ impl Game {
             externals,
             surface_fix: false,
             input: Input::new(),
-            assets: Assets { backgrounds, fonts, objects, paths, rooms, scripts, sprites, sounds, timelines, triggers },
-            event_holders,
-            custom_draw_objects,
+            assets: Shared::new(Assets {
+                backgrounds,
+                fonts,
+                objects,
+                paths,
+                rooms,
+                scripts,
+                sprites,
+                sounds,
+                timelines,
+                triggers,
+            }),
+            event_holders: Shared::new(event_holders),
+            custom_draw_objects: Shared::new(custom_draw_objects),
             particles: particle::Manager::new(particle_shapes),
             room: RoomState {
                 instance_list: InstanceList::new(),
@@ -1303,7 +1599,7 @@ impl Game {
                 caption: "".to_string().into(),
                 persistent: false,
             },
-            stored_rooms: Vec::new(),
+            stored_rooms: Shared::new(Vec::new()),
             room_order: room_order.into_boxed_slice(),
             view_current: 0,
             scene_change: None,
@@ -1348,9 +1644,10 @@ impl Game {
             health: Real::from(100.0),
             health_capt: "Health: ".to_string().into(),
             game_id: game_id as i32,
+            game_exe_path: PathBuf::from(param_string),
             program_directory: program_directory.into(),
             temp_directory: "".into(),
-            included_files,
+            included_files: Shared::new(included_files),
             gm_version,
             open_ini: None,
             open_file: None,
@@ -1358,7 +1655,7 @@ impl Game {
             clock: GameClock::SpoofedNanos(0), // to avoid accessing the system timer for now
             frame_limiter,
             frame_limit_at,
-            ffmpeg_recorder,
+            video_recorder,
             fps: 0,
             frame_counter: 0,
             parameters: game_arguments,
@@ -1377,6 +1674,9 @@ impl Game {
             close_requested: false,
             scaling,
             play_type,
+            replay_consume_events: false,
+            speculative_sim: false,
+            render_filter: ScreenVisualFilter::default(),
             stored_events: VecDeque::new(),
 
             // load_room sets this
@@ -1441,13 +1741,15 @@ impl Game {
         }
 
         // Refill holder lists
-        Self::fill_event_holders(&mut self.event_holders, &self.assets.objects);
+        Self::fill_event_holders(&mut *self.event_holders, &self.assets.objects);
 
         // Make list of objects with custom draw events
-        self.custom_draw_objects = self.event_holders[ev::DRAW]
-            .iter()
-            .flat_map(|(_, x)| x.borrow().iter().copied().collect::<Vec<_>>())
-            .collect();
+        self.custom_draw_objects = Shared::new(
+            self.event_holders[ev::DRAW]
+                .iter()
+                .flat_map(|(_, x)| x.borrow().iter().copied().collect::<Vec<_>>())
+                .collect(),
+        );
     }
 
     fn fill_event_holders(
@@ -1739,20 +2041,8 @@ impl Game {
         // Run room start event for each instance
         self.run_other_event(4)?;
 
-        if self.play_type != PlayType::Record {
-            let w: i32 = self.window_inner_size.0.try_into().unwrap();
-            let h: i32 = self.window_inner_size.1.try_into().unwrap();
-            let pixels = self.renderer.get_pixels(0, 0, w, h);
-            if self.ffmpeg_recorder.is_some() {
-                self.ffmpeg_recorder
-                    .as_mut()
-                    .unwrap()
-                    .stdin
-                    .as_mut()
-                    .expect("Failed to open stdin")
-                    .write_all(&pixels)
-                    .unwrap();
-            }
+        if self.play_type != PlayType::Record && self.video_recorder.is_some() {
+            self.write_video_frame_pixels();
         }
 
         if self.scene_change.is_some() {
@@ -2213,15 +2503,90 @@ impl Game {
         }
     }
 
-    // Plays the game normally
-    pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    fn discord_game_and_room_titles(&self) -> (String, String) {
+        let game_title = self
+            .game_exe_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.get_window_title().into_owned());
+        let room_name = self
+            .assets
+            .rooms
+            .get_asset(self.room.id)
+            .map(|r| r.name.decode(self.encoding).replace('\0', ""))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("room_{}", self.room.id));
+        (game_title, room_name)
+    }
+
+    // Plays the game normally. Returns Ok(true) if closed by user (window 'X'), Ok(false) if ended by game_end/Escape.
+    pub fn run(
+        &mut self,
+        discord_rpc: Option<&DiscordRpcClient>,
+        discord_settings: &DiscordRpcSettings,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         self.init()?;
-        handle_scene_change!(self);
+        match self.scene_change {
+            Some(SceneChange::Room(id)) => self.load_room(id)?,
+            Some(SceneChange::Restart) => self.restart()?,
+            Some(SceneChange::End) => {
+                self.run_game_end_events()?;
+                return Ok(false);
+            },
+            Some(SceneChange::Load(ref mut path)) => {
+                let path = std::mem::take(path);
+                self.load_gm_save(path)?
+            },
+            None => (),
+        }
+
+        let rpc_start = Instant::now();
+        let rpc_start_unix = discord_rpc::current_unix_secs();
+        let rpc_interval = Duration::from_secs(u64::from(discord_settings.update_interval_secs.clamp(1, 15)));
+        let mut last_rpc_sync = Instant::now().checked_sub(rpc_interval).unwrap_or_else(Instant::now);
+        let mut run_frame_count: usize = 0;
 
         let mut time_now = Instant::now();
         let mut time_last = time_now;
         let mut current_frame_time: u32 = 0;
         loop {
+            if let Some(rpc) = discord_rpc {
+                if run_frame_count == 0 || last_rpc_sync.elapsed() >= rpc_interval {
+                    let (game_title, room_name) = self.discord_game_and_room_titles();
+                    let (mode, title) = if let Some(ref rec) = self.video_recorder {
+                        let rec_title = rec
+                            .config
+                            .output_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| game_title.clone());
+                        (ActivityMode::RecordingReplay, rec_title)
+                    } else {
+                        (ActivityMode::PlayingGame, game_title.clone())
+                    };
+                    let snap = ActivitySnapshot {
+                        mode,
+                        project_title: game_title.clone(),
+                        title,
+                        game_title,
+                        time_text: discord_rpc::format_duration_secs(rpc_start.elapsed().as_secs_f64()),
+                        save_label: String::new(),
+                        save_title: String::new(),
+                        current_frame: run_frame_count,
+                        total_frames: 0,
+                        room_name,
+                        percent_text: String::new(),
+                        start_unix_secs: rpc_start_unix,
+                    };
+                    rpc.update(discord_settings, &snap, run_frame_count == 0);
+                    last_rpc_sync = Instant::now();
+                }
+            }
+
             self.process_window_events();
 
             self.frame()?;
@@ -2229,20 +2594,37 @@ impl Game {
             self.capture_recording_frame(&mut current_frame_time, self.room.speed);
             if let Some(SceneChange::End) = self.scene_change {
                 println!("game ending");
-                if let Some(recorder) = self.ffmpeg_recorder.take() {
-                    self.stop_recording_capture(recorder);
+                if let Some(recorder) = self.video_recorder.take() {
+                    self.stop_recording_capture(recorder)?;
                 }
+                self.run_game_end_events()?;
+                return Ok(false);
             }
-            handle_scene_change!(self);
+            match self.scene_change {
+                Some(SceneChange::Room(id)) => self.load_room(id)?,
+                Some(SceneChange::Restart) => self.restart()?,
+                Some(SceneChange::End) => unreachable!(),
+                Some(SceneChange::Load(ref mut path)) => {
+                    let path = std::mem::take(path);
+                    self.load_gm_save(path)?
+                },
+                None => (),
+            }
 
             // Exit if the window was closed by the user, such as by pressing 'X'
             if self.close_requested {
-                break Ok(self.run_game_end_events()?);
+                if let Some(recorder) = self.video_recorder.take() {
+                    if let Err(e) = self.stop_recording_capture(recorder) {
+                        eprintln!("Video capture warning: {}", e);
+                    }
+                }
+                self.run_game_end_events()?;
+                return Ok(true);
             }
 
             // frame limiter
             let diff = Instant::now().duration_since(time_now);
-            let duration = Duration::from_nanos(1_000_000_000 / self.room.speed as u64);
+            let duration = Duration::from_nanos(1_000_000_000 / self.room.speed.max(1) as u64);
             if let GameClock::SpoofedNanos(t) = &mut self.clock {
                 *t += duration.as_nanos();
                 self.fps = self.room.speed.into();
@@ -2255,6 +2637,7 @@ impl Game {
                 }
             }
             self.frame_counter += 1;
+            run_frame_count += 1;
 
             if let (Some(time), true) = (duration.checked_sub(diff), self.frame_limiter) {
                 gml::datetime::sleep(time);
@@ -2265,15 +2648,24 @@ impl Game {
         }
     }
 
+    fn write_video_frame_pixels(&mut self) {
+        if let Some(rec) = self.video_recorder.as_mut() {
+            let w: i32 = rec.width.try_into().unwrap_or(0);
+            let h: i32 = rec.height.try_into().unwrap_or(0);
+            if w > 0 && h > 0 {
+                let pixels = self.renderer.get_pixels(0, 0, w, h);
+                if let Some(stdin) = rec.child.stdin.as_mut() {
+                    let _ = stdin.write_all(&pixels);
+                }
+            }
+        }
+    }
+
     fn capture_recording_frame(&mut self, current_frame_time: &mut u32, game_speed: u32) {
-        if let Some(ffmpeg_recorder) = self.ffmpeg_recorder.as_mut() {
+        if self.video_recorder.is_some() {
             while *current_frame_time < 50 {
                 if self.scene_change.is_none() {
-                    let w: i32 = self.window_inner_size.0.try_into().unwrap();
-                    let h: i32 = self.window_inner_size.1.try_into().unwrap();
-                    let pixels = self.renderer.get_pixels(0, 0, w, h);
-                    let stdin = ffmpeg_recorder.stdin.as_mut().expect("Failed to open stdin");
-                    stdin.write_all(&pixels).unwrap();
+                    self.write_video_frame_pixels();
                 }
                 *current_frame_time += game_speed;
                 self.audio.capture_audio();
@@ -2318,6 +2710,9 @@ impl Game {
         replay: Replay,
         output_bin: Option<PathBuf>,
         start_save_path: Option<&PathBuf>,
+        discord_rpc: Option<&DiscordRpcClient>,
+        discord_settings: &DiscordRpcSettings,
+        display_title: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut frame_count: usize = 0;
         self.rand.set_seed(replay.start_seed);
@@ -2337,7 +2732,7 @@ impl Game {
                 Ok(state) => {
                     let (rep, ren) = state.clone().load_into(&mut self);
                     if !replay.contains_part(&rep) {
-                        panic!("Savestate is not part of replay");
+                        return Err("Savestate is not part of replay".into());
                     }
 
                     frame_count = rep.frame_count();
@@ -2345,7 +2740,7 @@ impl Game {
                     self.renderer.set_state(&ren);
                 },
                 Err(e) => {
-                    panic!("(Fatal) Error loading savestate file: {:?}", e);
+                    return Err(format!("Error loading savestate file: {:?}", e).into());
                 },
             }
         } else {
@@ -2357,44 +2752,214 @@ impl Game {
         }
 
         let mut time_now = Instant::now();
-        return loop {
-            self.window.poll_events();
-            self.input.mouse_step();
+        let mut finished_replay = false;
+        let effective_end_frame = self
+            .video_recorder
+            .as_ref()
+            .and_then(|r| r.config.stop_at_frame)
+            .map(|f| f.min(replay.frame_count()))
+            .unwrap_or_else(|| replay.frame_count());
+        let rpc_start = Instant::now();
+        let rpc_start_unix = discord_rpc::current_unix_secs();
+        let rpc_interval = Duration::from_secs(u64::from(discord_settings.update_interval_secs.clamp(1, 15)));
+        let mut last_rpc_sync = Instant::now().checked_sub(rpc_interval).unwrap_or_else(Instant::now);
+        let mut rpc_last_mode: Option<ActivityMode> = None;
 
-            if self.frame_limit_at > 0 && frame_count == self.frame_limit_at || frame_count == replay.frame_count() {
-                if let Some(bin) = &output_bin {
-                    if start_save_path.is_some() {
-                        // Store the current framebuffer since it's used by the savestate.
-                        // Only matters if there already is a framebuffer stored which is the case when loading a savestate.
-                        self.renderer.resize_framebuffer(self.renderer.stored_size().0, self.renderer.stored_size().1, true);
-                    }
-                    let render_state = self.renderer.state();
-                    let mut new_replay = replay.clone();
-                    new_replay.truncate_frames(frame_count);
-                    match SaveState::from(&self, new_replay, render_state, clean_state)
-                        .save_to_file(bin, &mut savestate::Buffer::new())
-                    {
-                        Ok(()) => break Ok(()),
-                        Err(e) => break Err(format!("Error saving to {:?}: {:?}", output_bin, e).into()),
-                    }
-                }
-                if let Some(recorder) = self.ffmpeg_recorder.take() {
-                    self.stop_recording_capture(recorder);
-                    break Ok(());
+        return loop {
+            if let Some(rpc) = discord_rpc {
+                let desired_mode = if self.video_recorder.is_some() {
+                    ActivityMode::RecordingReplay
+                } else if finished_replay {
+                    ActivityMode::PlayingGame
+                } else {
+                    ActivityMode::WatchingReplay
+                };
+                let mode_changed = rpc_last_mode != Some(desired_mode);
+                if mode_changed || last_rpc_sync.elapsed() >= rpc_interval {
+                    rpc_last_mode = Some(desired_mode);
+                    let (game_title, room_name) = self.discord_game_and_room_titles();
+                    let fallback_title = if !display_title.trim().is_empty() {
+                        display_title.trim().to_owned()
+                    } else {
+                        game_title.clone()
+                    };
+                    let fps = self.room.speed.max(1);
+                    let (title, time_text, percent_text, cur_f, tot_f) = match desired_mode {
+                        ActivityMode::RecordingReplay => {
+                            let rec_title = self
+                                .video_recorder
+                                .as_ref()
+                                .and_then(|r| {
+                                    r.config
+                                        .output_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| fallback_title.clone());
+                            let time_text = if effective_end_frame > 0 {
+                                format!(
+                                    "{} / {}",
+                                    discord_rpc::format_frame_timecode(frame_count, fps),
+                                    discord_rpc::format_frame_timecode(effective_end_frame, fps)
+                                )
+                            } else {
+                                discord_rpc::format_frame_timecode(frame_count, fps)
+                            };
+                            let pct = if effective_end_frame > 0 {
+                                ((frame_count as f64 / effective_end_frame as f64) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u32
+                            } else {
+                                0
+                            };
+                            (rec_title, time_text, format!("{}%", pct), frame_count, effective_end_frame)
+                        },
+                        ActivityMode::WatchingReplay => {
+                            let time_text = if effective_end_frame > 0 {
+                                format!(
+                                    "{} / {}",
+                                    discord_rpc::format_frame_timecode(frame_count, fps),
+                                    discord_rpc::format_frame_timecode(effective_end_frame, fps)
+                                )
+                            } else {
+                                discord_rpc::format_frame_timecode(frame_count, fps)
+                            };
+                            let pct = if effective_end_frame > 0 {
+                                ((frame_count as f64 / effective_end_frame as f64) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u32
+                            } else {
+                                0
+                            };
+                            (
+                                fallback_title.clone(),
+                                time_text,
+                                format!("{}%", pct),
+                                frame_count,
+                                effective_end_frame,
+                            )
+                        },
+                        _ => (
+                            game_title.clone(),
+                            discord_rpc::format_duration_secs(rpc_start.elapsed().as_secs_f64()),
+                            String::new(),
+                            frame_count,
+                            0,
+                        ),
+                    };
+                    let snap = ActivitySnapshot {
+                        mode: desired_mode,
+                        project_title: fallback_title,
+                        title,
+                        game_title,
+                        time_text,
+                        save_label: String::new(),
+                        save_title: String::new(),
+                        current_frame: cur_f,
+                        total_frames: tot_f,
+                        room_name,
+                        percent_text,
+                        start_unix_secs: rpc_start_unix,
+                    };
+                    rpc.update(discord_settings, &snap, mode_changed);
+                    last_rpc_sync = Instant::now();
                 }
             }
+            if self.video_recorder.is_some()
+                && !finished_replay
+                && effective_end_frame > 0
+                && frame_count % 10 == 0
+            {
+                let pct = (frame_count as f64 / effective_end_frame as f64 * 100.0).min(100.0);
+                self.window.set_title(&format!(
+                    "Recording Video ({:.0}% - {}/{}) - OpenGMK",
+                    pct, frame_count, effective_end_frame
+                ));
+            }
+            if finished_replay || frame_count >= effective_end_frame {
+                if !finished_replay {
+                    finished_replay = true;
+                    if let Some(bin) = &output_bin {
+                        if start_save_path.is_some() {
+                            self.renderer.resize_framebuffer(self.renderer.stored_size().0, self.renderer.stored_size().1, true);
+                        }
+                        let render_state = self.renderer.state();
+                        let mut new_replay = replay.clone();
+                        new_replay.truncate_frames(frame_count);
+                        if let Err(e) = SaveState::from(&self, new_replay, render_state, clean_state)
+                            .save_to_file(bin, &mut savestate::Buffer::new())
+                        {
+                            break Err(format!("Error saving to {:?}: {:?}", output_bin, e).into());
+                        }
+                    }
+                    let auto_close = self
+                        .video_recorder
+                        .as_ref()
+                        .map(|r| r.config.auto_close_when_done)
+                        .unwrap_or(false);
+                    if let Some(recorder) = self.video_recorder.take() {
+                        self.stop_recording_capture(recorder)?;
+                    }
+                    if auto_close {
+                        break Ok(self.run_game_end_events()?);
+                    }
+                    self.play_type = PlayType::Normal;
+                    self.frame_limiter = true;
+                    self.input.keyboard_clear_all();
+                    self.input.mouse_clear_all();
+                }
+                self.process_window_events();
+            } else {
+                self.window.poll_events();
+                for event in self.window.events().into_iter().copied() {
+                    match event {
+                        Event::Resize((width, height)) => self.window_inner_size = (width as _, height as _),
+                        Event::CloseRequest => self.close_requested = true,
+                        _ => (),
+                    }
+                }
+                if self.close_requested {
+                    if let Some(recorder) = self.video_recorder.take() {
+                        if let Err(e) = self.stop_recording_capture(recorder) {
+                            eprintln!("Video capture warning: {}", e);
+                        }
+                    }
+                    break Ok(self.run_game_end_events()?);
+                }
+                self.input.mouse_step();
 
-            if let Some(frame) = replay.get_frame(frame_count) {
-                if !self.stored_events.is_empty() {
-                    break Err(format!(
-                        "ERROR: {} stored events remaining at beginning of frame {}; aborting",
-                        self.stored_events.len(),
-                        frame_count,
-                    )
-                    .into());
+                if self.frame_limit_at > 0 && frame_count == self.frame_limit_at {
+                    if let Some(bin) = &output_bin {
+                        if start_save_path.is_some() {
+                            // Store the current framebuffer since it's used by the savestate.
+                            // Only matters if there already is a framebuffer stored which is the case when loading a savestate.
+                            self.renderer.resize_framebuffer(self.renderer.stored_size().0, self.renderer.stored_size().1, true);
+                        }
+                        let render_state = self.renderer.state();
+                        let mut new_replay = replay.clone();
+                        new_replay.truncate_frames(frame_count);
+                        if let Err(e) = SaveState::from(&self, new_replay, render_state, clean_state)
+                            .save_to_file(bin, &mut savestate::Buffer::new())
+                        {
+                            break Err(format!("Error saving to {:?}: {:?}", output_bin, e).into());
+                        }
+                    }
                 }
 
-                self.set_input_from_frame(frame);
+                if let Some(frame) = replay.get_frame(frame_count) {
+                    if !self.stored_events.is_empty() {
+                        break Err(format!(
+                            "ERROR: {} stored events remaining at beginning of frame {}; aborting",
+                            self.stored_events.len(),
+                            frame_count,
+                        )
+                        .into());
+                    }
+
+                    self.set_input_from_frame(frame);
+                }
             }
 
             self.frame()?;
@@ -2403,7 +2968,16 @@ impl Game {
             match self.scene_change {
                 Some(SceneChange::Room(id)) => self.load_room(id)?,
                 Some(SceneChange::Restart) => self.restart()?,
-                Some(SceneChange::End) => self.restart()?,
+                Some(SceneChange::End) => {
+                    if finished_replay {
+                        if let Some(recorder) = self.video_recorder.take() {
+                            self.stop_recording_capture(recorder)?;
+                        }
+                        break Ok(self.run_game_end_events()?);
+                    } else {
+                        self.restart()?;
+                    }
+                },
                 Some(SceneChange::Load(ref mut path)) => {
                     let path = std::mem::take(path);
                     self.load_gm_save(path)?
@@ -2411,14 +2985,19 @@ impl Game {
                 None => (),
             }
 
-            // exit if X pressed or game_end() invoked
+            // exit if X pressed
             if self.close_requested {
+                if let Some(recorder) = self.video_recorder.take() {
+                    if let Err(e) = self.stop_recording_capture(recorder) {
+                        eprintln!("Video capture warning: {}", e);
+                    }
+                }
                 break Ok(self.run_game_end_events()?);
             }
 
             // frame limiter
             let diff = Instant::now().duration_since(time_now);
-            let duration = Duration::from_nanos(1_000_000_000 / self.room.speed as u64);
+            let duration = Duration::from_nanos(1_000_000_000 / self.room.speed.max(1) as u64);
             if let GameClock::SpoofedNanos(t) = &mut self.clock {
                 *t += duration.as_nanos();
             }
@@ -2442,28 +3021,21 @@ impl Game {
         };
     }
 
-    fn stop_recording_capture(&mut self, recorder: Child) {
-        recorder.wait_with_output().expect("video recorder should close");
+    fn stop_recording_capture(&mut self, mut recorder: ActiveVideoRecorder) -> Result<PathBuf, String> {
+        drop(recorder.child.stdin.take());
+        let status = recorder
+            .child
+            .wait()
+            .map_err(|e| format!("Failed waiting for FFmpeg video encoder: {}", e))?;
         self.audio.stop_audio_capture();
-
-        //combine audio and video capture into one file
-        Command::new("ffmpeg")
-            .arg("-y")
-            .arg("-i")
-            .arg("capture.mkv")
-            .arg("-i")
-            .arg("capture.flac")
-            .arg("-c")
-            .arg("copy")
-            .arg("--")
-            .arg("tas recording.mkv")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("Failed to open FFmpeg stdin")
-            .wait_with_output()
-            .expect("ffmpeg recorder should close");
+        if !status.success() {
+            let _ = std::fs::remove_file(&recorder.config.temp_video_path);
+            let _ = std::fs::remove_file(&recorder.config.temp_audio_path);
+            return Err(format!("FFmpeg video encoder exited with {}", status));
+        }
+        let out_path = run_video_audio_mux(&recorder.config)?;
+        println!("Saved TAS video: {}", out_path.display());
+        Ok(out_path)
     }
 
     // Gets the mouse position in room coordinates
@@ -3063,5 +3635,119 @@ impl<T> GetAsset<T> for Vec<Option<T>> {
 
     fn get_asset_mut(&mut self, index: ID) -> Option<&mut T> {
         self.get_mut(usize::try_from(index).ok()?)?.as_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_video_encoder_args, VideoCaptureConfig, VideoFormat, run_video_audio_mux};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn video_encoder_args_use_sharp_integer_scaling_and_high_quality() {
+        let dummy_cfg = |fmt: VideoFormat, ext: &str| VideoCaptureConfig {
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            output_path: PathBuf::from(format!("out.{}", ext)),
+            temp_video_path: PathBuf::from(format!("tmp.{}", ext)),
+            temp_audio_path: PathBuf::from("tmp.m4a"),
+            format: fmt,
+            stop_at_frame: None,
+            auto_close_when_done: true,
+        };
+        let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+            args.into_iter().map(|s| s.to_string_lossy().into_owned()).collect()
+        };
+
+        let mp4_small = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mp4, "mp4"), 800, 608));
+        assert!(mp4_small.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
+        assert!(mp4_small.windows(2).any(|w| w == ["-crf", "10"]));
+        assert!(mp4_small.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(mp4_small.iter().any(|s| s.contains("bt709")));
+        assert!(mp4_small.iter().any(|s| s.contains("deblock=-1,-1")));
+
+        let mkv_small = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mkv, "mkv"), 800, 608));
+        assert!(mkv_small.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
+        assert!(mkv_small.windows(2).any(|w| w == ["-crf", "8"]));
+        assert!(mkv_small.windows(2).any(|w| w == ["-pix_fmt", "yuv444p"]));
+        assert!(mkv_small.iter().any(|s| s.contains("bt709")));
+
+        let mp4_hd = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mp4, "mp4"), 1920, 1080));
+        assert!(!mp4_hd.iter().any(|s| s.contains("scale=iw*2:ih*2")));
+    }
+
+    #[test]
+    fn ffmpeg_end_to_end_encodes_and_muxes_both_mp4_and_mkv() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("opengmk_fftest_{}", nanos));
+        std::fs::create_dir_all(&root).unwrap();
+
+        for format in [VideoFormat::Mp4, VideoFormat::Mkv] {
+            let out_path = root.join(format!("tas_recording.{}", format.extension()));
+            let cfg = VideoCaptureConfig::new(Path::new("."), &root, out_path.clone(), None, true)
+                .expect("FFmpeg must be resolvable for end-to-end video export test");
+            assert_eq!(cfg.format, format);
+
+            let mut vcmd = Command::new(&cfg.ffmpeg_bin);
+            vcmd.args(build_video_encoder_args(&cfg, 16, 16))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut vchild = vcmd.spawn().expect("spawn video ffmpeg");
+            {
+                let stdin = vchild.stdin.as_mut().unwrap();
+                let frame = [255u8, 40, 40, 255].repeat(16 * 16);
+                for _ in 0..10 {
+                    stdin.write_all(&frame).unwrap();
+                }
+            }
+            drop(vchild.stdin.take());
+            assert!(vchild.wait().unwrap().success());
+
+            let mut acmd = Command::new(&cfg.ffmpeg_bin);
+            acmd.args([
+                "-y",
+                "-f",
+                "s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "-",
+                "-vn",
+            ]);
+            match format {
+                VideoFormat::Mp4 => acmd.args(["-c:a", "aac", "-b:a", "320k"]),
+                VideoFormat::Mkv => acmd.args(["-c:a", "flac"]),
+            };
+            acmd.arg(&cfg.temp_audio_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut achild = acmd.spawn().expect("spawn audio ffmpeg");
+            {
+                let stdin = achild.stdin.as_mut().unwrap();
+                let pcm = vec![0u8; 10 * (48000 / 50) * 2 * 2];
+                stdin.write_all(&pcm).unwrap();
+            }
+            drop(achild.stdin.take());
+            assert!(achild.wait().unwrap().success());
+
+            let muxed = run_video_audio_mux(&cfg).expect("mux must succeed");
+            assert_eq!(muxed, out_path);
+            let data = std::fs::read(&out_path).expect("output video exists");
+            assert!(data.len() > 256, "video too small: {} bytes", data.len());
+            assert!(!cfg.temp_video_path.exists());
+            assert!(!cfg.temp_audio_path.exists());
+            match format {
+                VideoFormat::Mp4 => assert_eq!(&data[4..8], b"ftyp"),
+                VideoFormat::Mkv => assert_eq!(&data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

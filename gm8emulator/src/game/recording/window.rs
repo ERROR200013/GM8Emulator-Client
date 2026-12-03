@@ -8,16 +8,18 @@ use crate::{
             popup_dialog::Dialog,
             record_settings::{RecordFrameHistory, RecordSettings},
             replay_settings::ReplaySettings,
+            savestate_window::SaveStateMetaStore,
+            tas_assist::TasAssistState,
             KeyState, ProjectConfig, WindowKind,
         },
         replay::{FrameRng, Replay},
-        savestate::{self, SaveState},
+        savestate::{self, SaveState, SimSnapshot},
         Game,
     },
     imgui_utils::Vec2,
     render::RendererState,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameStepperRequest {
@@ -68,7 +70,11 @@ pub struct EmulatorContext<'a> {
     pub object_classifier: &'a mut ObjectClassifier,
     pub mesh_cache: &'a mut ColliderMeshCache,
     pub record_trajectory: &'a mut Vec<Option<TrajectoryPoint>>,
+    pub record_trajectory_version: &'a mut u64,
+    pub tas_assist: &'a mut TasAssistState,
+    pub savestate_meta: &'a mut SaveStateMetaStore,
     pub frame_stepper_req: &'a mut FrameStepperRequest,
+    pub stepped_this_frame: &'a mut bool,
 
     // These probably shouldn't be pub. I just don't know how to initialize the struct otherwise.
     pub(crate) _clear_context_menu: bool,
@@ -109,6 +115,14 @@ pub trait Window: WindowType {
     fn handle_modal(&mut self, _info: &mut EmulatorContext) -> bool {
         false
     }
+
+    /// Returns true while the window drives automatic multi-frame playback / animation.
+    fn is_actively_animating(&self) -> bool {
+        false
+    }
+
+    /// Runs when the OS window loses focus or is minimized.
+    fn on_focus_lost(&mut self) {}
 }
 
 impl<T> WindowType for T
@@ -158,11 +172,25 @@ impl EmulatorContext<'_> {
 
             let state = SaveState::from(self.game, savestate_replay, self.renderer_state.clone(), *self.clean_state);
             let result = self.savestate_save_to_file(slot, &state);
+            if result {
+                self.savestate_meta.record_saved_state(slot, &state, self.game);
+            }
             if slot == self.config.quicksave_slot {
                 *self.savestate = state;
             }
             result
         }
+    }
+
+    pub fn savestate_peek_slot(&mut self, slot: usize) -> Option<SaveState> {
+        if slot >= self.save_paths.len() {
+            return None;
+        }
+        let path = &self.save_paths[slot];
+        if !path.exists() {
+            return None;
+        }
+        SaveState::from_file(path, self.save_buffer).ok()
     }
 
     pub fn savestate_load(&mut self, slot: usize) -> bool {
@@ -277,8 +305,35 @@ impl EmulatorContext<'_> {
             self.record_history.truncate_after(self.config.current_frame);
         }
         if valid_replay {
-            self.record_history.seed(self.config.current_frame, state_backup);
+            let p_hash = self.replay.prefix_hash(self.config.current_frame);
+            let snap = Rc::new(SimSnapshot::capture(self.game, self.renderer_state.clone()));
+            self.record_history
+                .seed_full(self.config.current_frame, p_hash, state_backup, snap);
+            if !self.config.is_read_only {
+                self.record_trajectory.truncate(self.config.current_frame + 1);
+            }
+            if self.record_trajectory.len() <= self.config.current_frame {
+                self.record_trajectory.resize(self.config.current_frame + 1, None);
+            }
+            if let Some((room_id, x, y)) = crate::game::recording::overlay::find_primary_player_position_cfg(
+                self.game,
+                self.object_classifier,
+                self.record_settings.player_object_override,
+                &self.record_settings.object_overrides,
+                self.record_settings.revision,
+                2,
+            ) {
+                self.record_trajectory[self.config.current_frame] = Some(TrajectoryPoint {
+                    room_id,
+                    x,
+                    y,
+                    is_action_frame: false,
+                });
+            }
+            *self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         }
+        *self.stepped_this_frame = true;
+        self.tas_assist.invalidate_preview();
         self.config.rerecords += 1;
         self.config.save();
 

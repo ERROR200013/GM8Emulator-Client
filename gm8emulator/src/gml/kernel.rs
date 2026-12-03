@@ -185,7 +185,9 @@ impl Game {
 
     pub fn window_set_visible(&mut self, args: &[Value]) -> gml::Result<Value> {
         let visible = expect_args!(args, [bool])?;
-        self.window.set_visible(visible);
+        if !self.speculative_sim {
+            self.window.set_visible(visible);
+        }
         Ok(Default::default())
     }
 
@@ -211,7 +213,7 @@ impl Game {
         let show_border = expect_args!(args, [bool])?;
         if show_border != self.window_border {
             self.window_border = show_border;
-            if self.play_type != PlayType::Record {
+            if self.play_type != PlayType::Record && !self.speculative_sim {
                 self.window.set_borderless(!show_border);
             }
         }
@@ -255,7 +257,7 @@ impl Game {
         let sizeable = expect_args!(args, [bool])?;
         if sizeable != self.window_sizeable {
             self.window_sizeable = sizeable;
-            if self.play_type != PlayType::Record {
+            if self.play_type != PlayType::Record && !self.speculative_sim {
                 self.window.set_resizable(self.window_sizeable);
             }
         }
@@ -269,7 +271,7 @@ impl Game {
 
     pub fn window_set_caption(&mut self, args: &[Value]) -> gml::Result<Value> {
         let caption = expect_args!(args, [string])?;
-        if self.play_type == PlayType::Record {
+        if self.play_type == PlayType::Record && !self.speculative_sim {
             self.window.set_title(caption.as_ref());
         }
         self.window_caption = caption.into_owned();
@@ -312,7 +314,7 @@ impl Game {
                 Cursor::Blank
             },
         };
-        if self.play_type == PlayType::Normal {
+        if self.play_type == PlayType::Normal && !self.speculative_sim {
             self.window.set_cursor(cursor);
         }
         self.window_cursor_gml = code;
@@ -345,7 +347,9 @@ impl Game {
         let (width, height) = expect_args!(args, [int, int])?;
         if width > 0 && height > 0 {
             self.window_inner_size = (width as u32, height as u32);
-            self.window.set_size((width as _, height as _));
+            if !self.speculative_sim {
+                self.window.set_size((width as _, height as _));
+            }
         }
         Ok(Default::default())
     }
@@ -421,7 +425,9 @@ impl Game {
                 (region_w, region_h)
             };
             self.window_inner_size = (width, height);
-            self.window.set_size((width as _, height as _));
+            if !self.speculative_sim {
+                self.window.set_size((width as _, height as _));
+            }
         }
         Ok(Default::default())
     }
@@ -520,6 +526,9 @@ impl Game {
 
     pub fn screen_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let fname = expect_args!(args, [string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         self.renderer.flush_queue();
         let (width, height) = (self.unscaled_width, self.unscaled_height);
         let rgba = self.renderer.get_pixels(0, 0, width as _, height as _);
@@ -533,6 +542,9 @@ impl Game {
 
     pub fn screen_save_part(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (fname, x, y, w, h) = expect_args!(args, [string, int, int, int, int])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         let x = x.max(0);
         let y = y.max(0);
         let w = w.min(self.unscaled_width as i32 - x);
@@ -735,8 +747,26 @@ impl Game {
         Ok(Default::default())
     }
 
+    fn is_fullscreen_fade_rect(&self, x1: f64, y1: f64, x2: f64, y2: f64, outline: bool) -> bool {
+        if outline || self.render_filter.show_transitions_fades || self.surface_target.is_some() {
+            return false;
+        }
+        let (vw, vh) = if self.room.views_enabled {
+            self.room
+                .views
+                .get(self.view_current)
+                .map(|v| (f64::from(v.source_w), f64::from(v.source_h)))
+                .unwrap_or((f64::from(self.room.width), f64::from(self.room.height)))
+        } else {
+            (f64::from(self.room.width), f64::from(self.room.height))
+        };
+        (x2 - x1).abs() >= vw * 0.85 && (y2 - y1).abs() >= vh * 0.85
+    }
+
     pub fn draw_rectangle(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (x1, y1, x2, y2, outline) = expect_args!(args, [real, real, real, real, bool])?;
+        let mute = self.is_fullscreen_fade_rect(x1.into(), y1.into(), x2.into(), y2.into(), outline);
+        let prev_sup = if mute { self.renderer.set_suppress_draws(true) } else { false };
         if outline {
             self.renderer.draw_rectangle_outline(
                 x1.into(),
@@ -755,6 +785,9 @@ impl Game {
                 u32::from(self.draw_colour) as _,
                 self.draw_alpha.into(),
             );
+        }
+        if mute {
+            self.renderer.set_suppress_draws(prev_sup);
         }
         Ok(Default::default())
     }
@@ -980,6 +1013,8 @@ impl Game {
     pub fn draw_rectangle_color(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (x1, y1, x2, y2, c1, c2, c3, c4, outline) =
             expect_args!(args, [real, real, real, real, int, int, int, int, bool])?;
+        let mute = self.is_fullscreen_fade_rect(x1.into(), y1.into(), x2.into(), y2.into(), outline);
+        let prev_sup = if mute { self.renderer.set_suppress_draws(true) } else { false };
         self.renderer.draw_rectangle_gradient(
             x1.into(),
             y1.into(),
@@ -992,6 +1027,9 @@ impl Game {
             self.draw_alpha.into(),
             outline,
         );
+        if mute {
+            self.renderer.set_suppress_draws(prev_sup);
+        }
         Ok(Default::default())
     }
 
@@ -3622,7 +3660,9 @@ impl Game {
         } else {
             Cursor::Blank
         };
-        self.window.set_cursor(cursor);
+        if !self.speculative_sim {
+            self.window.set_cursor(cursor);
+        }
         Ok(Default::default())
     }
 
@@ -3867,19 +3907,21 @@ impl Game {
 
     pub fn randomize(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
+        if self.replay_consume_events || self.play_type == PlayType::Replay {
+            if let Some(replay::Event::Randomize(seed)) = self.stored_events.pop_front() {
+                self.rand.set_seed(seed);
+                return Ok(Default::default());
+            } else {
+                return Err(gml::Error::ReplayError("randomize".into()));
+            }
+        }
         match self.play_type {
             PlayType::Normal => self.rand.randomize(),
             PlayType::Record => {
                 self.rand.randomize();
                 self.stored_events.push_back(replay::Event::Randomize(self.rand.seed()));
             },
-            PlayType::Replay => {
-                if let Some(replay::Event::Randomize(seed)) = self.stored_events.pop_front() {
-                    self.rand.set_seed(seed);
-                } else {
-                    return Err(gml::Error::ReplayError("randomize".into()))
-                }
-            },
+            PlayType::Replay => unreachable!(),
         }
         Ok(Default::default())
     }
@@ -5448,6 +5490,9 @@ impl Game {
         new_instance.object_index.set(object_id);
         new_instance.sprite_index.set(object.sprite_index);
         new_instance.mask_index.set(object.mask_index);
+        if object.mask_index >= 0 {
+            new_instance.last_collision_mask.set(object.mask_index);
+        }
         new_instance.depth.set(Real::from(object.depth));
         new_instance.solid.set(object.solid);
         new_instance.visible.set(object.visible);
@@ -5770,6 +5815,9 @@ impl Game {
 
     pub fn game_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let fname = expect_args!(args, [string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         let save = GMSave::from_game(self);
         let mut file = std::fs::File::create(file::to_path(&fname).as_ref())
             .map(std::io::BufWriter::new)
@@ -5894,7 +5942,13 @@ impl Game {
             1 => file::AccessMode::Write,
             2 | _ => file::AccessMode::Special,
         };
-        match self.binary_files.add_from(|| Ok(file::BinaryHandle::open(file::to_path(&filename).as_ref(), mode)?)) {
+        match self.binary_files.add_from(|| {
+            if self.speculative_sim && !matches!(mode, file::AccessMode::Read) {
+                Ok(file::BinaryHandle::open_scratch(file::to_path(&filename).as_ref(), mode)?)
+            } else {
+                Ok(file::BinaryHandle::open(file::to_path(&filename).as_ref(), mode)?)
+            }
+        }) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_bin_open".into(), e.to_string())),
         }
@@ -5987,7 +6041,14 @@ impl Game {
 
     pub fn file_text_open_write(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
-        match self.text_files.add_from(|| Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)) {
+        let speculative = self.speculative_sim;
+        match self.text_files.add_from(|| {
+            if speculative {
+                Ok(file::TextHandle::open_scratch(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)
+            } else {
+                Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)
+            }
+        }) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_text_open_write".into(), e.to_string())),
         }
@@ -5995,7 +6056,14 @@ impl Game {
 
     pub fn file_text_open_append(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
-        match self.text_files.add_from(|| Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)) {
+        let speculative = self.speculative_sim;
+        match self.text_files.add_from(|| {
+            if speculative {
+                Ok(file::TextHandle::open_scratch(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)
+            } else {
+                Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)
+            }
+        }) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_text_open_append".into(), e.to_string())),
         }
@@ -6220,6 +6288,9 @@ impl Game {
 
     pub fn file_delete(&self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         match file::delete(file::to_path(&filename).as_ref()) {
             Ok(()) => Ok(Default::default()),
             Err(e) => Err(gml::Error::FunctionError("file_delete".into(), e.to_string())),
@@ -6228,6 +6299,9 @@ impl Game {
 
     pub fn file_rename(&self, args: &[Value]) -> gml::Result<Value> {
         let (from, to) = expect_args!(args, [string, string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         if file::rename(file::to_path(&from).as_ref(), file::to_path(&to).as_ref()).is_err() {
             // Fail silently
             eprintln!("Warning (file_rename): could not rename {} to {}", from, to);
@@ -6237,6 +6311,9 @@ impl Game {
 
     pub fn file_copy(&self, args: &[Value]) -> gml::Result<Value> {
         let (from, to) = expect_args!(args, [string, string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         if file::copy(file::to_path(&from).as_ref(), file::to_path(&to).as_ref()).is_err() {
             // Fail silently
             eprintln!("Warning (file_copy): could not copy {} to {}", from, to);
@@ -6590,6 +6667,10 @@ impl Game {
 
     pub fn ini_close(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
+        if self.speculative_sim {
+            self.open_ini = None;
+            return Ok(Default::default());
+        }
         match self.open_ini.as_ref() {
             Some((ini, path)) => match ini.write_to_file(self.decode_str(path.as_ref()).as_ref()) {
                 Ok(()) => {
@@ -9264,12 +9345,14 @@ impl Game {
 
     pub fn font_add_sprite(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, first, prop, sep) = expect_args!(args, [int, int, bool, int])?;
-        if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
+        let assets = &mut *self.assets;
+        if let Some(sprite) = assets.sprites.get_asset(sprite_id) {
             let chars = asset::font::create_chars_from_sprite(sprite, prop, sep, &self.renderer);
-            let font_id = self.assets.fonts.len();
+            let font_id = assets.fonts.len();
             let first = first.clamp(0, 255) as _;
             let last = (first as usize + chars.len() - 1).min(255) as _;
-            self.assets.fonts.push(Some(Box::new(asset::Font {
+            let tallest_char_height = sprite.height;
+            assets.fonts.push(Some(Box::new(asset::Font {
                 name: format!("__newfont{}", font_id).into(),
                 sys_name: "".into(),
                 charset: 1,
@@ -9278,7 +9361,7 @@ impl Game {
                 italic: false,
                 first,
                 last,
-                tallest_char_height: sprite.height,
+                tallest_char_height,
                 chars,
                 own_graphics: false,
             })));
@@ -9290,8 +9373,9 @@ impl Game {
 
     pub fn font_replace_sprite(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (font_id, sprite_id, first, prop, sep) = expect_args!(args, [int, int, int, bool, int])?;
-        if let Some(font) = self.assets.fonts.get_asset_mut(font_id) {
-            if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
+        let assets = &mut *self.assets;
+        if let Some(font) = assets.fonts.get_asset_mut(font_id) {
+            if let Some(sprite) = assets.sprites.get_asset(sprite_id) {
                 if font.own_graphics {
                     // font_add isn't in yet but atm for ttfs all characters are on the same texture
                     if let Some(c) = font.get_char(font.first) {

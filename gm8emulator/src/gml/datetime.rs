@@ -1,14 +1,133 @@
 use crate::{gml::Value, math::Real};
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
-/// Sleep for T minus 1 millisecond, and busywait for the rest of the duration.
-pub fn sleep(dur: std::time::Duration) {
-    // TODO: find a more precise way to sleep?
-    let begin = std::time::Instant::now();
-    if let Some(sleep_time) = dur.checked_sub(std::time::Duration::from_millis(1)) {
-        std::thread::sleep(sleep_time);
+#[cfg(windows)]
+mod win_timer {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | TIMER_MODIFY_STATE
+    const INFINITE_HALF: u32 = 0x7FFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *mut c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *mut c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
-    while std::time::Instant::now() < begin + dur {}
+
+    struct WaitTimer(*mut c_void);
+
+    impl WaitTimer {
+        fn new() -> Self {
+            unsafe {
+                let mut h = CreateWaitableTimerExW(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ACCESS,
+                );
+                if h.is_null() {
+                    h = CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), 0, TIMER_ACCESS);
+                }
+                Self(h)
+            }
+        }
+    }
+
+    impl Drop for WaitTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static HIGH_RES_TIMER: RefCell<WaitTimer> = RefCell::new(WaitTimer::new());
+    }
+
+    pub fn os_sleep_high_res(dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        let waited = HIGH_RES_TIMER.with(|cell| {
+            let timer = cell.borrow();
+            if timer.0.is_null() {
+                return false;
+            }
+            let ticks_100ns = (dur.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+            let due_time: i64 = -ticks_100ns;
+            let timeout_ms = u32::try_from(dur.as_millis()).unwrap_or(INFINITE_HALF).saturating_add(15);
+            unsafe {
+                if SetWaitableTimer(timer.0, &due_time, 0, ptr::null(), ptr::null_mut(), 0) != 0 {
+                    WaitForSingleObject(timer.0, timeout_ms);
+                    true
+                } else {
+                    false
+                }
+            }
+        });
+        if !waited {
+            std::thread::sleep(dur);
+        }
+    }
+}
+
+/// Sleep until `now + dur` using a high-resolution OS timer plus a tiny sub-250us spin tail.
+pub fn sleep(dur: std::time::Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let target = std::time::Instant::now() + dur;
+    #[cfg(windows)]
+    {
+        if let Some(sleep_time) = dur.checked_sub(std::time::Duration::from_micros(250)) {
+            if !sleep_time.is_zero() {
+                win_timer::os_sleep_high_res(sleep_time);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(sleep_time) = dur.checked_sub(std::time::Duration::from_micros(800)) {
+            if !sleep_time.is_zero() {
+                std::thread::sleep(sleep_time);
+            }
+        }
+    }
+    while std::time::Instant::now() < target {
+        std::hint::spin_loop();
+    }
+}
+
+/// Pure OS sleep with zero CPU spin-wait, suited for UI frame pacing and idle throttling.
+pub fn sleep_relaxed(dur: std::time::Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    win_timer::os_sleep_high_res(dur);
+    #[cfg(not(windows))]
+    std::thread::sleep(dur);
 }
 
 fn epoch() -> PrimitiveDateTime {
@@ -154,5 +273,24 @@ impl From<Real> for DateTime {
         let ms = time::Duration::milliseconds((dt.fract() * Real::from(86400000)).floor().to_i32().into());
         // negate the time (see the inverse function for explanation)
         Self(epoch() + days + if dt > 0.into() { ms } else { -ms })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sleep, sleep_relaxed};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sleep_and_sleep_relaxed_complete_accurately() {
+        let t0 = Instant::now();
+        sleep(Duration::from_millis(3));
+        let e0 = t0.elapsed();
+        assert!(e0 >= Duration::from_millis(2) && e0 < Duration::from_millis(100), "sleep took {:?}", e0);
+
+        let t1 = Instant::now();
+        sleep_relaxed(Duration::from_millis(3));
+        let e1 = t1.elapsed();
+        assert!(e1 >= Duration::from_millis(2) && e1 < Duration::from_millis(100), "sleep_relaxed took {:?}", e1);
     }
 }

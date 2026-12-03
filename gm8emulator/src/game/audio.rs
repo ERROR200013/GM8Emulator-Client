@@ -122,7 +122,7 @@ impl AudioManager {
                     cmd.arg("-c:a").arg("flac");
                 },
                 VideoFormat::Mp4 => {
-                    cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
+                    cmd.arg("-c:a").arg("aac").arg("-b:a").arg("320k");
                 },
             }
             cmd.arg(&cfg.temp_audio_path)
@@ -405,6 +405,14 @@ impl AudioManager {
         self.global_volume = state.global_volume;
         self.end_times = state.end_times;
         self.multimedia_end = state.multimedia_end;
+    }
+
+    pub fn global_volume_bits(&self) -> u32 {
+        self.global_volume.load(Ordering::Acquire)
+    }
+
+    pub fn set_global_volume_bits(&self, bits: u32) {
+        self.global_volume.store(bits, Ordering::Release);
     }
 }
 

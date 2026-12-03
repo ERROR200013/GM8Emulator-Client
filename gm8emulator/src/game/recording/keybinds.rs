@@ -37,6 +37,10 @@ pub enum Binding {
     FuncTapEveryFrame,
     FuncCactusRelease,
     ToggleHoveredInput,
+    ToggleTasAssist,
+    ToggleFuturePreview,
+    ToggleMagnifier,
+    ToggleBulletPrediction,
 }
 
 impl Display for Binding {
@@ -67,6 +71,10 @@ impl Binding {
             Self::FuncTapEveryFrame => tr(lang, "Input Fn: Tap Every Frame", "Функция ввода: Tap Every Frame"),
             Self::FuncCactusRelease => tr(lang, "Input Fn: Cactus-Release", "Функция ввода: Cactus-Release"),
             Self::ToggleHoveredInput => tr(lang, "Mouse Hover: Toggle Input", "Режим мыши (наведение): Вкл/Выкл ввод"),
+            Self::ToggleTasAssist => tr(lang, "Toggle TAS Assist / Solver", "Окно TAS Assist / Брутфорсер"),
+            Self::ToggleFuturePreview => tr(lang, "Toggle Future Trajectory Preview", "Предсказание траектории (вкл/выкл)"),
+            Self::ToggleMagnifier => tr(lang, "Toggle Pixel Magnifier", "Экранная лупа (вкл/выкл)"),
+            Self::ToggleBulletPrediction => tr(lang, "Toggle Bullet Trajectory Prediction", "Предсказание траектории пуль (вкл/выкл)"),
         }
     }
 
@@ -93,6 +101,10 @@ impl Binding {
             Self::FuncTapEveryFrame => Some(KeyCombination::from(&vec![imgui::Key::Alpha3])),
             Self::FuncCactusRelease => Some(KeyCombination::from(&vec![imgui::Key::Alpha4])),
             Self::ToggleHoveredInput => Some(KeyCombination::from(&vec![imgui::Key::V])),
+            Self::ToggleTasAssist => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::T])),
+            Self::ToggleFuturePreview => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::P])),
+            Self::ToggleMagnifier => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::G])),
+            Self::ToggleBulletPrediction => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::B])),
         }
     }
 }
@@ -170,6 +182,10 @@ impl Keybindings {
         insert!(Binding::FuncTapEveryFrame);
         insert!(Binding::FuncCactusRelease);
         insert!(Binding::ToggleHoveredInput);
+        insert!(Binding::ToggleTasAssist);
+        insert!(Binding::ToggleFuturePreview);
+        insert!(Binding::ToggleMagnifier);
+        insert!(Binding::ToggleBulletPrediction);
     }
 
     pub fn keybind_pressed(&self, bind: Binding, frame: &imgui::Ui) -> bool {
@@ -324,17 +340,26 @@ impl Window for KeybindWindow {
         let lang = info.client_settings.language;
         let window_padding_style = info.frame.push_style_var(StyleVar::WindowPadding([4.0, 4.0]));
         let mut is_open = self.is_open;
+        let mut drawn = false;
         let title = format!("{}###Keybindings", tr(lang, "Keybindings", "Горячие клавиши"));
         info.frame.window(&title).opened(&mut is_open).build(|| {
+            drawn = true;
             let save_path = info.keybind_path.as_path();
             self.editor.draw_table(info.frame, info.keybindings, save_path, lang, "Keybindings##win_tbl");
         });
         self.is_open = is_open;
+        if !is_open || !drawn {
+            self.editor.cancel_capture();
+        }
         window_padding_style.end();
     }
 
     fn is_open(&self) -> bool {
         self.is_open
+    }
+
+    fn on_focus_lost(&mut self) {
+        self.editor.cancel_capture();
     }
 }
 
@@ -364,6 +389,12 @@ impl KeybindEditorState {
 
     pub fn is_capturing(&self) -> bool {
         self.current_binding.is_some()
+    }
+
+    pub fn cancel_capture(&mut self) {
+        self.current_binding = None;
+        self.last_keycodes.clear();
+        self.current_keys.keycodes.clear();
     }
 
     pub fn draw_table(
@@ -594,7 +625,7 @@ impl KeyCombination {
 impl From<&Vec<imgui::Key>> for KeyCombination {
     fn from(keys: &Vec<imgui::Key>) -> Self {
         let ctrl = keys.iter().any(|b| match b {
-            imgui::Key::LeftCtrl | imgui::Key::RightCtrl | imgui::Key::ModCtrl | imgui::Key::ReservedForModAlt => true,
+            imgui::Key::LeftCtrl | imgui::Key::RightCtrl | imgui::Key::ModCtrl | imgui::Key::ReservedForModCtrl => true,
             _ => false,
         });
         let shift = keys.iter().any(|b| match b {
@@ -631,5 +662,33 @@ impl From<&Vec<imgui::Key>> for KeyCombination {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn new_bindings_preserve_legacy_bincode_and_populate_defaults() {
+        let mut legacy = BTreeMap::new();
+        legacy.insert(Binding::Advance, Binding::Advance.default_binding());
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("opengmk_kb_test_{}.cfg", nanos));
+        let kb = Keybindings {
+            disable_bindings: false,
+            bindings_disabled: false,
+            bindings: legacy,
+        };
+        kb.save_to_file(&path);
+
+        let loaded = Keybindings::from_file_or_default(&path);
+        assert!(loaded.bindings.contains_key(&Binding::Advance));
+        assert_eq!(loaded.binding_display(Binding::ToggleTasAssist), "Ctrl+T");
+        assert_eq!(loaded.binding_display(Binding::ToggleFuturePreview), "Ctrl+P");
+        assert_eq!(loaded.binding_display(Binding::ToggleMagnifier), "Ctrl+G");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

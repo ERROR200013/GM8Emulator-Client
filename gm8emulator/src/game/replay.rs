@@ -3,7 +3,9 @@ use byteorder::{ReadBytesExt, WriteBytesExt, LE};
 use lzzzz::lz4;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::hash_map::DefaultHasher,
     fs::{File, OpenOptions},
+    hash::{Hash, Hasher},
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -25,7 +27,7 @@ pub struct Replay {
     frames: Vec<Frame>,
 }
 
-#[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Clone, Debug, Hash, Serialize, Deserialize)]
 pub enum FrameRng {
     Override(i32),
     Increment(i32),
@@ -74,7 +76,7 @@ pub enum Event {
 }
 
 // An input event which takes place during a frame
-#[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Clone, Debug, Hash, Serialize, Deserialize)]
 pub enum Input {
     KeyPress(u8),
     KeyRelease(u8),
@@ -234,11 +236,75 @@ impl Replay {
             false
         }
     }
+
+    pub fn prefix_hash(&self, frame_count: usize) -> u64 {
+        fn hash_value(v: &Value, hasher: &mut DefaultHasher) {
+            match v {
+                Value::Real(r) => {
+                    0u8.hash(hasher);
+                    r.into_inner().to_bits().hash(hasher);
+                },
+                Value::Str(s) => {
+                    1u8.hash(hasher);
+                    s.as_ref().hash(hasher);
+                },
+            }
+        }
+        fn hash_event(ev: &Event, hasher: &mut DefaultHasher) {
+            match ev {
+                Event::GetInteger(v) => {
+                    0u8.hash(hasher);
+                    hash_value(v, hasher);
+                },
+                Event::GetString(v) => {
+                    1u8.hash(hasher);
+                    hash_value(v, hasher);
+                },
+                Event::Randomize(seed) => {
+                    2u8.hash(hasher);
+                    seed.hash(hasher);
+                },
+                Event::ShowMenu(v) => {
+                    3u8.hash(hasher);
+                    hash_value(v, hasher);
+                },
+                Event::ShowMessage => {
+                    4u8.hash(hasher);
+                },
+                Event::ShowQuestion(v) => {
+                    5u8.hash(hasher);
+                    hash_value(v, hasher);
+                },
+            }
+        }
+
+        let count = frame_count.min(self.frames.len());
+        let mut hasher = DefaultHasher::new();
+        self.start_time.hash(&mut hasher);
+        self.start_seed.hash(&mut hasher);
+        self.startup_events.len().hash(&mut hasher);
+        for ev in &self.startup_events {
+            hash_event(ev, &mut hasher);
+        }
+        count.hash(&mut hasher);
+        for frame in &self.frames[..count] {
+            frame.mouse_x.hash(&mut hasher);
+            frame.mouse_y.hash(&mut hasher);
+            frame.inputs.hash(&mut hasher);
+            frame.events.len().hash(&mut hasher);
+            for ev in &frame.events {
+                hash_event(ev, &mut hasher);
+            }
+            frame.new_seed.hash(&mut hasher);
+            frame.new_time.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Replay;
+    use super::{Input, Replay};
 
     #[test]
     fn insert_new_frame_at_zero_does_not_underflow() {
@@ -247,5 +313,18 @@ mod tests {
         assert_eq!(rep.frame_count(), 1);
         rep.insert_new_frame(0);
         assert_eq!(rep.frame_count(), 2);
+    }
+
+    #[test]
+    fn prefix_hash_matches_equal_prefixes_and_detects_edits() {
+        let mut a = Replay::new(100, 42);
+        a.new_frame().inputs.push(Input::KeyPress(37));
+        a.new_frame().mouse_x = 120;
+        let mut b = a.clone();
+        b.new_frame().inputs.push(Input::KeyPress(39));
+        assert_eq!(a.prefix_hash(2), b.prefix_hash(2));
+        assert_ne!(a.prefix_hash(1), a.prefix_hash(2));
+        b.get_frame_mut(1).unwrap().mouse_x = 121;
+        assert_ne!(a.prefix_hash(2), b.prefix_hash(2));
     }
 }

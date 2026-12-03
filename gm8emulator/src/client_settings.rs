@@ -1,4 +1,8 @@
-use crate::{client_settings::theme_helpers::*, types::Colour};
+use crate::{
+    client_settings::theme_helpers::*,
+    discord_rpc::{sanitize_setting_text, DiscordRpcSettings, RpcStatus},
+    types::Colour,
+};
 use imgui::{CollapsingHeader, StyleColor};
 use std::{
     collections::BTreeMap,
@@ -338,6 +342,7 @@ pub struct VisualColors {
     pub traj_future: [f32; 3],
     pub traj_action: [f32; 3],
     pub traj_gm_path: [f32; 3],
+    pub traj_bullet: [f32; 3],
     pub btn_neutral: [f32; 3],
     pub btn_held: [f32; 3],
     pub btn_cactus: [f32; 3],
@@ -355,6 +360,7 @@ impl Default for VisualColors {
             traj_future: [1.0, 0.776, 0.22],
             traj_action: [1.0, 0.353, 0.863],
             traj_gm_path: [0.431, 0.784, 1.0],
+            traj_bullet: [1.0, 0.38, 0.16],
             btn_neutral: [0.15, 0.15, 0.21],
             btn_held: [0.486, 1.0, 0.506],
             btn_cactus: [1.0, 0.788, 0.055],
@@ -410,6 +416,10 @@ pub struct ClientSettings {
     pub saved_themes: BTreeMap<String, ThemePalette>,
     pub visual_colors: VisualColors,
     pub window_open: bool,
+    pub ui_fps_limit: u32,
+    pub power_saving_idle: bool,
+    pub low_end_mode: bool,
+    pub discord_rpc: DiscordRpcSettings,
 }
 
 impl ClientSettings {
@@ -422,6 +432,10 @@ impl ClientSettings {
             saved_themes: BTreeMap::new(),
             visual_colors: VisualColors::default(),
             window_open: false,
+            ui_fps_limit: 60,
+            power_saving_idle: true,
+            low_end_mode: false,
+            discord_rpc: DiscordRpcSettings::default(),
         }
     }
 
@@ -465,10 +479,93 @@ impl ClientSettings {
                 read_rgb(sec, "traj_future", &mut vc.traj_future);
                 read_rgb(sec, "traj_action", &mut vc.traj_action);
                 read_rgb(sec, "traj_gm_path", &mut vc.traj_gm_path);
+                read_rgb(sec, "traj_bullet", &mut vc.traj_bullet);
                 read_rgb(sec, "btn_neutral", &mut vc.btn_neutral);
                 read_rgb(sec, "btn_held", &mut vc.btn_held);
                 read_rgb(sec, "btn_cactus", &mut vc.btn_cactus);
                 s.visual_colors = vc;
+            }
+            if let Some(sec) = ini.section(Some("performance")) {
+                if let Some(v) = sec.get("ui_fps_limit").and_then(|x| x.trim().parse::<u32>().ok()) {
+                    s.ui_fps_limit = match v {
+                        0 | 30 | 60 | 120 => v,
+                        1..=44 => 30,
+                        45..=89 => 60,
+                        _ => 120,
+                    };
+                }
+                if let Some(v) = sec.get("power_saving_idle") {
+                    s.power_saving_idle = parse_bool(v);
+                }
+                if let Some(v) = sec.get("low_end_mode") {
+                    s.low_end_mode = parse_bool(v);
+                }
+            }
+            if let Some(sec) = ini.section(Some("discord_rpc")) {
+                let d = &mut s.discord_rpc;
+                if let Some(v) = sec.get("enabled") {
+                    d.enabled = parse_bool(v);
+                }
+                if let Some(v) = sec.get("client_id") {
+                    d.client_id = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("icon_url_or_key") {
+                    d.icon_url_or_key = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("icon_tooltip") {
+                    d.icon_tooltip = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("update_interval_secs").and_then(|x| x.trim().parse::<u32>().ok()) {
+                    d.update_interval_secs = v.clamp(1, 15);
+                }
+                if let Some(v) = sec.get("show_elapsed_timer") {
+                    d.show_elapsed_timer = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_in_launcher") {
+                    d.show_in_launcher = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_project_title") {
+                    d.show_project_title = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_time") {
+                    d.show_time = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_save") {
+                    d.show_save = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_frames") {
+                    d.show_frames = parse_bool(v);
+                }
+                if let Some(v) = sec.get("tas_editor_details") {
+                    d.tas_editor_details = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("tas_editor_state") {
+                    d.tas_editor_state = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("watching_replay_details") {
+                    d.watching_replay_details = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("watching_replay_state") {
+                    d.watching_replay_state = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("recording_replay_details") {
+                    d.recording_replay_details = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("recording_replay_state") {
+                    d.recording_replay_state = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("launcher_details") {
+                    d.launcher_details = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("launcher_state") {
+                    d.launcher_state = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("playing_game_details") {
+                    d.playing_game_details = sanitize_setting_text(v);
+                }
+                if let Some(v) = sec.get("playing_game_state") {
+                    d.playing_game_state = sanitize_setting_text(v);
+                }
             }
         }
 
@@ -511,9 +608,41 @@ impl ClientSettings {
             .set("traj_future", fmt_rgb(self.visual_colors.traj_future))
             .set("traj_action", fmt_rgb(self.visual_colors.traj_action))
             .set("traj_gm_path", fmt_rgb(self.visual_colors.traj_gm_path))
+            .set("traj_bullet", fmt_rgb(self.visual_colors.traj_bullet))
             .set("btn_neutral", fmt_rgb(self.visual_colors.btn_neutral))
             .set("btn_held", fmt_rgb(self.visual_colors.btn_held))
             .set("btn_cactus", fmt_rgb(self.visual_colors.btn_cactus));
+
+        ini.with_section(Some("performance"))
+            .set("ui_fps_limit", self.ui_fps_limit.to_string())
+            .set("power_saving_idle", b(self.power_saving_idle))
+            .set("low_end_mode", b(self.low_end_mode));
+
+        {
+            let d = &self.discord_rpc;
+            ini.with_section(Some("discord_rpc"))
+                .set("enabled", b(d.enabled))
+                .set("client_id", sanitize_setting_text(&d.client_id))
+                .set("icon_url_or_key", sanitize_setting_text(&d.icon_url_or_key))
+                .set("icon_tooltip", sanitize_setting_text(&d.icon_tooltip))
+                .set("update_interval_secs", d.update_interval_secs.clamp(1, 15).to_string())
+                .set("show_elapsed_timer", b(d.show_elapsed_timer))
+                .set("show_in_launcher", b(d.show_in_launcher))
+                .set("show_project_title", b(d.show_project_title))
+                .set("show_time", b(d.show_time))
+                .set("show_save", b(d.show_save))
+                .set("show_frames", b(d.show_frames))
+                .set("tas_editor_details", sanitize_setting_text(&d.tas_editor_details))
+                .set("tas_editor_state", sanitize_setting_text(&d.tas_editor_state))
+                .set("watching_replay_details", sanitize_setting_text(&d.watching_replay_details))
+                .set("watching_replay_state", sanitize_setting_text(&d.watching_replay_state))
+                .set("recording_replay_details", sanitize_setting_text(&d.recording_replay_details))
+                .set("recording_replay_state", sanitize_setting_text(&d.recording_replay_state))
+                .set("launcher_details", sanitize_setting_text(&d.launcher_details))
+                .set("launcher_state", sanitize_setting_text(&d.launcher_state))
+                .set("playing_game_details", sanitize_setting_text(&d.playing_game_details))
+                .set("playing_game_state", sanitize_setting_text(&d.playing_game_state));
+        }
 
         let _ = ini.write_to_file(&self.settings_path);
     }
@@ -524,6 +653,45 @@ impl ClientSettings {
             preset => ThemePalette::for_preset(preset),
         }
     }
+
+    pub fn apply_to_imgui(&self, style: &mut imgui::Style) {
+        self.active_palette().apply_to_imgui(style);
+        style.anti_aliased_lines = !self.low_end_mode;
+        style.anti_aliased_lines_use_tex = !self.low_end_mode;
+        style.anti_aliased_fill = !self.low_end_mode;
+    }
+
+    /// Computes `(pause_render, target_frame_duration)` for UI loops.
+    /// Active windows (`window_focused && !window_minimized`) never enter power-saving mode.
+    /// Power saving engages only when minimized or unfocused (unless `busy` or disabled).
+    pub fn ui_frame_pacing(
+        &self,
+        window_focused: bool,
+        window_minimized: bool,
+        busy: bool,
+        unfocused_ms: u64,
+    ) -> (bool, std::time::Duration) {
+        let user_limit = if self.ui_fps_limit > 0 {
+            std::time::Duration::from_nanos(1_000_000_000 / u64::from(self.ui_fps_limit))
+        } else {
+            std::time::Duration::ZERO
+        };
+        if !busy && self.power_saving_idle {
+            if window_minimized {
+                return (true, std::time::Duration::from_millis(50).max(user_limit));
+            }
+            if !window_focused {
+                return (false, std::time::Duration::from_millis(unfocused_ms).max(user_limit));
+            }
+        }
+        (false, user_limit)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ClientSettingsUiEvents {
+    pub theme_changed: bool,
+    pub discord_changed: bool,
 }
 
 pub struct ClientSettingsUiState {
@@ -535,11 +703,17 @@ impl ClientSettingsUiState {
         Self { theme_name_buf: "My Custom Theme".to_owned() }
     }
 
-    /// Renders client settings contents. Returns `true` when the ImGui theme changed.
-    pub fn draw_contents(&mut self, ui: &imgui::Ui, settings: &mut ClientSettings) -> bool {
+    /// Renders client settings contents and returns UI change events.
+    pub fn draw_contents(
+        &mut self,
+        ui: &imgui::Ui,
+        settings: &mut ClientSettings,
+        discord_status: Option<RpcStatus>,
+    ) -> ClientSettingsUiEvents {
         let lang = settings.language;
         let mut settings_changed = false;
         let mut theme_changed = false;
+        let mut discord_changed = false;
 
         // 1. Language
         if CollapsingHeader::new(format!("{}###cs_hdr_lang", tr(lang, "Language", "Язык")))
@@ -559,6 +733,88 @@ impl ClientSettingsUiState {
                 if settings.language != Language::Russian {
                     settings.language = Language::Russian;
                     settings_changed = true;
+                }
+            }
+            ui.spacing();
+        }
+
+        // 1b. Performance / Low-End PC
+        if CollapsingHeader::new(format!(
+            "{}###cs_hdr_perf",
+            tr(lang, "Performance / Low-End PC", "Производительность / Слабые ПК")
+        ))
+        .default_open(true)
+        .build(ui)
+        {
+            if ui.checkbox(
+                format!(
+                    "{}##cs_low_end",
+                    tr(
+                        lang,
+                        "Low-End PC Mode (less CPU/GPU load)",
+                        "Режим для слабых ПК (меньше нагрузка на CPU/GPU)"
+                    )
+                ),
+                &mut settings.low_end_mode,
+            ) {
+                settings_changed = true;
+                theme_changed = true;
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(tr(
+                    lang,
+                    "Disables ImGui anti-aliasing, studio background grid, and trims dense overlay dots.",
+                    "Отключает сглаживание ImGui, фоновую сетку студии и снижает плотность точек траектории.",
+                ));
+            }
+
+            if ui.checkbox(
+                format!(
+                    "{}##cs_power_idle",
+                    tr(
+                        lang,
+                        "Background Power Saving (Unfocused / Minimized)",
+                        "Энергосбережение в фоне (не в фокусе / свёрнуто)"
+                    )
+                ),
+                &mut settings.power_saving_idle,
+            ) {
+                settings_changed = true;
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(tr(
+                    lang,
+                    "Active window never enters power saving. Lowers refresh rate when unfocused and pauses rendering when minimized.",
+                    "Активное окно никогда не переходит в режим экономии. Снижает частоту вне фокуса и ставит рендер на паузу в свёрнутом виде.",
+                ));
+            }
+
+            let fps_label = match settings.ui_fps_limit {
+                30 => tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)"),
+                60 => tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)"),
+                120 => "120 FPS",
+                _ => tr(lang, "VSync / Uncapped", "VSync / Без лимита"),
+            };
+            ui.set_next_item_width(180.0);
+            if let Some(_cb) = ui.begin_combo(
+                format!("{}##cs_ui_fps", tr(lang, "UI Frame Rate Limit", "Лимит FPS интерфейса")),
+                fps_label,
+            ) {
+                let choices = [
+                    (30u32, tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)")),
+                    (60u32, tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)")),
+                    (120u32, "120 FPS"),
+                    (0u32, tr(lang, "VSync / Uncapped", "VSync / Без лимита")),
+                ];
+                for (val, label) in choices {
+                    if ui
+                        .selectable_config(format!("{}###cs_fps_{}", label, val))
+                        .selected(settings.ui_fps_limit == val)
+                        .build()
+                    {
+                        settings.ui_fps_limit = val;
+                        settings_changed = true;
+                    }
                 }
             }
             ui.spacing();
@@ -742,7 +998,7 @@ impl ClientSettingsUiState {
                 settings_changed = true;
             }
             let vc = &mut settings.visual_colors;
-            let entries: [(&str, &str, &str); 12] = [
+            let entries: [(&str, &str, &str); 13] = [
                 ("vc_hp", "Hitbox: Player", "Хитбокс: Игрок"),
                 ("vc_hh", "Hitbox: Boss / Hazards", "Хитбокс: Босс и пули"),
                 ("vc_hs", "Hitbox: Solids / Blocks", "Хитбокс: Блоки"),
@@ -752,11 +1008,12 @@ impl ClientSettingsUiState {
                 ("vc_tf", "Trajectory: Future Path", "Траектория: Будущий путь"),
                 ("vc_ta", "Trajectory: Action / Jump Dots", "Траектория: Точки нажатий"),
                 ("vc_tg", "Trajectory: GM Object Paths", "Траектория: Пути GM Path"),
+                ("vc_tb", "Trajectory: Boss / Bullet Prediction", "Траектория: Пули боссов / Avoidance"),
                 ("vc_bn", "Input Button: Neutral", "Кнопка ввода: Обычная"),
                 ("vc_bh", "Input Button: Held / Press", "Кнопка ввода: Зажата / Нажата"),
                 ("vc_bc", "Input Button: Cactus-Release", "Кнопка ввода: Cactus-Release"),
             ];
-            let mut ptrs: [&mut [f32; 3]; 12] = [
+            let mut ptrs: [&mut [f32; 3]; 13] = [
                 &mut vc.hitbox_player,
                 &mut vc.hitbox_hazard,
                 &mut vc.hitbox_solid,
@@ -766,6 +1023,7 @@ impl ClientSettingsUiState {
                 &mut vc.traj_future,
                 &mut vc.traj_action,
                 &mut vc.traj_gm_path,
+                &mut vc.traj_bullet,
                 &mut vc.btn_neutral,
                 &mut vc.btn_held,
                 &mut vc.btn_cactus,
@@ -773,33 +1031,212 @@ impl ClientSettingsUiState {
             for ((id, en, ru), col) in entries.into_iter().zip(ptrs.iter_mut()) {
                 settings_changed |= ui.color_edit3(format!("{}##{}", tr(lang, en, ru), id), *col);
             }
+            ui.spacing();
+        }
+
+        // 4. Discord Rich Presence
+        if CollapsingHeader::new(format!(
+            "{}###cs_hdr_discord",
+            tr(lang, "Discord Rich Presence", "Активность Discord (Rich Presence)")
+        ))
+        .default_open(true)
+        .build(ui)
+        {
+            let drpc = &mut settings.discord_rpc;
+            if ui.checkbox(
+                format!(
+                    "{}##cs_drpc_enable",
+                    tr(lang, "Enable Discord Activity", "Показывать активность в Discord")
+                ),
+                &mut drpc.enabled,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+
+            if let Some(status) = discord_status {
+                ui.same_line();
+                let (st_col, st_txt) = match status {
+                    RpcStatus::Connected => ([0.35, 0.90, 0.45, 1.0], tr(lang, "[Connected]", "[Подключено]")),
+                    RpcStatus::Disconnected => (
+                        [0.95, 0.72, 0.28, 1.0],
+                        tr(lang, "[Discord not running]", "[Discord не запущен]"),
+                    ),
+                    RpcStatus::MissingClientId => (
+                        [0.95, 0.35, 0.35, 1.0],
+                        tr(lang, "[Missing Client ID]", "[Нет Client ID]"),
+                    ),
+                    RpcStatus::Disabled => ([0.62, 0.64, 0.70, 1.0], tr(lang, "[Disabled]", "[Отключено]")),
+                };
+                ui.text_colored(st_col, st_txt);
+            }
+
+            let mut interval = drpc.update_interval_secs.clamp(1, 15);
+            ui.set_next_item_width(180.0);
+            if ui
+                .slider_config(
+                    format!("{}##cs_drpc_interval", tr(lang, "Sync Interval", "Интервал обновления")),
+                    1u32,
+                    15u32,
+                )
+                .display_format("%d s")
+                .build(&mut interval)
+            {
+                drpc.update_interval_secs = interval.clamp(1, 15);
+                settings_changed = true;
+                discord_changed = true;
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(tr(
+                    lang,
+                    "Default is 3 seconds. Mode changes sync immediately.",
+                    "По умолчанию 3 секунды. Смена режима синхронизируется сразу.",
+                ));
+            }
+
+            if ui.checkbox(
+                format!(
+                    "{}##cs_drpc_proj",
+                    tr(lang, "Show Project / Title", "Показывать проект / название")
+                ),
+                &mut drpc.show_project_title,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+            ui.same_line();
+            if ui.checkbox(
+                format!("{}##cs_drpc_time", tr(lang, "Show Time", "Показывать время")),
+                &mut drpc.show_time,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+
+            if ui.checkbox(
+                format!("{}##cs_drpc_save", tr(lang, "Show Save Slot", "Показывать сейв")),
+                &mut drpc.show_save,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+            ui.same_line();
+            if ui.checkbox(
+                format!("{}##cs_drpc_frames", tr(lang, "Show Frames", "Показывать кадры")),
+                &mut drpc.show_frames,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+
+            if ui.checkbox(
+                format!(
+                    "{}##cs_drpc_elapsed",
+                    tr(lang, "Show Live Elapsed Timer", "Таймер сессии Discord")
+                ),
+                &mut drpc.show_elapsed_timer,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+            ui.same_line();
+            if ui.checkbox(
+                format!(
+                    "{}##cs_drpc_launcher",
+                    tr(lang, "Show in Launcher", "Показывать в лаунчере")
+                ),
+                &mut drpc.show_in_launcher,
+            ) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+
+            ui.separator();
+            ui.text_disabled(tr(
+                lang,
+                "Custom Activity Templates ({project}, {title}, {time}, {save}, {save_title}, {frames}, {frame}, {total_frames}, {room}, {percent}):",
+                "Кастомные шаблоны ({project}, {title}, {time}, {save}, {save_title}, {frames}, {frame}, {total_frames}, {room}, {percent}):",
+            ));
+
+            let input_w = 240.0;
+            let mut text_input = |label_en: &str, label_ru: &str, id: &str, buf: &mut String| {
+                ui.set_next_item_width(input_w);
+                ui.input_text(format!("{}##{}", tr(lang, label_en, label_ru), id), buf).build();
+                if ui.is_item_deactivated_after_edit() {
+                    *buf = sanitize_setting_text(buf);
+                    settings_changed = true;
+                    discord_changed = true;
+                }
+            };
+
+            text_input("TAS Editor (Line 1)", "Редактор TAS (строка 1)", "drpc_tas_d", &mut drpc.tas_editor_details);
+            text_input("TAS Editor (Line 2)", "Редактор TAS (строка 2)", "drpc_tas_s", &mut drpc.tas_editor_state);
+            text_input("Watching Replay (Line 1)", "Просмотр реплея (строка 1)", "drpc_watch_d", &mut drpc.watching_replay_details);
+            text_input("Watching Replay (Line 2)", "Просмотр реплея (строка 2)", "drpc_watch_s", &mut drpc.watching_replay_state);
+            text_input("Recording Replay (Line 1)", "Запись реплея (строка 1)", "drpc_rec_d", &mut drpc.recording_replay_details);
+            text_input("Recording Replay (Line 2)", "Запись реплея (строка 2)", "drpc_rec_s", &mut drpc.recording_replay_state);
+
+            if let Some(_node) = ui.tree_node(format!(
+                "{}###cs_drpc_adv",
+                tr(lang, "More Modes & Icon / Client ID", "Доп. режимы и иконка / Client ID")
+            )) {
+                text_input("Launcher (Line 1)", "Лаунчер (строка 1)", "drpc_lnch_d", &mut drpc.launcher_details);
+                text_input("Launcher (Line 2)", "Лаунчер (строка 2)", "drpc_lnch_s", &mut drpc.launcher_state);
+                text_input("Playing Game (Line 1)", "Игра (строка 1)", "drpc_play_d", &mut drpc.playing_game_details);
+                text_input("Playing Game (Line 2)", "Игра (строка 2)", "drpc_play_s", &mut drpc.playing_game_state);
+                text_input("Application Client ID", "ID приложения Discord", "drpc_cid", &mut drpc.client_id);
+                text_input("Icon URL / Asset Key", "URL иконки / ключ ресурса", "drpc_img", &mut drpc.icon_url_or_key);
+                text_input("Icon Tooltip", "Подпись к иконке", "drpc_txt", &mut drpc.icon_tooltip);
+            }
+
+            if ui.small_button(format!("{}##cs_drpc_apply", tr(lang, "Apply Now", "Применить сейчас"))) {
+                settings_changed = true;
+                discord_changed = true;
+            }
+            ui.same_line();
+            if ui.small_button(format!(
+                "{}##cs_drpc_reset",
+                tr(lang, "Reset Discord Defaults", "Сбросить настройки Discord")
+            )) {
+                settings.discord_rpc = DiscordRpcSettings::default();
+                settings_changed = true;
+                discord_changed = true;
+            }
         }
 
         if settings_changed {
             settings.save();
         }
-        theme_changed
+        ClientSettingsUiEvents {
+            theme_changed,
+            discord_changed,
+        }
     }
 
-    pub fn draw_studio_window(&mut self, ui: &imgui::Ui, settings: &mut ClientSettings) -> bool {
+    pub fn draw_studio_window(
+        &mut self,
+        ui: &imgui::Ui,
+        settings: &mut ClientSettings,
+        discord_status: Option<RpcStatus>,
+    ) -> ClientSettingsUiEvents {
         if !settings.window_open {
-            return false;
+            return ClientSettingsUiEvents::default();
         }
         let mut open = settings.window_open;
-        let mut theme_changed = false;
+        let mut events = ClientSettingsUiEvents::default();
         let title = format!("{}###client_settings_win", tr(settings.language, "Client Settings", "Настройки клиента"));
         ui.window(title)
             .opened(&mut open)
             .position([430.0, 48.0], imgui::Condition::FirstUseEver)
-            .size([390.0, 560.0], imgui::Condition::FirstUseEver)
+            .size([420.0, 620.0], imgui::Condition::FirstUseEver)
             .build(|| {
-                theme_changed = self.draw_contents(ui, settings);
+                events = self.draw_contents(ui, settings, discord_status);
             });
         if open != settings.window_open {
             settings.window_open = open;
             settings.save();
         }
-        theme_changed
+        events
     }
 }
 
@@ -946,6 +1383,17 @@ mod tests {
         cfg.saved_themes.insert("Green Neon".to_owned(), cfg.custom_theme);
         cfg.visual_colors.hitbox_trigger = [0.1, 0.9, 0.7];
         cfg.visual_colors.traj_past = [0.4, 0.5, 0.6];
+        cfg.visual_colors.traj_bullet = [0.9, 0.3, 0.2];
+        cfg.ui_fps_limit = 30;
+        cfg.power_saving_idle = false;
+        cfg.low_end_mode = true;
+        cfg.discord_rpc.enabled = true;
+        cfg.discord_rpc.client_id = "1577843861617774594".to_owned();
+        cfg.discord_rpc.update_interval_secs = 4;
+        cfg.discord_rpc.show_save = false;
+        cfg.discord_rpc.tas_editor_details = "Работаю над {project}".to_owned();
+        cfg.discord_rpc.watching_replay_details = "Просмотр {title}".to_owned();
+        cfg.discord_rpc.recording_replay_details = "Рендер {title}".to_owned();
         cfg.save();
 
         let loaded = ClientSettings::load_or_default(&dir);
@@ -955,7 +1403,34 @@ mod tests {
         assert!(loaded.saved_themes.contains_key("Green Neon"));
         assert!((loaded.visual_colors.hitbox_trigger[1] - 0.9).abs() < 0.02);
         assert!((loaded.visual_colors.traj_past[2] - 0.6).abs() < 0.02);
+        assert!((loaded.visual_colors.traj_bullet[0] - 0.9).abs() < 0.02);
+        assert_eq!(loaded.ui_fps_limit, 30);
+        assert!(!loaded.power_saving_idle);
+        assert!(loaded.low_end_mode);
+        assert!(loaded.discord_rpc.enabled);
+        assert_eq!(loaded.discord_rpc.client_id, "1577843861617774594");
+        assert_eq!(loaded.discord_rpc.update_interval_secs, 4);
+        assert!(!loaded.discord_rpc.show_save);
+        assert_eq!(loaded.discord_rpc.tas_editor_details, "Работаю над {project}");
+        assert_eq!(loaded.discord_rpc.watching_replay_details, "Просмотр {title}");
+        assert_eq!(loaded.discord_rpc.recording_replay_details, "Рендер {title}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn power_saving_never_throttles_active_window_and_activates_only_when_unfocused_or_minimized() {
+        let cfg = ClientSettings::default_with_path(PathBuf::from("client_settings.ini"));
+        let normal_60fps = std::time::Duration::from_nanos(1_000_000_000 / 60);
+
+        assert_eq!(cfg.ui_frame_pacing(true, false, false, 66), (false, normal_60fps));
+        assert_eq!(cfg.ui_frame_pacing(false, false, false, 66), (false, std::time::Duration::from_millis(66)));
+        assert_eq!(cfg.ui_frame_pacing(false, true, false, 66), (true, std::time::Duration::from_millis(50)));
+        assert_eq!(cfg.ui_frame_pacing(true, true, false, 66), (true, std::time::Duration::from_millis(50)));
+        assert_eq!(cfg.ui_frame_pacing(false, true, true, 66), (false, normal_60fps));
+
+        let mut disabled = cfg;
+        disabled.power_saving_idle = false;
+        assert_eq!(disabled.ui_frame_pacing(false, true, false, 66), (false, normal_60fps));
     }
 }

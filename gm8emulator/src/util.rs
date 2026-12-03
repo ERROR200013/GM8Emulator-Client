@@ -1,3 +1,46 @@
+use std::{
+    ops::{Deref, DerefMut},
+    rc::Rc,
+};
+
+/// Copy-on-write shared wrapper around large state structures so snapshots clone in O(1).
+#[derive(Clone, Debug)]
+pub struct Shared<T: Clone>(Rc<T>);
+
+impl<T: Clone> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self(Rc::new(value))
+    }
+
+    pub fn into_inner(self) -> T {
+        Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
+    }
+
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
+    }
+}
+
+impl<T: Clone> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: Default + Clone> Default for Shared<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 /// Converts BGRA pixeldata to RGBA pixeldata in-place.
 pub fn bgra2rgba(data: &mut [u8]) {
     assert_eq!(data.len() % 4, 0);
@@ -25,7 +68,7 @@ pub fn rotate_around_center(x: &mut f64, y: &mut f64, sin: f64, cos: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bgra2rgba, rgba2bgra};
+    use super::{bgra2rgba, rgba2bgra, Shared};
 
     #[test]
     fn bgra_rgba() {
@@ -37,5 +80,19 @@ mod tests {
         assert_eq!(cool_pixels, rgba_pixels);
         rgba2bgra(&mut cool_pixels);
         assert_eq!(cool_pixels, bgra_pixels);
+    }
+
+    #[test]
+    fn shared_cow_preserves_snapshot_on_mutation() {
+        let mut live = Shared::new(vec![10, 20, 30]);
+        let snapshot = live.clone();
+        assert!(Shared::ptr_eq(&live, &snapshot));
+
+        live.push(40);
+        assert!(!Shared::ptr_eq(&live, &snapshot));
+        assert_eq!(live.as_slice(), &[10, 20, 30, 40]);
+        assert_eq!(snapshot.as_slice(), &[10, 20, 30]);
+
+        assert_eq!(snapshot.into_inner(), vec![10, 20, 30]);
     }
 }

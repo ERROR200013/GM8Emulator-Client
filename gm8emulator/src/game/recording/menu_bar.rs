@@ -114,6 +114,10 @@ impl UIState<'_> {
                             multi ConsoleWindow,
                             multi MacroWindow,
                         }
+                        if frame.menu_item(tr(lang, "TAS Assist / Solvers", "TAS Assist / Брутфорсер")) {
+                            self.record_settings.tas_assist_open = true;
+                            self.record_settings.save();
+                        }
                         if frame.menu_item(tr(lang, "Record Settings", "Настройки Record")) {
                             self.record_settings.window_open = true;
                         }
@@ -255,6 +259,21 @@ impl UIState<'_> {
                     self.record_settings.save();
                 }
                 rset_tok.end();
+
+                frame.same_line();
+                let ta_tok = frame.push_style_color(
+                    StyleColor::Button,
+                    if self.record_settings.tas_assist_open {
+                        [0.24, 0.50, 0.36, 1.0]
+                    } else {
+                        [0.18, 0.20, 0.25, 1.0]
+                    },
+                );
+                if frame.small_button(format!("{}##btn_tas_assist", tr(lang, "TAS Assist", "TAS Assist"))) {
+                    self.record_settings.tas_assist_open = !self.record_settings.tas_assist_open;
+                    self.record_settings.save();
+                }
+                ta_tok.end();
             }
 
             frame.separator();

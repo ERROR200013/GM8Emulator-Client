@@ -7,7 +7,7 @@ use crate::{
             replay_settings::{HitboxShapeMode, ObjectOverride},
         },
         replay::Replay,
-        savestate::SaveState,
+        savestate::{SaveState, SimSnapshot},
         Game, GetAsset, ScreenVisualFilter,
     },
     imgui_utils::TableColumnSetupCustomFunction,
@@ -18,6 +18,7 @@ use ramen::input::Key as RamenKey;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,6 +123,18 @@ fn imgui_key_from_name(name: &str) -> Option<imgui::Key> {
         .find(|k| format!("{:?}", k).eq_ignore_ascii_case(trimmed))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BulletPredictionMode {
+    ExactSim,
+    Kinematic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BulletPredictionFilter {
+    HazardsOnly,
+    AllMoving,
+}
+
 #[derive(Clone)]
 pub struct RecordSettings {
     pub settings_path: PathBuf,
@@ -159,6 +172,25 @@ pub struct RecordSettings {
     pub show_fps_in_frames: bool,
     pub show_trajectory_in_record: bool,
 
+    // TAS Assist & Pixel-Perfect Tools
+    pub tas_assist_open: bool,
+    pub show_future_preview: bool,
+    pub future_preview_frames: usize,
+    pub auto_stop_before_death: bool,
+    pub show_physics_hud: bool,
+    pub magnifier_enabled: bool,
+    pub magnifier_zoom: u8,
+    pub magnifier_follow_mouse: bool,
+    pub ruler_enabled: bool,
+
+    // Boss / Avoidance Bullet Trajectory Prediction
+    pub show_bullet_prediction: bool,
+    pub bullet_prediction_frames: usize,
+    pub bullet_prediction_mode: BulletPredictionMode,
+    pub bullet_prediction_filter: BulletPredictionFilter,
+    pub bullet_prediction_dots: bool,
+    pub bullet_prediction_danger_markers: bool,
+
     // Movement & Game input remapping
     pub game_key_map: [imgui::Key; 8],
 }
@@ -191,7 +223,22 @@ impl RecordSettings {
             show_tiles: true,
             show_frames: true,
             show_fps_in_frames: false,
-            show_trajectory_in_record: false,
+            show_trajectory_in_record: true,
+            tas_assist_open: true,
+            show_future_preview: true,
+            future_preview_frames: 25,
+            auto_stop_before_death: true,
+            show_physics_hud: true,
+            magnifier_enabled: false,
+            magnifier_zoom: 4,
+            magnifier_follow_mouse: false,
+            ruler_enabled: false,
+            show_bullet_prediction: false,
+            bullet_prediction_frames: 25,
+            bullet_prediction_mode: BulletPredictionMode::ExactSim,
+            bullet_prediction_filter: BulletPredictionFilter::HazardsOnly,
+            bullet_prediction_dots: true,
+            bullet_prediction_danger_markers: true,
             game_key_map: default_game_key_map(),
         }
     }
@@ -289,6 +336,67 @@ impl RecordSettings {
                     s.show_trajectory_in_record = parse_bool(v);
                 }
             }
+            if let Some(sec) = ini.section(Some("tas_assist")) {
+                if let Some(v) = sec.get("open") {
+                    s.tas_assist_open = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_future_preview") {
+                    s.show_future_preview = parse_bool(v);
+                }
+                if let Some(v) = sec.get("future_preview_frames").and_then(|x| x.trim().parse::<usize>().ok()) {
+                    s.future_preview_frames = v.clamp(5, 60);
+                }
+                if let Some(v) = sec.get("auto_stop_before_death") {
+                    s.auto_stop_before_death = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_physics_hud") {
+                    s.show_physics_hud = parse_bool(v);
+                }
+                if let Some(v) = sec.get("magnifier_enabled") {
+                    s.magnifier_enabled = parse_bool(v);
+                }
+                if let Some(v) = sec.get("magnifier_zoom").and_then(|x| x.trim().parse::<u8>().ok()) {
+                    s.magnifier_zoom = match v {
+                        0..=2 => 2,
+                        3..=5 => 4,
+                        _ => 8,
+                    };
+                }
+                if let Some(v) = sec.get("magnifier_follow_mouse") {
+                    s.magnifier_follow_mouse = parse_bool(v);
+                }
+                if let Some(v) = sec.get("ruler_enabled") {
+                    s.ruler_enabled = parse_bool(v);
+                }
+            }
+            if let Some(sec) = ini.section(Some("bullet_prediction")) {
+                if let Some(v) = sec.get("enabled") {
+                    s.show_bullet_prediction = parse_bool(v);
+                }
+                if let Some(v) = sec.get("frames").and_then(|x| x.trim().parse::<usize>().ok()) {
+                    s.bullet_prediction_frames = v.clamp(5, 60);
+                }
+                if let Some(v) = sec.get("mode") {
+                    s.bullet_prediction_mode = if v.trim().eq_ignore_ascii_case("kinematic") {
+                        BulletPredictionMode::Kinematic
+                    } else {
+                        BulletPredictionMode::ExactSim
+                    };
+                }
+                if let Some(v) = sec.get("filter") {
+                    s.bullet_prediction_filter = if v.trim().eq_ignore_ascii_case("all_moving") {
+                        BulletPredictionFilter::AllMoving
+                    } else {
+                        BulletPredictionFilter::HazardsOnly
+                    };
+                }
+                if let Some(v) = sec.get("show_dots") {
+                    s.bullet_prediction_dots = parse_bool(v);
+                }
+                if let Some(v) = sec.get("danger_markers") {
+                    s.bullet_prediction_danger_markers = parse_bool(v);
+                }
+            }
             if let Some(sec) = ini.section(Some("game_keys")) {
                 for slot in GameKeySlot::ALL {
                     if let Some(val) = sec.get(slot.ini_key()) {
@@ -369,6 +477,37 @@ impl RecordSettings {
             .set("show_frames", b(self.show_frames))
             .set("show_fps", b(self.show_fps_in_frames))
             .set("show_trajectory", b(self.show_trajectory_in_record));
+
+        ini.with_section(Some("tas_assist"))
+            .set("open", b(self.tas_assist_open))
+            .set("show_future_preview", b(self.show_future_preview))
+            .set("future_preview_frames", self.future_preview_frames.clamp(5, 60).to_string())
+            .set("auto_stop_before_death", b(self.auto_stop_before_death))
+            .set("show_physics_hud", b(self.show_physics_hud))
+            .set("magnifier_enabled", b(self.magnifier_enabled))
+            .set("magnifier_zoom", self.magnifier_zoom.to_string())
+            .set("magnifier_follow_mouse", b(self.magnifier_follow_mouse))
+            .set("ruler_enabled", b(self.ruler_enabled));
+
+        ini.with_section(Some("bullet_prediction"))
+            .set("enabled", b(self.show_bullet_prediction))
+            .set("frames", self.bullet_prediction_frames.clamp(5, 60).to_string())
+            .set(
+                "mode",
+                match self.bullet_prediction_mode {
+                    BulletPredictionMode::ExactSim => "exact_sim",
+                    BulletPredictionMode::Kinematic => "kinematic",
+                },
+            )
+            .set(
+                "filter",
+                match self.bullet_prediction_filter {
+                    BulletPredictionFilter::HazardsOnly => "hazards_only",
+                    BulletPredictionFilter::AllMoving => "all_moving",
+                },
+            )
+            .set("show_dots", b(self.bullet_prediction_dots))
+            .set("danger_markers", b(self.bullet_prediction_danger_markers));
 
         {
             let mut sec = ini.with_section(Some("game_keys"));
@@ -460,6 +599,11 @@ impl RecordSettingsWindow {
         self.capturing_game_slot.is_some() || self.keybind_editor.is_capturing()
     }
 
+    pub fn cancel_capture(&mut self) {
+        self.capturing_game_slot = None;
+        self.keybind_editor.cancel_capture();
+    }
+
     /// Renders the Record Settings window. Returns `true` when screen visual filters changed.
     pub fn draw(
         &mut self,
@@ -472,6 +616,7 @@ impl RecordSettingsWindow {
         client_settings: &mut ClientSettings,
     ) -> bool {
         if !settings.window_open {
+            self.cancel_capture();
             return false;
         }
 
@@ -485,6 +630,8 @@ impl RecordSettingsWindow {
         let lang = client_settings.language;
 
         let mut is_open = settings.window_open;
+        let mut drew_game_capture_ui = false;
+        let mut drew_ebinds_ui = false;
         let mut changed = false;
         let mut colors_changed = false;
         let mut classification_changed = false;
@@ -527,6 +674,176 @@ impl RecordSettingsWindow {
                                 .color_edit3_config("##rec_col_tact", &mut client_settings.visual_colors.traj_action)
                                 .inputs(false)
                                 .build();
+                            frame.spacing();
+                        }
+
+                        // 1b. TAS Assist & Pixel-Perfect Tools
+                        if CollapsingHeader::new(format!(
+                            "{}###rec_hdr_assist",
+                            tr(lang, "TAS Assist & Pixel-Perfect", "Помощник трюков (TAS Assist)")
+                        ))
+                        .default_open(true)
+                        .build(frame)
+                        {
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_open",
+                                    tr(lang, "Show TAS Assist Window (Ctrl+T)", "Показывать окно TAS Assist (Ctrl+T)")
+                                ),
+                                &mut settings.tas_assist_open,
+                            );
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_fut",
+                                    tr(lang, "Future Jump/Arc Preview (Ctrl+P)", "Предсказание траектории (Ctrl+P)")
+                                ),
+                                &mut settings.show_future_preview,
+                            );
+                            if settings.show_future_preview {
+                                let mut horizon_i32 = settings.future_preview_frames as i32;
+                                if frame
+                                    .slider_config(
+                                        format!(
+                                            "{}##rec_assist_hor",
+                                            tr(lang, "Lookahead Frames", "Горизонт (кадров)")
+                                        ),
+                                        5,
+                                        60,
+                                    )
+                                    .display_format("%d f")
+                                    .build(&mut horizon_i32)
+                                {
+                                    settings.future_preview_frames = horizon_i32.clamp(5, 60) as usize;
+                                    changed = true;
+                                }
+                            }
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_death",
+                                    tr(lang, "Auto-Stop 1 Frame Before Death", "Авто-стоп за 1 кадр до смерти")
+                                ),
+                                &mut settings.auto_stop_before_death,
+                            );
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_hud",
+                                    tr(lang, "Compact Physics & Subpixel HUD", "HUD физики, субпикселей и дистанций")
+                                ),
+                                &mut settings.show_physics_hud,
+                            );
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_mag",
+                                    tr(lang, "Pixel Magnifier PiP (Ctrl+G)", "Экранная лупа x2/x4/x8 (Ctrl+G)")
+                                ),
+                                &mut settings.magnifier_enabled,
+                            );
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_assist_ruler",
+                                    tr(lang, "Pixel Ruler (Alt+Hover / Toggle)", "Пиксельная линейка")
+                                ),
+                                &mut settings.ruler_enabled,
+                            );
+                            frame.spacing();
+                        }
+
+                        // 1c. Boss / Avoidance Bullet Trajectory Prediction
+                        if CollapsingHeader::new(format!(
+                            "{}###rec_hdr_bpred",
+                            tr(
+                                lang,
+                                "Boss / Avoidance Bullet Prediction",
+                                "Предсказание пуль (Боссы / Avoidance)"
+                            )
+                        ))
+                        .default_open(true)
+                        .build(frame)
+                        {
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_bp_enable",
+                                    tr(
+                                        lang,
+                                        "Predict Boss & Bullet Trajectories (Ctrl+B)",
+                                        "Предсказание траектории пуль (Ctrl+B)"
+                                    )
+                                ),
+                                &mut settings.show_bullet_prediction,
+                            );
+                            frame.same_line();
+                            colors_changed |= frame
+                                .color_edit3_config("##rec_col_tbul", &mut client_settings.visual_colors.traj_bullet)
+                                .inputs(false)
+                                .build();
+
+                            if settings.show_bullet_prediction {
+                                frame.text(tr(lang, "Prediction Mode:", "Режим расчёта:"));
+                                if frame.radio_button_bool(
+                                    format!("{}##rec_bp_exact", tr(lang, "Exact (Game Sim)", "Точное (симуляция)")),
+                                    settings.bullet_prediction_mode == BulletPredictionMode::ExactSim,
+                                ) {
+                                    settings.bullet_prediction_mode = BulletPredictionMode::ExactSim;
+                                    changed = true;
+                                }
+                                frame.same_line();
+                                if frame.radio_button_bool(
+                                    format!("{}##rec_bp_kin", tr(lang, "Fast (Physics)", "Быстрое (физика)")),
+                                    settings.bullet_prediction_mode == BulletPredictionMode::Kinematic,
+                                ) {
+                                    settings.bullet_prediction_mode = BulletPredictionMode::Kinematic;
+                                    changed = true;
+                                }
+
+                                frame.text(tr(lang, "Target Objects:", "Объекты:"));
+                                if frame.radio_button_bool(
+                                    format!("{}##rec_bp_haz", tr(lang, "Boss & Bullets", "Боссы и пули")),
+                                    settings.bullet_prediction_filter == BulletPredictionFilter::HazardsOnly,
+                                ) {
+                                    settings.bullet_prediction_filter = BulletPredictionFilter::HazardsOnly;
+                                    changed = true;
+                                }
+                                frame.same_line();
+                                if frame.radio_button_bool(
+                                    format!("{}##rec_bp_all", tr(lang, "All Moving", "Все движущиеся")),
+                                    settings.bullet_prediction_filter == BulletPredictionFilter::AllMoving,
+                                ) {
+                                    settings.bullet_prediction_filter = BulletPredictionFilter::AllMoving;
+                                    changed = true;
+                                }
+
+                                let mut bp_hor = settings.bullet_prediction_frames as i32;
+                                if frame
+                                    .slider_config(
+                                        format!(
+                                            "{}##rec_bp_hor",
+                                            tr(lang, "Bullet Lookahead", "Горизонт пуль")
+                                        ),
+                                        5,
+                                        60,
+                                    )
+                                    .display_format("%d f")
+                                    .build(&mut bp_hor)
+                                {
+                                    settings.bullet_prediction_frames = bp_hor.clamp(5, 60) as usize;
+                                    changed = true;
+                                }
+
+                                changed |= frame.checkbox(
+                                    format!(
+                                        "{}##rec_bp_dots",
+                                        tr(lang, "Timing Dots (every 5f)", "Точки времени (каждые 5к)")
+                                    ),
+                                    &mut settings.bullet_prediction_dots,
+                                );
+                                changed |= frame.checkbox(
+                                    format!(
+                                        "{}##rec_bp_danger",
+                                        tr(lang, "Highlight Impact Risk", "Подсветка опасных сближений")
+                                    ),
+                                    &mut settings.bullet_prediction_danger_markers,
+                                );
+                            }
                             frame.spacing();
                         }
 
@@ -918,6 +1235,7 @@ impl RecordSettingsWindow {
                         .default_open(true)
                         .build(frame)
                         {
+                            drew_game_capture_ui = true;
                             if frame.small_button(format!(
                                 "{}###btn_reset_gkeys",
                                 tr(lang, "Reset Game Keys to Defaults", "Сбросить игровые клавиши")
@@ -1030,6 +1348,7 @@ impl RecordSettingsWindow {
                         .default_open(true)
                         .build(frame)
                         {
+                            drew_ebinds_ui = true;
                             self.keybind_editor.draw_table(
                                 frame,
                                 keybindings,
@@ -1042,6 +1361,12 @@ impl RecordSettingsWindow {
                 });
             });
 
+        if !is_open || !drew_game_capture_ui {
+            self.capturing_game_slot = None;
+        }
+        if !is_open || !drew_ebinds_ui {
+            self.keybind_editor.cancel_capture();
+        }
         settings.window_open = is_open;
         if classification_changed {
             settings.mark_dirty();
@@ -1056,79 +1381,150 @@ impl RecordSettingsWindow {
     }
 }
 
+fn push_sparse_capped<T>(sparse: &mut Vec<(usize, u64, T)>, frame: usize, hash: u64, state: T, max_sparse: usize) {
+    sparse.retain(|(f, _, _)| *f != frame);
+    if sparse.len() >= max_sparse {
+        // Keep frame 0 and the newer half; thin odd slots in the older half first
+        let keep_from = sparse.len() / 2;
+        let mut idx = 0usize;
+        sparse.retain(|_| {
+            let keep = idx == 0 || idx >= keep_from || idx % 2 == 0;
+            idx += 1;
+            keep
+        });
+        while sparse.len() >= max_sparse && sparse.len() > 1 {
+            sparse.remove(1);
+        }
+    }
+    sparse.push((frame, hash, state));
+    sparse.sort_by_key(|(f, _, _)| *f);
+}
+
 pub struct RecordFrameHistory {
-    sparse: Vec<(usize, SaveState)>,
-    recent: VecDeque<(usize, SaveState)>,
+    dense: VecDeque<(usize, u64, Rc<SimSnapshot>)>,
+    medium: VecDeque<(usize, u64, Rc<SimSnapshot>)>,
+    sparse: Vec<(usize, u64, Rc<SimSnapshot>)>,
+    full_fallback: Vec<(usize, u64, Rc<SaveState>)>,
 }
 
 impl RecordFrameHistory {
-    const SPARSE_INTERVAL: usize = 60;
-    const RECENT_INTERVAL: usize = 2;
-    const MAX_RECENT: usize = 24;
+    const DENSE_INTERVAL: usize = 2;
+    const MEDIUM_INTERVAL: usize = 16;
+    const SPARSE_INTERVAL: usize = 120;
+    const MAX_DENSE: usize = 40;
+    const MAX_MEDIUM: usize = 32;
+    const MAX_SPARSE: usize = 48;
+    const MAX_FULL: usize = 8;
 
     pub fn new() -> Self {
         Self {
+            dense: VecDeque::new(),
+            medium: VecDeque::new(),
             sparse: Vec::new(),
-            recent: VecDeque::new(),
+            full_fallback: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
+        self.dense.clear();
+        self.medium.clear();
         self.sparse.clear();
-        self.recent.clear();
+        self.full_fallback.clear();
     }
 
-    pub fn seed(&mut self, frame: usize, state: SaveState) {
-        self.sparse.retain(|(f, _)| *f != frame);
-        self.sparse.push((frame, state.clone()));
-        self.sparse.sort_by_key(|(f, _)| *f);
-        self.recent.retain(|(f, _)| *f != frame);
-        if self.recent.len() >= Self::MAX_RECENT {
-            self.recent.pop_front();
+    pub fn will_record_sim_checkpoint(&self, frame: usize) -> bool {
+        frame == 0
+            || frame % Self::DENSE_INTERVAL == 0
+            || frame % Self::MEDIUM_INTERVAL == 0
+            || (frame % Self::SPARSE_INTERVAL == 0 && !self.sparse.iter().any(|(f, _, _)| *f == frame))
+    }
+
+    pub fn seed_full(&mut self, frame: usize, prefix_hash: u64, full_state: SaveState, sim_snap: Rc<SimSnapshot>) {
+        push_sparse_capped(&mut self.full_fallback, frame, prefix_hash, Rc::new(full_state), Self::MAX_FULL);
+        self.push_sim_snapshot(frame, prefix_hash, sim_snap);
+    }
+
+    pub fn push_sim_snapshot(&mut self, frame: usize, prefix_hash: u64, snap: Rc<SimSnapshot>) {
+        if frame % Self::DENSE_INTERVAL == 0 {
+            self.dense.retain(|(f, _, _)| *f != frame);
+            while self.dense.len() >= Self::MAX_DENSE {
+                self.dense.pop_front();
+            }
+            self.dense.push_back((frame, prefix_hash, Rc::clone(&snap)));
         }
-        self.recent.push_back((frame, state));
+        if frame % Self::MEDIUM_INTERVAL == 0 {
+            self.medium.retain(|(f, _, _)| *f != frame);
+            while self.medium.len() >= Self::MAX_MEDIUM {
+                self.medium.pop_front();
+            }
+            self.medium.push_back((frame, prefix_hash, Rc::clone(&snap)));
+        }
+        if frame == 0 || (frame % Self::SPARSE_INTERVAL == 0 && !self.sparse.iter().any(|(f, _, _)| *f == frame)) {
+            push_sparse_capped(&mut self.sparse, frame, prefix_hash, snap, Self::MAX_SPARSE);
+        }
     }
 
-    pub fn record_checkpoint<F>(&mut self, frame: usize, build_state: F)
+    pub fn record_sim_checkpoint<F>(&mut self, frame: usize, prefix_hash: u64, build_snap: F)
+    where
+        F: FnOnce() -> SimSnapshot,
+    {
+        if !self.will_record_sim_checkpoint(frame) {
+            return;
+        }
+        let snap = Rc::new(build_snap());
+        self.push_sim_snapshot(frame, prefix_hash, snap);
+    }
+
+    pub fn record_full_checkpoint<F>(&mut self, frame: usize, prefix_hash: u64, build_state: F)
     where
         F: FnOnce() -> SaveState,
     {
-        let need_sparse = frame == 0 || (frame % Self::SPARSE_INTERVAL == 0 && !self.sparse.iter().any(|(f, _)| *f == frame));
-        let need_recent = frame % Self::RECENT_INTERVAL == 0 && self.recent.back().map(|(f, _)| *f != frame).unwrap_or(true);
-        if !need_sparse && !need_recent {
-            return;
-        }
-        let state = build_state();
-        if need_sparse {
-            self.sparse.retain(|(f, _)| *f != frame);
-            self.sparse.push((frame, state.clone()));
-            self.sparse.sort_by_key(|(f, _)| *f);
-        }
-        if need_recent {
-            if self.recent.len() >= Self::MAX_RECENT {
-                self.recent.pop_front();
-            }
-            self.recent.push_back((frame, state));
+        if frame == 0 || (frame % Self::MEDIUM_INTERVAL == 0 && !self.full_fallback.iter().any(|(f, _, _)| *f == frame))
+        {
+            push_sparse_capped(&mut self.full_fallback, frame, prefix_hash, Rc::new(build_state()), Self::MAX_FULL);
         }
     }
 
     pub fn truncate_after(&mut self, frame: usize) {
-        self.sparse.retain(|(f, _)| *f <= frame);
-        self.recent.retain(|(f, _)| *f <= frame);
+        self.dense.retain(|(f, _, _)| *f <= frame);
+        self.medium.retain(|(f, _, _)| *f <= frame);
+        self.sparse.retain(|(f, _, _)| *f <= frame);
+        self.full_fallback.retain(|(f, _, _)| *f <= frame);
     }
 
-    pub fn best_checkpoint_before(&self, target: usize, active_replay: &Replay) -> Option<(usize, SaveState)> {
-        let mut best_frame: usize = 0;
-        let mut best: Option<SaveState> = None;
-
-        for (f, st) in self.sparse.iter().chain(self.recent.iter()) {
-            if *f <= target && *f >= best_frame && active_replay.contains_part(st.replay()) {
-                best_frame = *f;
-                best = Some(st.clone());
+    pub fn best_sim_checkpoint_before(&self, target: usize, active_replay: &Replay) -> Option<(usize, Rc<SimSnapshot>)> {
+        let mut candidates: Vec<(usize, u64, &Rc<SimSnapshot>)> = self
+            .dense
+            .iter()
+            .chain(self.medium.iter())
+            .chain(self.sparse.iter())
+            .filter(|(f, _, _)| *f <= target)
+            .map(|(f, h, st)| (*f, *h, st))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for (f, h, st) in candidates {
+            if active_replay.prefix_hash(f) == h {
+                return Some((f, Rc::clone(st)));
             }
         }
+        None
+    }
 
-        best.map(|st| (best_frame, st))
+    pub fn best_full_checkpoint_before(&self, target: usize, active_replay: &Replay) -> Option<(usize, Rc<SaveState>)> {
+        let mut candidates: Vec<(usize, u64, &Rc<SaveState>)> = self
+            .full_fallback
+            .iter()
+            .filter(|(f, _, _)| *f <= target)
+            .map(|(f, h, st)| (*f, *h, st))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (f, h, st) in candidates {
+            if active_replay.prefix_hash(f) == h {
+                return Some((f, Rc::clone(st)));
+            }
+        }
+        None
     }
 }
 
@@ -1153,6 +1549,21 @@ mod tests {
         cfg.show_tiles = false;
         cfg.show_frames = false;
         cfg.show_fps_in_frames = true;
+        cfg.tas_assist_open = false;
+        cfg.show_future_preview = false;
+        cfg.future_preview_frames = 42;
+        cfg.auto_stop_before_death = false;
+        cfg.show_physics_hud = false;
+        cfg.magnifier_enabled = true;
+        cfg.magnifier_zoom = 8;
+        cfg.magnifier_follow_mouse = true;
+        cfg.ruler_enabled = true;
+        cfg.show_bullet_prediction = true;
+        cfg.bullet_prediction_frames = 40;
+        cfg.bullet_prediction_mode = BulletPredictionMode::Kinematic;
+        cfg.bullet_prediction_filter = BulletPredictionFilter::AllMoving;
+        cfg.bullet_prediction_dots = false;
+        cfg.bullet_prediction_danger_markers = false;
         cfg.player_object_override = Some(5);
         cfg.player_mask_override = Some(-2);
         cfg.game_key_map[GameKeySlot::Left as usize] = imgui::Key::A;
@@ -1169,6 +1580,21 @@ mod tests {
         assert!(!loaded.show_tiles);
         assert!(!loaded.show_frames);
         assert!(loaded.show_fps_in_frames);
+        assert!(!loaded.tas_assist_open);
+        assert!(!loaded.show_future_preview);
+        assert_eq!(loaded.future_preview_frames, 42);
+        assert!(!loaded.auto_stop_before_death);
+        assert!(!loaded.show_physics_hud);
+        assert!(loaded.magnifier_enabled);
+        assert_eq!(loaded.magnifier_zoom, 8);
+        assert!(loaded.magnifier_follow_mouse);
+        assert!(loaded.ruler_enabled);
+        assert!(loaded.show_bullet_prediction);
+        assert_eq!(loaded.bullet_prediction_frames, 40);
+        assert_eq!(loaded.bullet_prediction_mode, BulletPredictionMode::Kinematic);
+        assert_eq!(loaded.bullet_prediction_filter, BulletPredictionFilter::AllMoving);
+        assert!(!loaded.bullet_prediction_dots);
+        assert!(!loaded.bullet_prediction_danger_markers);
         assert_eq!(loaded.player_object_override, Some(5));
         assert_eq!(loaded.player_mask_override, Some(-2));
         assert_eq!(loaded.game_key_map[GameKeySlot::Left as usize], imgui::Key::A);
@@ -1187,5 +1613,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_frame_history_caps_sparse_and_recent_memory() {
+        let mut sparse = Vec::new();
+        for i in 0..80 {
+            push_sparse_capped(&mut sparse, i * 120, i as u64, i, RecordFrameHistory::MAX_SPARSE);
+            assert!(sparse.len() <= RecordFrameHistory::MAX_SPARSE);
+        }
+        assert_eq!(sparse[0].0, 0);
+        assert!(sparse.iter().any(|(f, _, _)| *f == 79 * 120));
+    }
+
+    #[test]
+    fn record_frame_history_interval_and_truncation_invariants() {
+        let history = RecordFrameHistory::new();
+        assert!(history.will_record_sim_checkpoint(0));
+        assert!(history.will_record_sim_checkpoint(2));
+        assert!(!history.will_record_sim_checkpoint(1));
+        assert!(history.will_record_sim_checkpoint(16));
+        assert!(history.will_record_sim_checkpoint(120));
+
+        let mut sparse = Vec::new();
+        for i in 0..5 {
+            push_sparse_capped(&mut sparse, i * 16, (i * 10) as u64, i, 8);
+        }
+        sparse.retain(|(f, _, _)| *f <= 32);
+        assert_eq!(sparse.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(), vec![0, 16, 32]);
     }
 }

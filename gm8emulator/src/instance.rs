@@ -16,6 +16,10 @@ use std::{
 // Default in GameMaker 8
 const BBOX_DEFAULT: i32 = -100000;
 
+const fn default_mask_unset() -> Cell<i32> {
+    Cell::new(-1)
+}
+
 // Rust can't represent this many decimal places yet I think. It's a TBYTE (10 bytes - 80-bit x87)
 // definition in GM, except one that's used for `pi` constant, which is f64 and has an accurate 1:1
 // representation (see `mappings.rs`).
@@ -46,6 +50,8 @@ pub struct Instance {
     pub image_yscale: Cell<Real>,
     pub image_angle: Cell<Real>,
     pub mask_index: Cell<i32>,
+    #[serde(skip, default = "default_mask_unset")]
+    pub last_collision_mask: Cell<i32>,
     pub direction: Cell<Real>,
     pub friction: Cell<Real>,
     pub gravity: Cell<Real>,
@@ -155,6 +161,7 @@ impl Instance {
             image_alpha: Cell::new(alpha),
             image_angle: Cell::new(angle),
             mask_index: Cell::new(object.map(|x| x.mask_index).unwrap_or(0)),
+            last_collision_mask: Cell::new(object.map(|x| x.mask_index).filter(|&m| m >= 0).unwrap_or(-1)),
             parents: object.map(|x| x.parents.clone()).unwrap_or_default(),
             xprevious: Cell::new(x),
             yprevious: Cell::new(y),

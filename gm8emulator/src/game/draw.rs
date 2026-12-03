@@ -218,7 +218,7 @@ impl Game {
 
         // Apply room caption
         let title = self.get_window_title();
-        if self.play_type != PlayType::Record {
+        if self.play_type != PlayType::Record && !self.speculative_sim {
             self.window.set_title(title.as_ref());
         }
 
@@ -259,7 +259,23 @@ impl Game {
         port_h: i32,
         angle: f64,
     ) -> gml::Result<()> {
+        let entry_suppress = self.renderer.suppress_draws();
         self.renderer.set_view(src_x, src_y, src_w, src_h, angle, port_x, port_y, port_w, port_h);
+
+        if entry_suppress && self.surface_target.is_none() {
+            // Fast headless simulation path: run only custom Draw events that might mutate state or draw to surfaces.
+            self.room.instance_list.draw_sort();
+            let mut iter_inst = self.room.instance_list.iter_by_drawing();
+            while let Some(idx_inst) = iter_inst.next(&self.room.instance_list) {
+                let instance = self.room.instance_list.get(idx_inst);
+                if instance.visible.get() && self.custom_draw_objects.contains(&instance.object_index.get()) {
+                    self.renderer.set_depth(instance.depth.get().into_inner() as f32);
+                    self.run_instance_event(gml::ev::DRAW, 0, idx_inst, idx_inst, None)?;
+                }
+            }
+            self.renderer.set_suppress_draws(entry_suppress);
+            return Ok(());
+        }
 
         if !self.render_filter.show_backgrounds {
             self.renderer.clear_view(crate::types::Colour::new(0.08, 0.09, 0.12), 1.0);
@@ -498,7 +514,7 @@ impl Game {
             }
         }
 
-        self.renderer.set_suppress_draws(false);
+        self.renderer.set_suppress_draws(entry_suppress);
         Ok(())
     }
 

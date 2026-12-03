@@ -10,7 +10,7 @@ use std::{
 // message enum is for stuff that doesn't happen one time at startup
 pub const PROTOCOL_VERSION: u16 = 0;
 
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallConv {
     Cdecl,
     Stdcall,
@@ -118,7 +118,7 @@ pub enum Value {
     Str(PascalString),
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize)]
+#[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Real,
     Str,

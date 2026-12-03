@@ -1,22 +1,27 @@
 use image::{codecs::gif::GifDecoder, AnimationDecoder, ImageError, ImageFormat, Pixel, RgbaImage};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
 #[derive(Debug)]
 pub enum TextHandle {
     Read(BufReader<File>),
     Write(BufWriter<File>),
+    Scratch(Cursor<Vec<u8>>),
 }
 #[derive(Debug)]
 pub enum BinaryHandle {
     Read(BufReader<File>),
     Write(BufWriter<File>),
     ReadWrite(File),
+    Scratch(Cursor<Vec<u8>>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,17 +124,34 @@ impl TextHandle {
         })
     }
 
-    fn get_reader(&mut self) -> Result<&mut BufReader<File>> {
+    /// In-memory text handle used during speculative TAS simulation so scripts never write to disk.
+    pub fn open_scratch(path: &str, mode: AccessMode) -> io::Result<Self> {
+        let data = if matches!(mode, AccessMode::Special) && Path::new(path).exists() {
+            std::fs::read(path)?
+        } else {
+            Vec::new()
+        };
+        let end = data.len() as u64;
+        let mut cursor = Cursor::new(data);
+        if matches!(mode, AccessMode::Special) {
+            cursor.set_position(end);
+        }
+        Ok(Self::Scratch(cursor))
+    }
+
+    fn get_reader(&mut self) -> Result<&mut dyn ReadSeek> {
         match self {
             Self::Read(f) => Ok(f),
-            _ => Err(Error::CantRead),
+            Self::Scratch(c) => Ok(c),
+            Self::Write(_) => Err(Error::CantRead),
         }
     }
 
-    fn get_writer(&mut self) -> Result<&mut BufWriter<File>> {
+    fn get_writer(&mut self) -> Result<&mut dyn Write> {
         match self {
             Self::Write(f) => Ok(f),
-            _ => Err(Error::CantWrite),
+            Self::Scratch(c) => Ok(c),
+            Self::Read(_) => Err(Error::CantWrite),
         }
     }
 
@@ -170,7 +192,7 @@ impl TextHandle {
     }
 
     pub fn skip_line(&mut self) -> Result<()> {
-        Ok(skip_line(&mut self.get_reader()?)?)
+        Ok(skip_line(self.get_reader()?)?)
     }
 
     pub fn is_eof(&mut self) -> Result<bool> {
@@ -193,7 +215,7 @@ impl TextHandle {
 
     pub fn flush(&mut self) -> Result<()> {
         match self {
-            Self::Read(_) => Ok(()),
+            Self::Read(_) | Self::Scratch(_) => Ok(()),
             Self::Write(f) => f.flush().map_err(|e| e.into()),
         }
     }
@@ -207,6 +229,16 @@ impl BinaryHandle {
             AccessMode::Write => Ok(Self::Write(BufWriter::new(file))),
             AccessMode::Special => Ok(Self::ReadWrite(file)),
         }
+    }
+
+    /// In-memory binary handle used during speculative TAS simulation so scripts never write to disk.
+    pub fn open_scratch(path: &str, mode: AccessMode) -> io::Result<Self> {
+        let data = if !matches!(mode, AccessMode::Write) && Path::new(path).exists() {
+            std::fs::read(path)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self::Scratch(Cursor::new(data)))
     }
 
     // Binary files are always created by GM if they doesn't exist, but in such
@@ -252,6 +284,7 @@ impl BinaryHandle {
             Self::Read(f) => Ok(f),
             Self::Write(_) => Err(Error::CantRead),
             Self::ReadWrite(f) => Ok(f),
+            Self::Scratch(c) => Ok(c),
         }
     }
 
@@ -260,6 +293,7 @@ impl BinaryHandle {
             Self::Read(_) => Err(Error::CantWrite),
             Self::Write(f) => Ok(f),
             Self::ReadWrite(f) => Ok(f),
+            Self::Scratch(c) => Ok(c),
         }
     }
 
@@ -268,17 +302,27 @@ impl BinaryHandle {
             Self::Read(f) => f,
             Self::Write(f) => f,
             Self::ReadWrite(f) => f,
+            Self::Scratch(c) => c,
         }
     }
 
     pub fn clear(&mut self) -> Result<()> {
-        let f = match self {
+        match self {
             Self::Read(_) => return Err(Error::CantWrite),
-            Self::Write(f) => f.get_mut(),
-            Self::ReadWrite(f) => f,
-        };
-        f.seek(SeekFrom::Start(0))?;
-        f.set_len(0)?;
+            Self::Write(f) => {
+                let f = f.get_mut();
+                f.seek(SeekFrom::Start(0))?;
+                f.set_len(0)?;
+            },
+            Self::ReadWrite(f) => {
+                f.seek(SeekFrom::Start(0))?;
+                f.set_len(0)?;
+            },
+            Self::Scratch(c) => {
+                c.set_position(0);
+                c.get_mut().clear();
+            },
+        }
         Ok(())
     }
 
@@ -314,11 +358,10 @@ impl BinaryHandle {
 
     pub fn flush(&mut self) -> Result<()> {
         match self {
-            Self::Read(_) => Ok(()),
-            Self::Write(f) => f.flush(),
-            Self::ReadWrite(f) => f.flush(),
+            Self::Read(_) | Self::Scratch(_) => Ok(()),
+            Self::Write(f) => f.flush().map_err(|e| e.into()),
+            Self::ReadWrite(f) => f.flush().map_err(|e| e.into()),
         }
-        .map_err(|e| e.into())
     }
 }
 
@@ -453,4 +496,37 @@ pub fn save_image<P: AsRef<Path>>(path: P, image: RgbaImage) -> Result<()> {
         image.save_with_format(path, ImageFormat::Bmp)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn speculative_scratch_file_and_ini_never_touch_disk() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_scratch_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("spec_test.txt");
+        let bin_path = dir.join("spec_test.bin");
+
+        let mut th = TextHandle::open_scratch(txt_path.to_str().unwrap(), AccessMode::Write).unwrap();
+        th.write_string(b"hello").unwrap();
+        th.write_newline().unwrap();
+        th.write_real(42.5).unwrap();
+        th.flush().unwrap();
+        assert!(!txt_path.exists(), "scratch text handle must never create files on disk");
+
+        let mut bh = BinaryHandle::open_scratch(bin_path.to_str().unwrap(), AccessMode::Write).unwrap();
+        bh.write_byte(0xAA).unwrap();
+        bh.write_byte(0x55).unwrap();
+        assert_eq!(bh.size().unwrap(), 2);
+        bh.seek(0).unwrap();
+        assert_eq!(bh.read_byte().unwrap(), 0xAA);
+        assert_eq!(bh.read_byte().unwrap(), 0x55);
+        assert!(!bin_path.exists(), "scratch binary handle must never create files on disk");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

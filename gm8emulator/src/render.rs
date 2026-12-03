@@ -7,7 +7,7 @@ use crate::types::Colour;
 use atlas::{AtlasRect, AtlasRef};
 use ramen::{connection::Connection, window::Window};
 use serde::{Deserialize, Serialize};
-use std::any::Any;
+use std::{any::Any, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Scaling {
@@ -118,6 +118,13 @@ pub struct PrimitiveBuilder {
 impl PrimitiveBuilder {
     fn new(atlas_ref: AtlasRect, ptype: PrimitiveType, textured: bool) -> Self {
         Self { vertices: Vec::new(), ptype, atlas_ref, textured }
+    }
+
+    fn reset(&mut self, atlas_ref: AtlasRect, ptype: PrimitiveType, textured: bool) {
+        self.vertices.clear();
+        self.ptype = ptype;
+        self.atlas_ref = atlas_ref;
+        self.textured = textured;
     }
 
     fn push_vertex_raw(&mut self, v: Vertex) -> &mut Self {
@@ -318,6 +325,19 @@ pub trait RendererTrait {
     fn flush_queue(&mut self);
     fn present(&mut self, window_width: u32, window_height: u32, scaling: Scaling);
     fn draw_stored(&mut self, target_x: i32, target_y: i32, width: u32, height: u32);
+    fn draw_stored_region(
+        &mut self,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let _ = (src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h);
+    }
     fn stored_size(&self) -> (u32, u32);
     fn finish(&mut self, window_width: u32, window_height: u32, clear_colour: Colour);
 
@@ -345,7 +365,9 @@ pub trait RendererTrait {
     fn set_stored(&mut self, rgba: Box<[u8]>, zbuf: Box<[f32]>, fb_w: u32, fb_h: u32);
 
     fn dump_dynamic_textures(&self) -> Vec<Option<SavedTexture>>;
+    fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>);
     fn upload_dynamic_textures(&mut self, textures: &[Option<SavedTexture>]);
+    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]);
 
     fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String>;
     fn create_surface(&mut self, w: i32, h: i32, has_zbuffer: bool) -> Result<AtlasRef, String>;
@@ -480,6 +502,12 @@ pub trait RendererTrait {
     fn reset_primitive_2d(&mut self, ptype: PrimitiveType, atlas_ref: Option<AtlasRef>);
     fn vertex_2d(&mut self, x: f64, y: f64, xtex: f64, ytex: f64, col: i32, alpha: f64);
     fn draw_primitive_2d(&mut self);
+    fn draw_imgui_triangles(
+        &mut self,
+        atlas_ref: Option<AtlasRef>,
+        vertices: &[imgui::DrawVert],
+        indices: &[imgui::DrawIdx],
+    );
     fn get_primitive_2d(&self) -> PrimitiveBuilder;
     fn set_primitive_2d(&mut self, prim: PrimitiveBuilder);
     fn reset_primitive_3d(&mut self, ptype: PrimitiveType, atlas_ref: Option<AtlasRef>);
@@ -529,6 +557,8 @@ pub trait RendererTrait {
     fn set_lights(&mut self, lights: [(bool, Light); 8]);
     fn set_light_enabled(&mut self, id: usize, enabled: bool);
     fn set_light(&mut self, id: usize, light: Light);
+    fn set_suppress_draws(&mut self, suppress: bool) -> bool;
+    fn suppress_draws(&self) -> bool;
 }
 
 pub struct RendererOptions {
@@ -838,6 +868,15 @@ impl Renderer {
         self.0.draw_primitive_2d()
     }
 
+    pub fn draw_imgui_triangles(
+        &mut self,
+        atlas_ref: Option<AtlasRef>,
+        vertices: &[imgui::DrawVert],
+        indices: &[imgui::DrawIdx],
+    ) {
+        self.0.draw_imgui_triangles(atlas_ref, vertices, indices)
+    }
+
     pub fn get_primitive_2d(&self) -> PrimitiveBuilder {
         self.0.get_primitive_2d()
     }
@@ -918,8 +957,16 @@ impl Renderer {
         self.0.dump_dynamic_textures()
     }
 
+    pub fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>) {
+        self.0.dump_dynamic_textures_shared()
+    }
+
     pub fn upload_dynamic_textures(&mut self, textures: &[Option<SavedTexture>]) {
         self.0.upload_dynamic_textures(textures)
+    }
+
+    pub fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]) {
+        self.0.upload_dynamic_textures_if_changed(tex_id, textures)
     }
 
     pub fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String> {
@@ -1136,12 +1183,34 @@ impl Renderer {
         self.0.draw_stored(target_x, target_y, width, height)
     }
 
+    pub fn draw_stored_region(
+        &mut self,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        self.0.draw_stored_region(src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h)
+    }
+
     pub fn stored_size(&self) -> (u32, u32) {
         self.0.stored_size()
     }
 
     pub fn finish(&mut self, window_width: u32, window_height: u32, clear_colour: Colour) {
         self.0.finish(window_width, window_height, clear_colour)
+    }
+
+    pub fn set_suppress_draws(&mut self, suppress: bool) -> bool {
+        self.0.set_suppress_draws(suppress)
+    }
+
+    pub fn suppress_draws(&self) -> bool {
+        self.0.suppress_draws()
     }
 
     pub fn state(&self) -> RendererState {

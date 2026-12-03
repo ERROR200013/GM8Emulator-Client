@@ -1330,6 +1330,9 @@ impl Game {
             InstanceVariable::ImageSpeed => instance.image_speed.set(value.into()),
             InstanceVariable::MaskIndex => {
                 let v: i32 = value.into();
+                if v >= 0 {
+                    instance.last_collision_mask.set(v);
+                }
                 if v != instance.mask_index.get() {
                     instance.bbox_is_stale.set(true);
                     instance.mask_index.set(v);

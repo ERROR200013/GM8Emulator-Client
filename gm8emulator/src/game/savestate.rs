@@ -1,16 +1,17 @@
 use crate::{
     game::{
         audio::AudioState, draw, external, includedfile::IncludedFile, model::Model, particle,
-        pathfinding::PotentialStepSettings, surface::Surface, transition::UserTransition, Assets,
-        Game, GameClock, Replay, RoomState, Version,
+        pathfinding::{MpGrid, PotentialStepSettings}, replay::Event as ReplayEvent, surface::Surface,
+        transition::UserTransition, Assets, Game, GameClock, Replay, RoomState, Version,
     },
     gml::{self, ds, rand::Random, Compiler},
-    handleman::HandleList,
+    handleman::{HandleList, HandleManager},
     input::Input,
     instance::DummyFieldHolder,
     math::Real,
     render::{RendererState, SavedTexture, Scaling},
     types::{Colour, ID},
+    util::Shared,
 };
 use byteorder::{ReadBytesExt, WriteBytesExt, LE};
 use indexmap::IndexMap;
@@ -18,7 +19,7 @@ use lzzzz::lz4;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::PathBuf,
@@ -130,12 +131,12 @@ impl SaveState {
         let zbuffer = game.renderer.stored_zbuffer();
 
         Self {
-            compiler: game.compiler.clone(),
+            compiler: (*game.compiler).clone(),
             rand: game.rand.clone(),
             input: game.input.clone(),
-            assets: game.assets.clone(),
-            event_holders: game.event_holders.clone(),
-            custom_draw_objects: game.custom_draw_objects.clone(),
+            assets: (*game.assets).clone(),
+            event_holders: (*game.event_holders).clone(),
+            custom_draw_objects: (*game.custom_draw_objects).clone(),
             background_colour: game.background_colour,
             textures: game.renderer.dump_dynamic_textures(),
             externals: game.externals.save_state(),
@@ -145,7 +146,7 @@ impl SaveState {
             last_tile_id: game.last_tile_id.clone(),
             particles: game.particles.clone(),
             room: game.room.clone(),
-            stored_rooms: game.stored_rooms.clone(),
+            stored_rooms: (*game.stored_rooms).clone(),
             room_order: game.room_order.clone(),
             user_transitions: game.user_transitions.clone(),
             globals: game.globals.clone(),
@@ -192,7 +193,7 @@ impl SaveState {
             error_last: game.error_last.clone(),
             game_id: game.game_id.clone(),
             program_directory: game.program_directory.clone(),
-            included_files: game.included_files.clone(),
+            included_files: (*game.included_files).clone(),
             gm_version: game.gm_version.clone(),
             clock: game.clock.clone(),
             scaling: game.scaling,
@@ -214,6 +215,9 @@ impl SaveState {
 
         game.renderer.set_stored(self.screenshot, self.zbuffer, self.window_width, self.window_height);
 
+        if self.surface_target.is_some() {
+            game.renderer.set_texture_rects(&self.renderer_state.texture_rects);
+        }
         if let Some(surf) = self.surface_target.and_then(|id| self.surfaces.get(id)) {
             game.renderer.set_target(surf.atlas_ref);
         } else {
@@ -224,19 +228,19 @@ impl SaveState {
 
         game.surface_fix = self.surface_fix;
 
-        game.compiler = self.compiler;
+        game.compiler = Shared::new(self.compiler);
         game.rand = self.rand;
         game.input = self.input;
-        game.assets = self.assets;
-        game.event_holders = self.event_holders;
-        game.custom_draw_objects = self.custom_draw_objects;
+        game.assets = Shared::new(self.assets);
+        game.event_holders = Shared::new(self.event_holders);
+        game.custom_draw_objects = Shared::new(self.custom_draw_objects);
         game.background_colour = self.background_colour;
         game.last_instance_id = self.last_instance_id;
         game.last_tile_id = self.last_tile_id;
         game.view_current = self.view_current;
         game.particles = self.particles;
         game.room = self.room;
-        game.stored_rooms = self.stored_rooms;
+        game.stored_rooms = Shared::new(self.stored_rooms);
         game.room_order = self.room_order;
         game.user_transitions = self.user_transitions;
         game.globals = self.globals;
@@ -282,7 +286,7 @@ impl SaveState {
         game.error_last = self.error_last;
         game.game_id = self.game_id;
         game.program_directory = self.program_directory;
-        game.included_files = self.included_files;
+        game.included_files = Shared::new(self.included_files);
         game.gm_version = self.gm_version;
         game.clock = self.clock;
         game.audio.set_state(self.audio_state);
@@ -299,6 +303,14 @@ impl SaveState {
 
     pub fn replay(&self) -> &Replay {
         &self.replay
+    }
+
+    pub fn room_id(&self) -> i32 {
+        self.room.id
+    }
+
+    pub fn screenshot_data(&self) -> (&[u8], u32, u32) {
+        (&self.screenshot, self.window_width, self.window_height)
     }
 
     /// Loads a SaveState from a file. The format will always match the one used by `save_to_file()`.
@@ -383,4 +395,306 @@ pub enum WriteError {
     IOErr(io::Error),
     CompressErr(lzzzz::Error),
     SerializeErr(Box<bincode::ErrorKind>),
+}
+
+/// Lightweight in-memory snapshot for fast speculative TAS lookahead & solvers.
+/// Skips GPU framebuffer readbacks (`stored_pixels` / `stored_zbuffer`), `Replay` cloning,
+/// and deep-clones of unchanged immutable/CoW structures via `Shared<T>` + versioned textures.
+pub struct SimSnapshot {
+    compiler: Shared<Compiler>,
+    rand: Random,
+    input: Input,
+    assets: Shared<Assets>,
+    event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
+    custom_draw_objects: Shared<HashSet<ID>>,
+    background_colour: Colour,
+    dynamic_texture_id: u64,
+    textures: Rc<[Option<SavedTexture>]>,
+    externals: external::ExternalState,
+    surface_fix: bool,
+    view_current: usize,
+    last_instance_id: ID,
+    last_tile_id: ID,
+    particles: particle::Manager,
+    room: RoomState,
+    stored_rooms: Shared<Vec<RoomState>>,
+    room_order: Box<[i32]>,
+    user_transitions: HashMap<i32, UserTransition>,
+    globals: DummyFieldHolder,
+    globalvars: HashSet<usize>,
+    game_start: bool,
+    stacks: HandleList<ds::Stack>,
+    queues: HandleList<ds::Queue>,
+    lists: HandleList<ds::List>,
+    maps: HandleList<ds::Map>,
+    priority_queues: HandleList<ds::Priority>,
+    grids: HandleList<ds::Grid>,
+    mpgrids: HandleList<MpGrid>,
+    ds_precision: Real,
+    draw_font_id: ID,
+    draw_colour: Colour,
+    draw_alpha: Real,
+    draw_halign: draw::Halign,
+    draw_valign: draw::Valign,
+    surfaces: HandleList<Surface>,
+    surface_target: Option<i32>,
+    models: HandleList<Model>,
+    model_matrix_stack: Vec<[f32; 16]>,
+    auto_draw: bool,
+    renderer_state: RendererState,
+    uninit_fields_are_zero: bool,
+    uninit_args_are_zero: bool,
+    swap_creation_events: bool,
+    potential_step_settings: PotentialStepSettings,
+    fps: u32,
+    frame_counter: u32,
+    transition_kind: i32,
+    transition_steps: i32,
+    cursor_sprite: i32,
+    cursor_sprite_frame: u32,
+    score: i32,
+    score_capt: gml::String,
+    score_capt_d: bool,
+    has_set_show_score: bool,
+    lives: i32,
+    lives_capt: gml::String,
+    lives_capt_d: bool,
+    health: Real,
+    health_capt: gml::String,
+    health_capt_d: bool,
+    error_occurred: bool,
+    error_last: gml::String,
+    game_id: i32,
+    program_directory: gml::String,
+    included_files: Shared<Vec<IncludedFile>>,
+    gm_version: Version,
+    clock: GameClock,
+    scaling: Scaling,
+    unscaled_width: u32,
+    unscaled_height: u32,
+    audio_state: AudioState,
+    audio_global_volume_bits: u32,
+    open_ini: Option<(ini::Ini, gml::String)>,
+    stored_events: VecDeque<ReplayEvent>,
+    replay_consume_events: bool,
+    window_border: bool,
+    window_caption: String,
+    window_cursor_gml: i32,
+    window_inner_size: (u32, u32),
+    window_offset_spoof: (i32, i32),
+    window_sizeable: bool,
+    close_requested: bool,
+    occupied_text: [bool; 32],
+    occupied_bin: [bool; 32],
+}
+
+impl SimSnapshot {
+    pub fn capture(game: &mut Game, renderer_state: RendererState) -> Self {
+        let mut occupied_text = [false; 32];
+        for (i, slot) in occupied_text.iter_mut().enumerate() {
+            *slot = game.text_files.get(i as i32).is_some();
+        }
+        let mut occupied_bin = [false; 32];
+        for (i, slot) in occupied_bin.iter_mut().enumerate() {
+            *slot = game.binary_files.get(i as i32).is_some();
+        }
+        let (dynamic_texture_id, textures) = game.renderer.dump_dynamic_textures_shared();
+
+        Self {
+            compiler: game.compiler.clone(),
+            rand: game.rand.clone(),
+            input: game.input.clone(),
+            assets: game.assets.clone(),
+            event_holders: game.event_holders.clone(),
+            custom_draw_objects: game.custom_draw_objects.clone(),
+            background_colour: game.background_colour,
+            dynamic_texture_id,
+            textures,
+            externals: game.externals.save_state(),
+            surface_fix: game.surface_fix,
+            view_current: game.view_current,
+            last_instance_id: game.last_instance_id,
+            last_tile_id: game.last_tile_id,
+            particles: game.particles.clone(),
+            room: game.room.clone(),
+            stored_rooms: game.stored_rooms.clone(),
+            room_order: game.room_order.clone(),
+            user_transitions: game.user_transitions.clone(),
+            globals: game.globals.clone(),
+            globalvars: game.globalvars.clone(),
+            game_start: game.game_start,
+            stacks: game.stacks.clone(),
+            queues: game.queues.clone(),
+            lists: game.lists.clone(),
+            maps: game.maps.clone(),
+            priority_queues: game.priority_queues.clone(),
+            grids: game.grids.clone(),
+            mpgrids: game.mpgrids.clone(),
+            ds_precision: game.ds_precision,
+            draw_font_id: game.draw_font_id,
+            draw_colour: game.draw_colour,
+            draw_alpha: game.draw_alpha,
+            draw_halign: game.draw_halign,
+            draw_valign: game.draw_valign,
+            surfaces: game.surfaces.clone(),
+            surface_target: game.surface_target,
+            models: game.models.clone(),
+            model_matrix_stack: game.model_matrix_stack.clone(),
+            auto_draw: game.auto_draw,
+            renderer_state,
+            uninit_fields_are_zero: game.uninit_fields_are_zero,
+            uninit_args_are_zero: game.uninit_args_are_zero,
+            swap_creation_events: game.swap_creation_events,
+            potential_step_settings: game.potential_step_settings,
+            fps: game.fps,
+            frame_counter: game.frame_counter,
+            transition_kind: game.transition_kind,
+            transition_steps: game.transition_steps,
+            cursor_sprite: game.cursor_sprite,
+            cursor_sprite_frame: game.cursor_sprite_frame,
+            score: game.score,
+            score_capt: game.score_capt.clone(),
+            score_capt_d: game.score_capt_d,
+            has_set_show_score: game.has_set_show_score,
+            lives: game.lives,
+            lives_capt: game.lives_capt.clone(),
+            lives_capt_d: game.lives_capt_d,
+            health: game.health,
+            health_capt: game.health_capt.clone(),
+            health_capt_d: game.health_capt_d,
+            error_occurred: game.error_occurred,
+            error_last: game.error_last.clone(),
+            game_id: game.game_id,
+            program_directory: game.program_directory.clone(),
+            included_files: game.included_files.clone(),
+            gm_version: game.gm_version,
+            clock: game.clock.clone(),
+            scaling: game.scaling,
+            unscaled_width: game.unscaled_width,
+            unscaled_height: game.unscaled_height,
+            audio_state: game.audio.state(),
+            audio_global_volume_bits: game.audio.global_volume_bits(),
+            open_ini: game.open_ini.clone(),
+            stored_events: game.stored_events.clone(),
+            replay_consume_events: game.replay_consume_events,
+            window_border: game.window_border,
+            window_caption: game.window_caption.clone(),
+            window_cursor_gml: game.window_cursor_gml,
+            window_inner_size: game.window_inner_size,
+            window_offset_spoof: game.window_offset_spoof,
+            window_sizeable: game.window_sizeable,
+            close_requested: game.close_requested,
+            occupied_text,
+            occupied_bin,
+        }
+    }
+
+    pub fn renderer_state(&self) -> &RendererState {
+        &self.renderer_state
+    }
+
+    pub fn restore(&self, game: &mut Game) -> RendererState {
+        game.renderer
+            .upload_dynamic_textures_if_changed(self.dynamic_texture_id, &self.textures);
+        game.renderer.set_state(&self.renderer_state);
+        if let Some(surf) = self.surface_target.and_then(|id| self.surfaces.get(id)) {
+            game.renderer.set_target(surf.atlas_ref);
+        } else {
+            game.renderer.reset_target();
+        }
+
+        for i in 0..32 {
+            if !self.occupied_text[i] {
+                let _ = game.text_files.remove(i as i32);
+            }
+            if !self.occupied_bin[i] {
+                let _ = game.binary_files.remove(i as i32);
+            }
+        }
+
+        game.externals.restore_state_if_changed(&self.externals);
+        game.surface_fix = self.surface_fix;
+        game.compiler = self.compiler.clone();
+        game.rand = self.rand.clone();
+        game.input = self.input.clone();
+        game.assets = self.assets.clone();
+        game.event_holders = self.event_holders.clone();
+        game.custom_draw_objects = self.custom_draw_objects.clone();
+        game.background_colour = self.background_colour;
+        game.last_instance_id = self.last_instance_id;
+        game.last_tile_id = self.last_tile_id;
+        game.view_current = self.view_current;
+        game.particles = self.particles.clone();
+        game.room = self.room.clone();
+        game.stored_rooms = self.stored_rooms.clone();
+        game.room_order = self.room_order.clone();
+        game.scene_change = None;
+        game.user_transitions = self.user_transitions.clone();
+        game.globals = self.globals.clone();
+        game.globalvars = self.globalvars.clone();
+        game.game_start = self.game_start;
+        game.stacks = self.stacks.clone();
+        game.queues = self.queues.clone();
+        game.lists = self.lists.clone();
+        game.maps = self.maps.clone();
+        game.priority_queues = self.priority_queues.clone();
+        game.grids = self.grids.clone();
+        game.mpgrids = self.mpgrids.clone();
+        game.ds_precision = self.ds_precision;
+        game.draw_font_id = self.draw_font_id;
+        game.draw_colour = self.draw_colour;
+        game.draw_alpha = self.draw_alpha;
+        game.draw_halign = self.draw_halign;
+        game.draw_valign = self.draw_valign;
+        game.surfaces = self.surfaces.clone();
+        game.surface_target = self.surface_target;
+        game.models = self.models.clone();
+        game.model_matrix_stack = self.model_matrix_stack.clone();
+        game.auto_draw = self.auto_draw;
+        game.uninit_fields_are_zero = self.uninit_fields_are_zero;
+        game.uninit_args_are_zero = self.uninit_args_are_zero;
+        game.swap_creation_events = self.swap_creation_events;
+        game.potential_step_settings = self.potential_step_settings;
+        game.fps = self.fps;
+        game.frame_counter = self.frame_counter;
+        game.transition_kind = self.transition_kind;
+        game.transition_steps = self.transition_steps;
+        game.cursor_sprite = self.cursor_sprite;
+        game.cursor_sprite_frame = self.cursor_sprite_frame;
+        game.score = self.score;
+        game.score_capt = self.score_capt.clone();
+        game.score_capt_d = self.score_capt_d;
+        game.has_set_show_score = self.has_set_show_score;
+        game.lives = self.lives;
+        game.lives_capt = self.lives_capt.clone();
+        game.lives_capt_d = self.lives_capt_d;
+        game.health = self.health;
+        game.health_capt = self.health_capt.clone();
+        game.health_capt_d = self.health_capt_d;
+        game.error_occurred = self.error_occurred;
+        game.error_last = self.error_last.clone();
+        game.game_id = self.game_id;
+        game.program_directory = self.program_directory.clone();
+        game.included_files = self.included_files.clone();
+        game.gm_version = self.gm_version;
+        game.clock = self.clock.clone();
+        game.audio.set_state(self.audio_state.clone());
+        game.audio.set_global_volume_bits(self.audio_global_volume_bits);
+        game.scaling = self.scaling;
+        game.unscaled_width = self.unscaled_width;
+        game.unscaled_height = self.unscaled_height;
+        game.open_ini = self.open_ini.clone();
+        game.stored_events = self.stored_events.clone();
+        game.replay_consume_events = self.replay_consume_events;
+        game.speculative_sim = false;
+        game.window_border = self.window_border;
+        game.window_caption = self.window_caption.clone();
+        game.window_cursor_gml = self.window_cursor_gml;
+        game.window_inner_size = self.window_inner_size;
+        game.window_offset_spoof = self.window_offset_spoof;
+        game.window_sizeable = self.window_sizeable;
+        game.close_requested = self.close_requested;
+
+        self.renderer_state.clone()
+    }
 }

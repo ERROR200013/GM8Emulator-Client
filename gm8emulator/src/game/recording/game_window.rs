@@ -3,6 +3,7 @@ use crate::{
         recording::{
             instance_report::InstanceReport,
             set_mouse_dialog::{MouseDialogResult, SetMouseDialog},
+            tas_assist::{self, MagnifierBlitData},
             window::{EmulatorContext, Window},
         },
         Renderer,
@@ -21,6 +22,7 @@ struct GameViewData {
 
 pub struct GameWindow {
     callback_data: GameViewData,
+    magnifier_data: MagnifierBlitData,
     context_menu_options: Option<Vec<(String, i32)>>,
     mouse_dialog: SetMouseDialog,
     set_screencover_focus: bool,
@@ -59,6 +61,7 @@ impl GameWindow {
                 y: 0,
                 renderer: std::ptr::null_mut(),
             },
+            magnifier_data: MagnifierBlitData::default(),
             context_menu_options: None,
             mouse_dialog: SetMouseDialog::new(),
             set_screencover_focus: true,
@@ -165,11 +168,13 @@ impl GameWindow {
                     visual_colors: &info.client_settings.visual_colors,
                     hitbox_shape: info.record_settings.hitbox_shape,
                     hitbox_fill_alpha: info.record_settings.hitbox_fill_alpha,
+                    low_end_mode: info.client_settings.low_end_mode,
                     player_object_override: info.record_settings.player_object_override,
                     player_mask_override: info.record_settings.player_mask_override,
                     object_overrides: &info.record_settings.object_overrides,
                     settings_revision: info.record_settings.revision,
                     trajectory: info.record_trajectory,
+                    trajectory_version: *info.record_trajectory_version,
                 };
                 crate::game::recording::overlay::draw_record_overlays(
                     info.frame,
@@ -179,6 +184,20 @@ impl GameWindow {
                     info.object_classifier,
                     info.mesh_cache,
                     &params,
+                );
+
+                tas_assist::draw_game_assist_overlays(
+                    info.frame,
+                    info.game,
+                    [self.callback_data.x as f32, self.callback_data.y as f32],
+                    [w as f32, h as f32],
+                    info.config.current_frame,
+                    info.record_settings,
+                    info.object_classifier,
+                    info.tas_assist,
+                    &mut self.magnifier_data,
+                    self.callback_data.renderer,
+                    info.client_settings,
                 );
 
                 if *info.setting_mouse_pos && !info.config.set_mouse_using_textbox {

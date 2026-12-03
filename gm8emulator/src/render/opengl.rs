@@ -8,7 +8,14 @@ use crate::{
 };
 use ramen::{connection::Connection, window::Window};
 use rect_packer::DensePacker;
-use std::{any::Any, f64::consts::PI, ffi::CStr, mem::{offset_of, size_of}, ptr};
+use std::{
+    any::Any,
+    f64::consts::PI,
+    ffi::CStr,
+    mem::{offset_of, size_of},
+    ptr,
+    rc::Rc,
+};
 
 /// Auto-generated OpenGL bindings from gl_generator
 pub mod gl {
@@ -182,6 +189,7 @@ pub struct RendererImpl {
     current_atlas: u32,
     framebuffer: Framebuffer,
     stored_framebuffer: Option<Framebuffer>,
+    spare_framebuffers: Vec<Framebuffer>,
     zbuf_format: GLint,
     zbuf_trashed: bool,
     white_pixel: AtlasRect,
@@ -194,12 +202,18 @@ pub struct RendererImpl {
     using_3d: bool,
     perspective: bool,
     depth: f32,
+    suppress_draws: bool,
+    in_surface_target: bool,
     primitive_2d: PrimitiveBuilder,
     primitive_3d: PrimitiveBuilder,
 
     loc_gm81_normalize: GLint, // uniform bool gm81_normalize
     loc_tex: GLint,            // uniform sampler2D tex
     buf_state: GLuint,         // uniform RenderState state
+
+    current_dynamic_texture_id: u64,
+    next_dynamic_texture_id: u64,
+    cached_dynamic_textures: Option<(u64, Rc<[Option<SavedTexture>]>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +221,8 @@ struct Framebuffer {
     pub texture: GLuint,
     pub zbuf: GLuint,
     pub fbo: GLuint,
+    pub width: u32,
+    pub height: u32,
 }
 
 static VERTEX_SHADER_SOURCE: &[u8] = shader_file!("glsl/vertex.glsl");
@@ -551,6 +567,8 @@ impl RendererImpl {
             gl.PixelStorei(gl::PACK_ALIGNMENT, 1);
 
             // Create framebuffer
+            let init_w = options.size.0.max(1);
+            let init_h = options.size.1.max(1);
             let (mut framebuffer_texture, mut framebuffer_zbuf, mut framebuffer_fbo) = (0, 0, 0);
             gl.GenTextures(1, &mut framebuffer_texture);
             gl.BindTexture(gl::TEXTURE_2D, framebuffer_texture);
@@ -559,8 +577,8 @@ impl RendererImpl {
                 gl::TEXTURE_2D,      // target
                 0,                   // level
                 gl::RGBA as _,       // internalformat
-                options.size.0 as _, // width
-                options.size.1 as _, // height
+                init_w as _,         // width
+                init_h as _,         // height
                 0,                   // border ("must be 0")
                 gl::RGBA,            // format
                 gl::UNSIGNED_BYTE,   // type
@@ -572,8 +590,8 @@ impl RendererImpl {
                 gl::TEXTURE_2D,      // target
                 0,                   // level
                 zbuf_format,         // internalformat
-                options.size.0 as _, // width
-                options.size.1 as _, // height
+                init_w as _,         // width
+                init_h as _,         // height
                 0,                   // border ("must be 0")
                 gl::DEPTH_COMPONENT, // format
                 gl::FLOAT,           // type
@@ -614,8 +632,15 @@ impl RendererImpl {
                 stock_texture_count: 0,
                 stock_atlas_count: 0,
                 current_atlas: 0,
-                framebuffer: Framebuffer { texture: framebuffer_texture, zbuf: framebuffer_zbuf, fbo: framebuffer_fbo },
+                framebuffer: Framebuffer {
+                    texture: framebuffer_texture,
+                    zbuf: framebuffer_zbuf,
+                    fbo: framebuffer_fbo,
+                    width: init_w,
+                    height: init_h,
+                },
                 stored_framebuffer: None,
+                spare_framebuffers: Vec::with_capacity(2),
                 zbuf_format,
                 zbuf_trashed: false,
                 white_pixel: Default::default(),
@@ -634,12 +659,18 @@ impl RendererImpl {
                 using_3d: false,
                 perspective: false,
                 depth: 0.0,
+                suppress_draws: false,
+                in_surface_target: false,
                 primitive_2d: PrimitiveBuilder::new(Default::default(), PrimitiveType::PointList, false),
                 primitive_3d: PrimitiveBuilder::new(Default::default(), PrimitiveType::PointList, false),
 
                 loc_gm81_normalize: gl.GetUniformLocation(program, b"gm81_normalize\0".as_ptr().cast()),
                 loc_tex: gl.GetUniformLocation(program, b"tex\0".as_ptr().cast()),
                 buf_state,
+
+                current_dynamic_texture_id: 1,
+                next_dynamic_texture_id: 2,
+                cached_dynamic_textures: None,
 
                 gl,
             };
@@ -669,17 +700,98 @@ impl RendererImpl {
     }
 
     fn setup_frame(&mut self, clear_colour: Colour) {
-        unsafe {
-            // get framebuffer size
-            let (mut width, mut height) = (0, 0);
-            self.gl.BindTexture(gl::TEXTURE_2D, self.framebuffer.texture);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut height);
-            // set view
-            self.set_view(0, 0, width, height, 0.0, 0, 0, width, height);
-            // clear screen
-            self.clear_view(clear_colour, 1.0);
+        let width = self.framebuffer.width as i32;
+        let height = self.framebuffer.height as i32;
+        // set view
+        self.set_view(0, 0, width, height, 0.0, 0, 0, width, height);
+        // clear screen
+        self.clear_view(clear_colour, 1.0);
+    }
+
+    fn acquire_framebuffer(&mut self, width: u32, height: u32) -> Framebuffer {
+        let width = width.max(1);
+        let height = height.max(1);
+        if let Some(pos) = self.spare_framebuffers.iter().position(|fb| fb.width == width && fb.height == height) {
+            let fb = self.spare_framebuffers.swap_remove(pos);
+            unsafe {
+                self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fb.fbo);
+                self.gl.FramebufferTexture2D(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    gl::TEXTURE_2D,
+                    fb.texture,
+                    0,
+                );
+                self.gl.FramebufferTexture2D(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::DEPTH_ATTACHMENT,
+                    gl::TEXTURE_2D,
+                    if self.zbuf_trashed { 0 } else { fb.zbuf },
+                    0,
+                );
+                debug_assert_eq!(self.gl.GetError(), 0);
+            }
+            return fb;
         }
+
+        unsafe {
+            let mut texture = 0;
+            self.gl.GenTextures(1, &mut texture);
+            self.gl.BindTexture(gl::TEXTURE_2D, texture);
+            self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as _);
+            self.gl.TexImage2D(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA as _,
+                width as _,
+                height as _,
+                0,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                ptr::null(),
+            );
+
+            let mut zbuf = 0;
+            self.gl.GenTextures(1, &mut zbuf);
+            self.gl.BindTexture(gl::TEXTURE_2D, zbuf);
+            self.gl.TexImage2D(
+                gl::TEXTURE_2D,
+                0,
+                self.zbuf_format,
+                width as _,
+                height as _,
+                0,
+                gl::DEPTH_COMPONENT,
+                gl::FLOAT,
+                ptr::null(),
+            );
+
+            let mut fbo = 0;
+            self.gl.GenFramebuffers(1, &mut fbo);
+            self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
+            self.gl.FramebufferTexture2D(gl::DRAW_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, texture, 0);
+            self.gl.FramebufferTexture2D(
+                gl::DRAW_FRAMEBUFFER,
+                gl::DEPTH_ATTACHMENT,
+                gl::TEXTURE_2D,
+                if self.zbuf_trashed { 0 } else { zbuf },
+                0,
+            );
+            debug_assert_eq!(self.gl.GetError(), 0);
+            Framebuffer { texture, zbuf, fbo, width, height }
+        }
+    }
+
+    fn recycle_framebuffer(&mut self, fb: Framebuffer) {
+        if self.spare_framebuffers.len() >= 2 {
+            let victim = self.spare_framebuffers.remove(0);
+            unsafe {
+                self.gl.DeleteTextures(1, &victim.texture);
+                self.gl.DeleteTextures(1, &victim.zbuf);
+                self.gl.DeleteFramebuffers(1, &victim.fbo);
+            }
+        }
+        self.spare_framebuffers.push(fb);
     }
 
     fn get_rect_mut(&mut self, id: AtlasRef) -> Option<&mut AtlasRect> {
@@ -746,7 +858,7 @@ impl RendererImpl {
                     (&self.queue_render_state as *const RenderState).cast(),
                     gl::STATIC_DRAW,
                 );
-                assert_eq!(self.gl.GetError(), 0);
+                debug_assert_eq!(self.gl.GetError(), 0);
             }
         }
     }
@@ -765,19 +877,24 @@ impl RendererImpl {
         self.vertex_queue.extend_from_slice(builder.get_vertices());
     }
 
+    fn mark_dynamic_textures_dirty(&mut self) {
+        self.current_dynamic_texture_id = self.next_dynamic_texture_id;
+        self.next_dynamic_texture_id = self.next_dynamic_texture_id.wrapping_add(1).max(2);
+        self.cached_dynamic_textures = None;
+    }
+
     fn draw_buffer(&mut self, atlas_id: u32, shape: PrimitiveShape, buffer: &[Vertex]) {
-        if buffer.is_empty() {
-            return
+        if buffer.is_empty() || (self.suppress_draws && !self.in_surface_target) {
+            return;
         }
+        let Some(tex_id) = self.texture_ids.get(atlas_id as usize).and_then(|o| *o) else {
+            return;
+        };
 
         unsafe {
-            // if something else broke check here just in case
-            match self.gl.GetError() {
-                0 => (),
-                err => panic!("OpenGL threw an error somewhere (error code {})", err),
-            }
+            debug_assert_eq!(self.gl.GetError(), 0);
 
-            self.gl.BindTexture(gl::TEXTURE_2D, self.texture_ids[atlas_id as usize].unwrap());
+            self.gl.BindTexture(gl::TEXTURE_2D, tex_id);
             let filter_mode = if self.queue_render_state.interpolate_pixels.into() { gl::LINEAR } else { gl::NEAREST };
             self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, filter_mode as _);
             self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, filter_mode as _);
@@ -788,7 +905,7 @@ impl RendererImpl {
                 buffer.as_ptr().cast(),
                 gl::STREAM_DRAW,
             );
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             self.gl.DrawArrays(shape.into(), 0, buffer.len() as i32);
 
@@ -800,6 +917,9 @@ impl RendererImpl {
                 ptr::null(),
                 gl::STREAM_DRAW,
             );
+        }
+        if self.in_surface_target {
+            self.mark_dynamic_textures_dirty();
         }
     }
 }
@@ -940,68 +1060,88 @@ impl RendererTrait for RendererImpl {
         if let Some(rect) = self.get_rect_mut(atlas_ref) {
             rect.origin_x = origin_x as f32 / width as f32;
             rect.origin_y = origin_y as f32 / height as f32;
-            let rect = self.get_rect(atlas_ref).unwrap();
-            unsafe {
-                // store previous
-                let mut prev_tex2d = 0;
-                self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
+            let rect = *rect;
+            if let Some(tex_id) = self.texture_ids.get(rect.atlas_id as usize).and_then(|o| *o) {
+                unsafe {
+                    // store previous
+                    let mut prev_tex2d = 0;
+                    self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
 
-                // upload texture
-                self.gl.BindTexture(gl::TEXTURE_2D, self.texture_ids[rect.atlas_id as usize].unwrap());
-                self.gl.TexSubImage2D(
-                    gl::TEXTURE_2D,     // target
-                    0,                  // level
-                    rect.x as _,        // xoffset
-                    rect.y as _,        // yoffset
-                    rect.w as _,        // width
-                    rect.h as _,        // height
-                    gl::RGBA,           // format
-                    gl::UNSIGNED_BYTE,  // type
-                    data.as_ptr() as _, // pixels
-                );
+                    // upload texture
+                    self.gl.BindTexture(gl::TEXTURE_2D, tex_id);
+                    self.gl.TexSubImage2D(
+                        gl::TEXTURE_2D,     // target
+                        0,                  // level
+                        rect.x as _,        // xoffset
+                        rect.y as _,        // yoffset
+                        rect.w as _,        // width
+                        rect.h as _,        // height
+                        gl::RGBA,           // format
+                        gl::UNSIGNED_BYTE,  // type
+                        data.as_ptr() as _, // pixels
+                    );
 
-                // verify it actually worked
-                match self.gl.GetError() {
-                    0 => (),
-                    err => return Err(format!("Failed to upload texture to GPU! (OpenGL code {})", err)),
+                    // verify it actually worked
+                    match self.gl.GetError() {
+                        0 => (),
+                        err => return Err(format!("Failed to upload texture to GPU! (OpenGL code {})", err)),
+                    }
+
+                    // cleanup
+                    self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
+                    debug_assert_eq!(self.gl.GetError(), 0);
                 }
-
-                // cleanup
-                self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
-                assert_eq!(self.gl.GetError(), 0);
             }
         }
+        self.mark_dynamic_textures_dirty();
         Ok(atlas_ref)
     }
 
     fn duplicate_sprite(&mut self, atlas_ref: AtlasRef) -> Result<AtlasRef, String> {
         if let Some(rect) = self.get_rect(atlas_ref).cloned() {
             let sprite = self.create_surface(rect.w, rect.h, false)?;
-            let new_rect = self.get_rect_mut(sprite).unwrap();
-            new_rect.origin_x = rect.origin_x;
-            new_rect.origin_y = rect.origin_y;
-            let new_rect = self.get_rect(sprite).unwrap();
-            unsafe {
-                // store previous
-                let mut prev_read_fbo = 0;
-                self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
-                let mut prev_tex2d = 0;
-                self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
+            if let Some(new_rect) = self.get_rect_mut(sprite) {
+                new_rect.origin_x = rect.origin_x;
+                new_rect.origin_y = rect.origin_y;
+            }
+            if let (Some(new_rect), Some(src_fbo), Some(dst_tex)) = (
+                self.get_rect(sprite).copied(),
+                self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| *o),
+                self.get_rect(sprite)
+                    .and_then(|nr| self.texture_ids.get(nr.atlas_id as usize).and_then(|o| *o)),
+            ) {
+                unsafe {
+                    // store previous
+                    let mut prev_read_fbo = 0;
+                    self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
+                    let mut prev_tex2d = 0;
+                    self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
 
-                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.fbo_ids[rect.atlas_id as usize].unwrap());
-                self.gl.BindTexture(gl::TEXTURE_2D, self.texture_ids[new_rect.atlas_id as usize].unwrap());
+                    self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, src_fbo);
+                    self.gl.BindTexture(gl::TEXTURE_2D, dst_tex);
 
-                self.gl.CopyTexImage2D(gl::TEXTURE_2D, 0, gl::RGBA, rect.x, rect.y, rect.w as _, rect.h as _, 0);
+                    self.gl.CopyTexImage2D(
+                        gl::TEXTURE_2D,
+                        0,
+                        gl::RGBA,
+                        rect.x,
+                        rect.y,
+                        new_rect.w as _,
+                        new_rect.h as _,
+                        0,
+                    );
 
-                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as _);
-                self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
+                    self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as _);
+                    self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
 
-                // verify it actually worked
-                match self.gl.GetError() {
-                    0 => (),
-                    err => return Err(format!("Failed to duplicate texture! (OpenGL code {})", err)),
+                    // verify it actually worked
+                    match self.gl.GetError() {
+                        0 => (),
+                        err => return Err(format!("Failed to duplicate texture! (OpenGL code {})", err)),
+                    }
                 }
             }
+            self.mark_dynamic_textures_dirty();
             Ok(sprite)
         } else {
             Ok(AtlasRef(-1))
@@ -1019,20 +1159,23 @@ impl RendererTrait for RendererImpl {
             .and_then(|o: &mut Option<AtlasRect>| o.take())
         {
             if rect.atlas_id >= self.stock_atlas_count {
-                let tex_id = self.texture_ids[rect.atlas_id as usize].unwrap();
+                let idx = rect.atlas_id as usize;
                 unsafe {
-                    self.gl.DeleteTextures(1, &tex_id);
-                    self.texture_ids[rect.atlas_id as usize] = None;
-                    if let Some(Some(zbuf)) = self.zbuf_ids.get(rect.atlas_id as usize) {
+                    if let Some(Some(tex_id)) = self.texture_ids.get(idx) {
+                        self.gl.DeleteTextures(1, tex_id);
+                        self.texture_ids[idx] = None;
+                    }
+                    if let Some(Some(zbuf)) = self.zbuf_ids.get(idx) {
                         self.gl.DeleteTextures(1, zbuf);
-                        self.zbuf_ids[rect.atlas_id as usize] = None;
+                        self.zbuf_ids[idx] = None;
                     }
-                    if let Some(Some(fbo)) = self.fbo_ids.get(rect.atlas_id as usize) {
+                    if let Some(Some(fbo)) = self.fbo_ids.get(idx) {
                         self.gl.DeleteFramebuffers(1, fbo);
-                        self.fbo_ids[rect.atlas_id as usize] = None;
+                        self.fbo_ids[idx] = None;
                     }
-                    assert_eq!(self.gl.GetError(), 0);
+                    debug_assert_eq!(self.gl.GetError(), 0);
                 }
+                self.mark_dynamic_textures_dirty();
             }
         }
     }
@@ -1051,16 +1194,20 @@ impl RendererTrait for RendererImpl {
 
     fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String> {
         let atlas_ref = self.create_surface(width, height, false)?;
-        if let Some(rect) = self.get_rect(atlas_ref) {
+        if let Some(fbo_id) = self
+            .get_rect(atlas_ref)
+            .and_then(|rect| self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| *o))
+        {
             unsafe {
                 let mut prev_read_fbo = 0;
                 self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
-                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.fbo_ids[rect.atlas_id as usize].unwrap());
+                self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, fbo_id);
                 self.gl.ClearColor(col.r as f32, col.g as f32, col.b as f32, 1.0);
                 self.gl.Clear(gl::COLOR_BUFFER_BIT);
                 self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as _);
             }
         }
+        self.mark_dynamic_textures_dirty();
         Ok(atlas_ref)
     }
 
@@ -1150,7 +1297,7 @@ impl RendererTrait for RendererImpl {
             // cleanup
             self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
             self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_fbo as _);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
         let id = self.texture_rects.len() as i32;
         self.texture_rects.push(Some(AtlasRect {
@@ -1162,21 +1309,23 @@ impl RendererTrait for RendererImpl {
             origin_x: 0.0,
             origin_y: 0.0,
         }));
+        self.mark_dynamic_textures_dirty();
         Ok(AtlasRef(id))
     }
 
     fn set_target(&mut self, atlas_ref: AtlasRef) {
         self.flush_queue();
-        if let Some((rect, Some(Some(fbo_id)))) =
-            self.get_rect(atlas_ref).map(|rect| (rect, self.fbo_ids.get(rect.atlas_id as usize)))
+        if let Some((x, y, w, h, fbo_id)) = self
+            .get_rect(atlas_ref)
+            .and_then(|rect| self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| o.map(|id| (rect.x, rect.y, rect.w, rect.h, id))))
         {
-            let AtlasRect { x, y, w, h, .. } = *rect;
+            self.in_surface_target = true;
             unsafe {
-                self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, *fbo_id);
+                self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo_id);
                 // set viewport here since set_view doesn't
                 self.gl.Viewport(x, y, w, h);
                 self.gl.Scissor(x, y, w, h);
-                assert_eq!(self.gl.GetError(), 0);
+                debug_assert_eq!(self.gl.GetError(), 0);
             }
             self.set_view(x, y, w, h, 0.0, x, y, w, h);
         }
@@ -1184,17 +1333,14 @@ impl RendererTrait for RendererImpl {
 
     fn reset_target(&mut self) {
         self.flush_queue();
+        self.in_surface_target = false;
         unsafe {
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer.fbo);
-
-            // reset view
-            let (mut fb_width, mut fb_height) = (0, 0);
-            self.gl.BindTexture(gl::TEXTURE_2D, self.framebuffer.texture);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut fb_width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut fb_height);
-            assert_eq!(self.gl.GetError(), 0);
-            self.set_view(0, 0, fb_width, fb_height, 0.0, 0, 0, fb_width, fb_height);
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
+        let fb_width = self.framebuffer.width as i32;
+        let fb_height = self.framebuffer.height as i32;
+        self.set_view(0, 0, fb_width, fb_height, 0.0, 0, 0, fb_width, fb_height);
     }
 
     fn copy_surface(
@@ -1258,7 +1404,7 @@ impl RendererTrait for RendererImpl {
                     // Remember old framebuffer so we can rebind it after we're done
                     let mut fb_old = 0;
                     self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_old);
-                    assert_eq!(self.gl.GetError(), 0);
+                    debug_assert_eq!(self.gl.GetError(), 0);
 
                     self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, *dst_id);
                     self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, *src_id);
@@ -1278,8 +1424,9 @@ impl RendererTrait for RendererImpl {
 
                     self.gl.Enable(gl::SCISSOR_TEST);
 
-                    assert_eq!(self.gl.GetError(), 0);
+                    debug_assert_eq!(self.gl.GetError(), 0);
                 }
+                self.mark_dynamic_textures_dirty();
             }
         }
     }
@@ -1292,7 +1439,7 @@ impl RendererTrait for RendererImpl {
                 let mut prev_fbo = 0;
                 self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_fbo);
                 self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
-                assert_eq!(self.gl.GetError(), 0);
+                debug_assert_eq!(self.gl.GetError(), 0);
                 self.gl.FramebufferTexture2D(
                     gl::READ_FRAMEBUFFER,
                     gl::DEPTH_ATTACHMENT,
@@ -1300,7 +1447,7 @@ impl RendererTrait for RendererImpl {
                     if trashed { 0 } else { self.framebuffer.zbuf },
                     0,
                 );
-                assert_eq!(self.gl.GetError(), 0);
+                debug_assert_eq!(self.gl.GetError(), 0);
                 self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_fbo as _);
             }
         }
@@ -1311,69 +1458,29 @@ impl RendererTrait for RendererImpl {
     }
 
     fn resize_framebuffer(&mut self, width: u32, height: u32, store: bool) {
+        if self.suppress_draws && !store {
+            return;
+        }
+        let width = width.max(1);
+        let height = height.max(1);
         self.flush_queue();
+        if !store && self.framebuffer.width == width && self.framebuffer.height == height {
+            return;
+        }
         unsafe {
-            // get old size
-            let old_tex = self.framebuffer.texture;
-            self.gl.BindTexture(gl::TEXTURE_2D, old_tex);
-            let (mut old_width, mut old_height) = (0, 0);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut old_width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut old_height);
-            // set up new texture
-            self.gl.GenTextures(1, &mut self.framebuffer.texture);
-            self.gl.BindTexture(gl::TEXTURE_2D, self.framebuffer.texture);
-            self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as _);
-            self.gl.TexImage2D(
-                gl::TEXTURE_2D,    // target
-                0,                 // level
-                gl::RGBA as _,     // internalformat
-                width as _,        // width
-                height as _,       // height
-                0,                 // border ("must be 0")
-                gl::RGBA,          // format
-                gl::UNSIGNED_BYTE, // type
-                ptr::null(),       // data
-            );
-            assert_eq!(self.gl.GetError(), 0);
-            // set up new zbuffer
-            let old_zbuf = self.framebuffer.zbuf;
-            self.gl.GenTextures(1, &mut self.framebuffer.zbuf);
-            self.gl.BindTexture(gl::TEXTURE_2D, self.framebuffer.zbuf);
-            self.gl.TexImage2D(
-                gl::TEXTURE_2D,      // target
-                0,                   // level
-                self.zbuf_format,    // internalformat
-                width as _,          // width
-                height as _,         // height
-                0,                   // border ("must be 0")
-                gl::DEPTH_COMPONENT, // format
-                gl::FLOAT,           // type
-                ptr::null(),         // data
-            );
-            assert_eq!(self.gl.GetError(), 0);
-            // set up new fbo
-            let old_fbo = self.framebuffer.fbo;
-            self.gl.GenFramebuffers(1, &mut self.framebuffer.fbo);
-            self.gl.BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer.fbo);
-            self.gl.FramebufferTexture2D(
-                gl::READ_FRAMEBUFFER,
-                gl::COLOR_ATTACHMENT0,
-                gl::TEXTURE_2D,
-                self.framebuffer.texture,
-                0,
-            );
-            self.gl.FramebufferTexture2D(
-                gl::READ_FRAMEBUFFER,
-                gl::DEPTH_ATTACHMENT,
-                gl::TEXTURE_2D,
-                self.framebuffer.zbuf,
-                0,
-            );
-            assert_eq!(self.gl.GetError(), 0);
-            // draw old fb onto new
-            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, old_fbo);
-            let copy_width = width.min(old_width as _);
-            let copy_height = height.min(old_height as _);
+            let old_fb = self.framebuffer;
+            let new_fb = self.acquire_framebuffer(width, height);
+            self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, new_fb.fbo);
+            self.gl.Disable(gl::SCISSOR_TEST);
+            if width > old_fb.width || height > old_fb.height {
+                self.gl.ClearColor(0.0, 0.0, 0.0, 0.0);
+                self.gl.Clear(
+                    gl::COLOR_BUFFER_BIT | if self.zbuf_trashed { 0 } else { gl::DEPTH_BUFFER_BIT },
+                );
+            }
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, old_fb.fbo);
+            let copy_width = width.min(old_fb.width);
+            let copy_height = height.min(old_fb.height);
             self.gl.BlitFramebuffer(
                 0,
                 0,
@@ -1383,25 +1490,32 @@ impl RendererTrait for RendererImpl {
                 0,
                 copy_width as _,
                 copy_height as _,
-                gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT,
+                gl::COLOR_BUFFER_BIT | if self.zbuf_trashed { 0 } else { gl::DEPTH_BUFFER_BIT },
                 gl::NEAREST,
             );
-            assert_eq!(self.gl.GetError(), 0);
-            if store {
-                // store old texture and fbo, delete previous stored one
-                if let Some(framebuffer) = &self.stored_framebuffer {
-                    self.gl.DeleteTextures(1, &framebuffer.texture);
-                    self.gl.DeleteTextures(1, &framebuffer.zbuf);
-                    self.gl.DeleteFramebuffers(1, &framebuffer.fbo);
-                }
-                self.stored_framebuffer = Some(Framebuffer { texture: old_tex, zbuf: old_zbuf, fbo: old_fbo });
-            } else {
-                // delete old texture and fbo
-                self.gl.DeleteTextures(1, &old_tex);
-                self.gl.DeleteTextures(1, &old_zbuf);
-                self.gl.DeleteFramebuffers(1, &old_fbo);
+            self.gl.Enable(gl::SCISSOR_TEST);
+
+            if self.zbuf_trashed {
+                self.gl.FramebufferTexture2D(
+                    gl::READ_FRAMEBUFFER,
+                    gl::DEPTH_ATTACHMENT,
+                    gl::TEXTURE_2D,
+                    old_fb.zbuf,
+                    0,
+                );
             }
-            assert_eq!(self.gl.GetError(), 0);
+            self.framebuffer = new_fb;
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
+
+            if store {
+                if let Some(prev_stored) = self.stored_framebuffer.take() {
+                    self.recycle_framebuffer(prev_stored);
+                }
+                self.stored_framebuffer = Some(old_fb);
+            } else {
+                self.recycle_framebuffer(old_fb);
+            }
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
     }
 
@@ -1423,11 +1537,17 @@ impl RendererTrait for RendererImpl {
     }
 
     fn dump_sprite_part(&self, atlas_ref: AtlasRef, part_x: i32, part_y: i32, part_w: i32, part_h: i32) -> Box<[u8]> {
+        if part_w <= 0 || part_h <= 0 {
+            return Box::new([]);
+        }
         let rect = match self.get_rect(atlas_ref) {
             Some(rect) => {
                 AtlasRect { x: rect.x + part_x, y: rect.y + part_y, w: part_w, h: part_h, ..*rect }
             },
             None => return Box::new([]),
+        };
+        let Some(fbo_id) = self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| *o) else {
+            return Box::new([]);
         };
         unsafe {
             // store read fbo
@@ -1435,10 +1555,7 @@ impl RendererTrait for RendererImpl {
             self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
 
             // bind texture fbo
-            self.gl.BindFramebuffer(
-                gl::READ_FRAMEBUFFER,
-                self.fbo_ids[rect.atlas_id as usize].expect("Trying to dump nonexistent sprite"),
-            );
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, fbo_id);
 
             // read data
             let len = (rect.w * rect.h * 4) as usize;
@@ -1446,11 +1563,11 @@ impl RendererTrait for RendererImpl {
             data.set_len(len);
             self.gl.ReadPixels(rect.x, rect.y, rect.w, rect.h, gl::RGBA, gl::UNSIGNED_BYTE, data.as_mut_ptr().cast());
 
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             // cleanup
             self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as GLuint);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             data.into_boxed_slice()
         }
@@ -1463,7 +1580,7 @@ impl RendererTrait for RendererImpl {
             data.set_len(len);
             self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
             self.gl.ReadPixels(x, y, w, h, gl::RGBA, gl::UNSIGNED_BYTE, data.as_mut_ptr().cast());
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             data.into_boxed_slice()
         }
     }
@@ -1471,13 +1588,13 @@ impl RendererTrait for RendererImpl {
     fn stored_pixels(&self) -> Box<[u8]> {
         let fb = self.stored_framebuffer.unwrap_or(self.framebuffer);
         unsafe {
-            let (width, height) = self.stored_size();
+            let (width, height) = (fb.width, fb.height);
             let len = (width * height * 4) as usize;
             let mut data: Vec<u8> = Vec::with_capacity(len);
             data.set_len(len);
             self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, fb.fbo);
             self.gl.ReadPixels(0, 0, width as _, height as _, gl::RGBA, gl::UNSIGNED_BYTE, data.as_mut_ptr().cast());
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             data.into_boxed_slice()
         }
     }
@@ -1486,11 +1603,7 @@ impl RendererTrait for RendererImpl {
         let fb = self.stored_framebuffer.unwrap_or(self.framebuffer);
         unsafe {
             self.gl.BindTexture(gl::TEXTURE_2D, fb.zbuf);
-            let mut width = 0;
-            let mut height = 0;
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut height);
-            let len = (width * height) as usize;
+            let len = (fb.width * fb.height) as usize;
             let mut data: Vec<f32> = Vec::with_capacity(len);
             data.set_len(len);
             self.gl.GetTexImage(gl::TEXTURE_2D, 0, gl::DEPTH_COMPONENT, gl::FLOAT, data.as_mut_ptr().cast());
@@ -1499,7 +1612,14 @@ impl RendererTrait for RendererImpl {
     }
 
     fn set_stored(&mut self, rgba: Box<[u8]>, zbuf: Box<[f32]>, fb_w: u32, fb_h: u32) {
+        let fb_w = fb_w.max(1);
+        let fb_h = fb_h.max(1);
         unsafe {
+            let mut prev_draw_fbo: GLint = 0;
+            let mut prev_read_fbo: GLint = 0;
+            self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+            self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
+
             let mut fbo = 0;
             let mut texture = 0;
             let mut zbuffer = 0;
@@ -1507,12 +1627,10 @@ impl RendererTrait for RendererImpl {
             self.gl.GenTextures(1, &mut texture);
             self.gl.GenTextures(1, &mut zbuffer);
 
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             self.gl.BindTexture(gl::TEXTURE_2D, texture);
-            assert_eq!(self.gl.GetError(), 0);
             self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as _);
-            assert_eq!(self.gl.GetError(), 0);
             self.gl.TexImage2D(
                 gl::TEXTURE_2D,
                 0,
@@ -1524,8 +1642,6 @@ impl RendererTrait for RendererImpl {
                 gl::UNSIGNED_BYTE,
                 rgba.as_ptr().cast(),
             );
-
-            assert_eq!(self.gl.GetError(), 0);
 
             self.gl.BindTexture(gl::TEXTURE_2D, zbuffer);
             self.gl.TexImage2D(
@@ -1540,27 +1656,36 @@ impl RendererTrait for RendererImpl {
                 zbuf.as_ptr().cast(),
             );
 
-            assert_eq!(self.gl.GetError(), 0);
-
             self.gl.BindFramebuffer(gl::FRAMEBUFFER, fbo);
-            self.gl.FramebufferTexture2D(gl::READ_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, texture, 0);
-            assert_eq!(self.gl.GetError(), 0);
-            self.gl.FramebufferTexture2D(gl::READ_FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::TEXTURE_2D, zbuffer, 0);
+            self.gl.FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, texture, 0);
+            self.gl.FramebufferTexture2D(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::TEXTURE_2D, zbuffer, 0);
 
-            if let Some(framebuffer) = &self.stored_framebuffer {
-                self.gl.DeleteTextures(1, &framebuffer.texture);
-                self.gl.DeleteTextures(1, &framebuffer.zbuf);
-                self.gl.DeleteFramebuffers(1, &framebuffer.fbo);
+            self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as GLuint);
+
+            if let Some(prev) = self.stored_framebuffer.take() {
+                self.recycle_framebuffer(prev);
             }
 
-            self.stored_framebuffer = Some(Framebuffer { fbo, texture, zbuf: zbuffer });
+            self.stored_framebuffer = Some(Framebuffer {
+                fbo,
+                texture,
+                zbuf: zbuffer,
+                width: fb_w,
+                height: fb_h,
+            });
 
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
     }
 
     fn dump_dynamic_textures(&self) -> Vec<Option<SavedTexture>> {
+        if self.texture_ids.len() <= self.stock_atlas_count as usize {
+            return Vec::new();
+        }
         unsafe {
+            while self.gl.GetError() != 0 {}
+
             // store previous
             let mut prev_tex2d = 0;
             self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
@@ -1580,40 +1705,76 @@ impl RendererTrait for RendererImpl {
                         let mut height = 0;
                         self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut width);
                         self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut height);
-                        let len = (width * height) as usize;
-                        let mut pixels: Vec<u8> = Vec::with_capacity(len * 4);
-                        pixels.set_len(len * 4);
-                        self.gl.GetTexImage(gl::TEXTURE_2D, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels.as_mut_ptr().cast());
-                        let zbuf = if let Some(zbuf_id) = zbuf_id {
-                            self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
-                            let mut zbuf: Vec<f32> = Vec::with_capacity(len);
-                            zbuf.set_len(len);
+                        if width <= 0 || height <= 0 {
+                            None
+                        } else {
+                            let len = (width as usize) * (height as usize);
+                            let mut pixels: Vec<u8> = Vec::with_capacity(len * 4);
+                            pixels.set_len(len * 4);
                             self.gl.GetTexImage(
                                 gl::TEXTURE_2D,
                                 0,
-                                gl::DEPTH_COMPONENT,
-                                gl::FLOAT,
-                                zbuf.as_mut_ptr().cast(),
+                                gl::RGBA,
+                                gl::UNSIGNED_BYTE,
+                                pixels.as_mut_ptr().cast(),
                             );
-                            Some(zbuf.into_boxed_slice())
-                        } else {
-                            None
-                        };
-                        Some(SavedTexture { width, height, pixels: pixels.into_boxed_slice(), zbuf })
+                            let zbuf = if let Some(zbuf_id) = zbuf_id {
+                                self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
+                                let mut zbuf: Vec<f32> = Vec::with_capacity(len);
+                                zbuf.set_len(len);
+                                self.gl.GetTexImage(
+                                    gl::TEXTURE_2D,
+                                    0,
+                                    gl::DEPTH_COMPONENT,
+                                    gl::FLOAT,
+                                    zbuf.as_mut_ptr().cast(),
+                                );
+                                Some(zbuf.into_boxed_slice())
+                            } else {
+                                None
+                            };
+                            Some(SavedTexture { width, height, pixels: pixels.into_boxed_slice(), zbuf })
+                        }
                     },
                     None => None,
                 });
             }
 
             self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as _);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             textures
         }
     }
 
+    fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>) {
+        if self.texture_ids.len() <= self.stock_atlas_count as usize {
+            return (self.current_dynamic_texture_id, Rc::from([]));
+        }
+        if let Some((cached_id, ref cached)) = self.cached_dynamic_textures {
+            if cached_id == self.current_dynamic_texture_id {
+                return (cached_id, Rc::clone(cached));
+            }
+        }
+        self.flush_queue();
+        let rc: Rc<[Option<SavedTexture>]> = self.dump_dynamic_textures().into();
+        self.cached_dynamic_textures = Some((self.current_dynamic_texture_id, Rc::clone(&rc)));
+        (self.current_dynamic_texture_id, rc)
+    }
+
     fn upload_dynamic_textures(&mut self, textures: &[Option<SavedTexture>]) {
+        self.flush_queue();
+        if textures.is_empty() && self.texture_ids.len() <= self.stock_atlas_count as usize {
+            return;
+        }
         unsafe {
+            while self.gl.GetError() != 0 {}
+
+            let mut prev_tex2d: GLint = 0;
+            let mut prev_read_fbo: GLint = 0;
+            self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
+            self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
+
             for tex_id in self.texture_ids.iter_mut().skip(self.stock_atlas_count as usize) {
                 if let Some(tex_id) = tex_id.as_ref() {
                     self.gl.DeleteTextures(1, tex_id);
@@ -1638,6 +1799,12 @@ impl RendererTrait for RendererImpl {
             for (i, tex) in textures.iter().enumerate() {
                 let i = i + self.stock_atlas_count as usize;
                 if let Some(tex) = tex.as_ref() {
+                    if tex.width <= 0
+                        || tex.height <= 0
+                        || tex.pixels.len() < (tex.width as usize) * (tex.height as usize) * 4
+                    {
+                        continue;
+                    }
                     let mut tex_id = 0;
                     self.gl.GenTextures(1, &mut tex_id);
                     self.gl.BindTexture(gl::TEXTURE_2D, tex_id);
@@ -1673,33 +1840,52 @@ impl RendererTrait for RendererImpl {
                     self.fbo_ids[i] = Some(fbo_id);
 
                     if let Some(zbuf) = tex.zbuf.as_ref() {
-                        let mut zbuf_id = 0;
-                        self.gl.GenTextures(1, &mut zbuf_id);
-                        self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
-                        self.gl.TexImage2D(
-                            gl::TEXTURE_2D,
-                            0,
-                            self.zbuf_format,
-                            tex.width,
-                            tex.height,
-                            0,
-                            gl::DEPTH_COMPONENT,
-                            gl::FLOAT,
-                            zbuf.as_ptr().cast(),
-                        );
-                        self.zbuf_ids[i] = Some(zbuf_id);
-                        self.gl.FramebufferTexture2D(
-                            gl::READ_FRAMEBUFFER,
-                            gl::DEPTH_ATTACHMENT,
-                            gl::TEXTURE_2D,
-                            zbuf_id,
-                            0,
-                        );
+                        if zbuf.len() >= (tex.width as usize) * (tex.height as usize) {
+                            let mut zbuf_id = 0;
+                            self.gl.GenTextures(1, &mut zbuf_id);
+                            self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
+                            self.gl.TexImage2D(
+                                gl::TEXTURE_2D,
+                                0,
+                                self.zbuf_format,
+                                tex.width,
+                                tex.height,
+                                0,
+                                gl::DEPTH_COMPONENT,
+                                gl::FLOAT,
+                                zbuf.as_ptr().cast(),
+                            );
+                            self.zbuf_ids[i] = Some(zbuf_id);
+                            self.gl.FramebufferTexture2D(
+                                gl::READ_FRAMEBUFFER,
+                                gl::DEPTH_ATTACHMENT,
+                                gl::TEXTURE_2D,
+                                zbuf_id,
+                                0,
+                            );
+                        }
                     }
                 }
             }
-            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
-            assert_eq!(self.gl.GetError(), 0);
+            self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as GLuint);
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as GLuint);
+            self.current_atlas = u32::MAX;
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+        self.mark_dynamic_textures_dirty();
+    }
+
+    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]) {
+        if tex_id != 0
+            && self.current_dynamic_texture_id == tex_id
+            && self.texture_ids.len() == self.stock_atlas_count as usize + textures.len()
+        {
+            return;
+        }
+        self.upload_dynamic_textures(textures);
+        if tex_id != 0 {
+            self.current_dynamic_texture_id = tex_id;
+            self.cached_dynamic_textures = None;
         }
     }
 
@@ -1996,7 +2182,7 @@ impl RendererTrait for RendererImpl {
 
     fn reset_primitive_2d(&mut self, ptype: PrimitiveType, atlas_ref: Option<AtlasRef>) {
         let ar = atlas_ref.and_then(|ar| self.get_rect(ar).copied());
-        self.primitive_2d = PrimitiveBuilder::new(
+        self.primitive_2d.reset(
             ar.unwrap_or(self.white_pixel),
             ptype,
             ar.is_some(),
@@ -2018,6 +2204,42 @@ impl RendererTrait for RendererImpl {
         self.vertex_queue.extend_from_slice(self.primitive_2d.get_vertices());
     }
 
+    fn draw_imgui_triangles(
+        &mut self,
+        atlas_ref: Option<AtlasRef>,
+        vertices: &[imgui::DrawVert],
+        indices: &[imgui::DrawIdx],
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        let ar = atlas_ref.and_then(|a| self.get_rect(a).copied());
+        let rect = ar.unwrap_or(self.white_pixel);
+        let textured = ar.is_some();
+        let atlas_xywh: [f32; 4] = rect.into();
+        let z = self.depth;
+        let normal = [0.0f32; 3];
+        self.setup_queue(rect.atlas_id, PrimitiveShape::Triangle);
+        self.vertex_queue.reserve(indices.len());
+        for &idx in indices {
+            let Some(&v) = vertices.get(usize::from(idx)) else {
+                continue;
+            };
+            self.vertex_queue.push(Vertex {
+                pos: [v.pos[0] - 0.5, v.pos[1] - 0.5, z],
+                tex_coord: if textured { v.uv } else { [f32::NAN; 2] },
+                blend: [
+                    f32::from(v.col[0]) / 255.0,
+                    f32::from(v.col[1]) / 255.0,
+                    f32::from(v.col[2]) / 255.0,
+                    f32::from(v.col[3]) / 255.0,
+                ],
+                atlas_xywh,
+                normal,
+            });
+        }
+    }
+
     fn get_primitive_2d(&self) -> PrimitiveBuilder {
         self.primitive_2d.clone()
     }
@@ -2028,7 +2250,7 @@ impl RendererTrait for RendererImpl {
 
     fn reset_primitive_3d(&mut self, ptype: PrimitiveType, atlas_ref: Option<AtlasRef>) {
         let ar = atlas_ref.and_then(|ar| self.get_rect(ar).copied());
-        self.primitive_3d = PrimitiveBuilder::new(
+        self.primitive_3d.reset(
             ar.unwrap_or(self.white_pixel),
             ptype,
             ar.is_some(),
@@ -2229,7 +2451,7 @@ impl RendererTrait for RendererImpl {
         let mut fb_current = 0;
         unsafe {
             self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_current);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
         if fb_current == self.framebuffer.fbo as _ {
             // Set viewport (gl::Viewport, gl::Scissor)
@@ -2237,7 +2459,7 @@ impl RendererTrait for RendererImpl {
                 unsafe {
                     self.gl.Viewport(port_x, port_y, port_w, port_h);
                     self.gl.Scissor(port_x, port_y, port_w, port_h);
-                    assert_eq!(self.gl.GetError(), 0);
+                    debug_assert_eq!(self.gl.GetError(), 0);
                 }
             }
         }
@@ -2249,28 +2471,46 @@ impl RendererTrait for RendererImpl {
     }
 
     fn clear_view(&mut self, colour: Colour, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.flush_queue();
         unsafe {
             self.gl.ClearColor(colour.r as f32, colour.g as f32, colour.b as f32, alpha as f32);
             self.gl.Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+        if self.in_surface_target {
+            self.mark_dynamic_textures_dirty();
         }
     }
 
     fn clear_view_no_zbuf(&mut self, colour: Colour, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.flush_queue();
         unsafe {
             self.gl.ClearColor(colour.r as f32, colour.g as f32, colour.b as f32, alpha as f32);
             self.gl.Clear(gl::COLOR_BUFFER_BIT);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+        if self.in_surface_target {
+            self.mark_dynamic_textures_dirty();
         }
     }
 
     fn clear_zbuf(&mut self) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         if self.using_3d {
             self.flush_queue();
             unsafe {
                 self.gl.Clear(gl::DEPTH_BUFFER_BIT);
+            }
+            if self.in_surface_target {
+                self.mark_dynamic_textures_dirty();
             }
         }
     }
@@ -2441,11 +2681,8 @@ impl RendererTrait for RendererImpl {
             // Finish drawing frame
             self.flush_queue();
 
-            // Get framebuffer size
-            let (mut fb_width, mut fb_height) = (0, 0);
-            self.gl.BindTexture(gl::TEXTURE_2D, self.framebuffer.texture);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut fb_width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut fb_height);
+            // Get cached framebuffer size
+            let (fb_width, fb_height) = (self.framebuffer.width as i32, self.framebuffer.height as i32);
 
             // yeah i know but they need to be converted anyway
             let (window_width, window_height) = (window_width as i32, window_height as i32);
@@ -2483,15 +2720,15 @@ impl RendererTrait for RendererImpl {
             // Remember old framebuffer so we can rebind it after we're done
             let mut fb_old = 0;
             self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_old);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             // Draw framebuffer to screen
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, 0);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             self.clear_view((0.0, 0.0, 0.0).into(), 1.0); // to avoid weird strobe lights (???)
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             self.gl.BlitFramebuffer(
                 0,
                 fb_height,
@@ -2504,13 +2741,13 @@ impl RendererTrait for RendererImpl {
                 gl::COLOR_BUFFER_BIT,
                 if self.next_render_state.interpolate_pixels.into() { gl::LINEAR } else { gl::NEAREST },
             );
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fb_old as u32);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             self.gl.Enable(gl::SCISSOR_TEST);
 
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             // Present buffer
             // Note: Game Maker always presents the backbuffer, even when the target is a surface.
@@ -2536,18 +2773,13 @@ impl RendererTrait for RendererImpl {
         self.flush_queue();
 
         unsafe {
-            // Get framebuffer size
-            let (mut fb_width, mut fb_height) = (0, 0);
-            self.gl.BindTexture(gl::TEXTURE_2D, framebuffer.texture);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut fb_width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut fb_height);
-
+            let (fb_width, fb_height) = (framebuffer.width as i32, framebuffer.height as i32);
             let (width, height) = (w as i32, h as i32);
 
             // Remember old framebuffer so we can rebind it after we're done
             let mut fb_old = 0;
             self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_old);
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
 
             // Draw framebuffer to screen
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer.fbo);
@@ -2566,22 +2798,110 @@ impl RendererTrait for RendererImpl {
             );
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fb_old as u32);
 
-            assert_eq!(self.gl.GetError(), 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+    }
+
+    fn draw_stored_region(
+        &mut self,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        if dst_w == 0 || dst_h == 0 || src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        let framebuffer = match self.stored_framebuffer {
+            Some(f) => f,
+            None => return,
+        };
+
+        let (fb_width, fb_height) = (framebuffer.width as i32, framebuffer.height as i32);
+        if fb_width <= 0 || fb_height <= 0 {
+            return;
+        }
+
+        let mut sx0 = src_x;
+        let mut sy0 = src_y;
+        let mut sx1 = src_x + src_w;
+        let mut sy1 = src_y + src_h;
+        if sx0 >= fb_width || sy0 >= fb_height || sx1 <= 0 || sy1 <= 0 {
+            return;
+        }
+
+        let mut dx0 = f64::from(dst_x);
+        let mut dy0 = f64::from(dst_y);
+        let mut dx1 = f64::from(dst_x + dst_w as i32);
+        let mut dy1 = f64::from(dst_y + dst_h as i32);
+        let scale_x = (dx1 - dx0) / f64::from(src_w);
+        let scale_y = (dy1 - dy0) / f64::from(src_h);
+
+        if sx0 < 0 {
+            dx0 += f64::from(-sx0) * scale_x;
+            sx0 = 0;
+        }
+        if sx1 > fb_width {
+            dx1 -= f64::from(sx1 - fb_width) * scale_x;
+            sx1 = fb_width;
+        }
+        if sy0 < 0 {
+            dy0 += f64::from(-sy0) * scale_y;
+            sy0 = 0;
+        }
+        if sy1 > fb_height {
+            dy1 -= f64::from(sy1 - fb_height) * scale_y;
+            sy1 = fb_height;
+        }
+
+        let rdx0 = dx0.round() as i32;
+        let rdy0 = dy0.round() as i32;
+        let rdx1 = dx1.round() as i32;
+        let rdy1 = dy1.round() as i32;
+        if sx0 >= sx1 || sy0 >= sy1 || rdx0 >= rdx1 || rdy0 >= rdy1 {
+            return;
+        }
+
+        self.flush_queue();
+
+        unsafe {
+            let scissor_was_enabled = self.gl.IsEnabled(gl::SCISSOR_TEST) != 0;
+            if scissor_was_enabled {
+                self.gl.Disable(gl::SCISSOR_TEST);
+            }
+            let mut fb_old = 0;
+            self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_old);
+
+            self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer.fbo);
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, framebuffer.fbo);
+            self.gl.BlitFramebuffer(
+                sx0,
+                sy0,
+                sx1,
+                sy1,
+                rdx0,
+                rdy0,
+                rdx1,
+                rdy1,
+                gl::COLOR_BUFFER_BIT,
+                gl::NEAREST,
+            );
+            self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fb_old as u32);
+            if scissor_was_enabled {
+                self.gl.Enable(gl::SCISSOR_TEST);
+            }
+
+            debug_assert_eq!(self.gl.GetError(), 0);
         }
     }
 
     fn stored_size(&self) -> (u32, u32) {
         let framebuffer = self.stored_framebuffer.unwrap_or(self.framebuffer);
-        unsafe {
-            let (mut width, mut height) = (0, 0);
-            self.gl.BindTexture(gl::TEXTURE_2D, framebuffer.texture);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut width);
-            self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut height);
-            (
-                u32::try_from(width).expect("Negative width reported by OpenGL"),
-                u32::try_from(height).expect("Negative height reported by OpenGL"),
-            )
-        }
+        (framebuffer.width, framebuffer.height)
     }
 
     fn finish(&mut self, window_width: u32, window_height: u32, clear_colour: Colour) {
@@ -2590,5 +2910,18 @@ impl RendererTrait for RendererImpl {
 
         // Start next frame
         self.setup_frame(clear_colour)
+    }
+
+    fn set_suppress_draws(&mut self, suppress: bool) -> bool {
+        let prev = self.suppress_draws;
+        if prev != suppress {
+            self.flush_queue();
+            self.suppress_draws = suppress;
+        }
+        prev
+    }
+
+    fn suppress_draws(&self) -> bool {
+        self.suppress_draws
     }
 }

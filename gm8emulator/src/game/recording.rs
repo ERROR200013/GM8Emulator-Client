@@ -14,10 +14,12 @@ pub mod replay_player;
 pub mod replay_settings;
 mod savestate_window;
 mod set_mouse_dialog;
+pub mod tas_assist;
 mod window;
 
 use crate::{
     client_settings::{tr, ClientSettings, ClientSettingsUiState, Language, VisualColors},
+    discord_rpc::{self, ActivityMode, ActivitySnapshot, DiscordRpcClient},
     game::{
         recording::{
             instance_report::InstanceReport,
@@ -25,17 +27,20 @@ use crate::{
             menu_bar::MenuBarAction,
             overlay::{find_primary_player_position_cfg, ColliderMeshCache, ObjectClassifier, TrajectoryPoint},
             record_settings::{RecordFrameHistory, RecordSettings, RecordSettingsWindow},
-            replay_player::{step_replay_frame, ReplayPlayerState, ReplayUiAction},
+            replay_player::{
+                end_replay_batch, prepare_replay_draw_frame, step_replay_frame, step_replay_frame_in_batch,
+                ReplayPlayerState, ReplayUiAction,
+            },
             replay_settings::{ReplaySettings, ReplaySettingsWindow},
             window::{EmulatorContext, FrameStepperRequest, Openable, Window},
         },
         replay::{self, Replay},
-        savestate::{self, SaveState},
+        savestate::{self, SaveState, SimSnapshot},
         Game, GameClock, SceneChange, ScreenVisualFilter,
     },
     imgui_utils::*,
     input,
-    render::{atlas::AtlasRef, PrimitiveType, RendererState},
+    render::{atlas::AtlasRef, RendererState},
     types::Colour,
     win_dialogs,
 };
@@ -45,7 +50,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    rc::Rc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub fn create_tas_safety_backup(
@@ -100,7 +106,13 @@ struct RecordSnapshot {
 }
 
 use super::replay::FrameRng;
-const CLEAR_COLOUR_GOOD: Colour = Colour::new(0.0196, 0.1059, 0.06275);
+
+struct RecordTrajectoryScanner {
+    next_frame: usize,
+    target_end: usize,
+    replay_hash: u64,
+    snapshot: Rc<SimSnapshot>,
+}
 
 // How long the grid takes to switch between colors, in miliseconds.
 const GRID_CHANGE_TIME: u32 = 500;
@@ -227,6 +239,9 @@ struct UIState<'g> {
     object_classifier: ObjectClassifier,
     mesh_cache: ColliderMeshCache,
     record_trajectory: Vec<Option<TrajectoryPoint>>,
+    record_trajectory_version: u64,
+    record_trajectory_scanner: Option<RecordTrajectoryScanner>,
+    record_trajectory_scan_failed_hash: Option<u64>,
     armed_special: [bool; 256],
     armed_mouse_special: [bool; 3],
     client_settings: ClientSettings,
@@ -236,8 +251,19 @@ struct UIState<'g> {
     record_settings: RecordSettings,
     record_settings_window: RecordSettingsWindow,
     record_history: RecordFrameHistory,
+    tas_assist: tas_assist::TasAssistState,
+    savestate_meta: savestate_window::SaveStateMetaStore,
     frame_stepper_req: FrameStepperRequest,
+    stepped_this_frame: bool,
+    window_focused: bool,
+    window_minimized: bool,
+    last_mouse_pos: Option<[f32; 2]>,
     exit_action: Option<SessionExit>,
+    discord_rpc: Option<&'g DiscordRpcClient>,
+    rpc_mode_start_unix: i64,
+    rpc_last_mode: WorkspaceTab,
+    rpc_last_sync: Instant,
+    rpc_dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -576,6 +602,36 @@ impl KeyState {
             Self::Neutral | Self::Held => (),
         }
     }
+
+    pub fn push_mouse_inputs(&self, button: i8, inputs: &mut Vec<replay::Input>) {
+        match self {
+            Self::NeutralWillPress => {
+                inputs.push(replay::Input::MousePress(button));
+            },
+            Self::NeutralWillDouble | Self::NeutralDoubleEveryFrame => {
+                inputs.push(replay::Input::MousePress(button));
+                inputs.push(replay::Input::MouseRelease(button));
+            },
+            Self::NeutralWillTriple => {
+                inputs.push(replay::Input::MousePress(button));
+                inputs.push(replay::Input::MouseRelease(button));
+                inputs.push(replay::Input::MousePress(button));
+            },
+            Self::HeldWillRelease | Self::NeutralWillCactus => {
+                inputs.push(replay::Input::MouseRelease(button));
+            },
+            Self::HeldWillDouble | Self::HeldDoubleEveryFrame => {
+                inputs.push(replay::Input::MouseRelease(button));
+                inputs.push(replay::Input::MousePress(button));
+            },
+            Self::HeldWillTriple => {
+                inputs.push(replay::Input::MouseRelease(button));
+                inputs.push(replay::Input::MousePress(button));
+                inputs.push(replay::Input::MouseRelease(button));
+            },
+            Self::Neutral | Self::Held => (),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -680,6 +736,7 @@ impl Game {
             &exe_dir,
             None,
             None,
+            None,
         );
     }
 
@@ -694,6 +751,7 @@ impl Game {
         exe_dir: &Path,
         fast_forward_to: Option<usize>,
         output_bin: Option<&PathBuf>,
+        discord_rpc: Option<&DiscordRpcClient>,
     ) -> SessionExit {
         if persist_record_project {
             let _ = std::fs::create_dir_all(&project_path);
@@ -741,7 +799,7 @@ impl Game {
         context.set_clipboard_backend(EmuClipboardProvider);
         context.set_ini_filename(ini_filename);
         setup_imgui_font(&mut context, false);
-        client_settings.active_palette().apply_to_imgui(context.style_mut());
+        client_settings.apply_to_imgui(context.style_mut());
 
         let io = context.io_mut();
         io.backend_flags.insert(imgui::BackendFlags::RENDERER_HAS_VTX_OFFSET);
@@ -1035,6 +1093,8 @@ impl Game {
         let mut record_history = RecordFrameHistory::new();
         let mut object_classifier = ObjectClassifier::new();
         let mesh_cache = ColliderMeshCache::new();
+        let mut savestate_meta =
+            savestate_window::SaveStateMetaStore::load_or_default(&project_path, 16, persist_record_project);
         self.render_filter = if initial_tab == WorkspaceTab::Record {
             record_settings.to_visual_filter()
         } else {
@@ -1197,7 +1257,17 @@ impl Game {
         }
 
         if record_initialized && startup_successful && game_running {
-            record_history.seed(config.current_frame, savestate.clone());
+            let p_hash = replay.prefix_hash(config.current_frame);
+            let sim_snap = Rc::new(SimSnapshot::capture(self, renderer_state.clone()));
+            record_history.seed_full(config.current_frame, p_hash, savestate.clone(), sim_snap);
+            if save_paths[config.quicksave_slot].exists() {
+                savestate_meta.populate_from_existing_file(
+                    config.quicksave_slot,
+                    &savestate,
+                    self,
+                    &save_paths[config.quicksave_slot],
+                );
+            }
         }
 
         let (grid_good, clear_good, grid_bad, clear_bad) = client_settings.active_palette().studio_grid_colours();
@@ -1254,6 +1324,9 @@ impl Game {
             object_classifier,
             mesh_cache,
             record_trajectory,
+            record_trajectory_version: 1,
+            record_trajectory_scanner: None,
+            record_trajectory_scan_failed_hash: None,
             armed_special: [false; 256],
             armed_mouse_special: [false; 3],
             client_settings,
@@ -1263,21 +1336,166 @@ impl Game {
             record_settings,
             record_settings_window,
             record_history,
+            tas_assist: tas_assist::TasAssistState::new(),
+            savestate_meta,
             frame_stepper_req: FrameStepperRequest::None,
+            stepped_this_frame: false,
+            window_focused: true,
+            window_minimized: false,
+            last_mouse_pos: None,
             exit_action: None,
+            discord_rpc,
+            rpc_mode_start_unix: discord_rpc::current_unix_secs(),
+            rpc_last_mode: initial_tab,
+            rpc_last_sync: Instant::now(),
+            rpc_dirty: false,
         }
         .run(&mut context)
     }
 }
 
 impl UIState<'_> {
+    fn sync_discord_rpc(&mut self, mut force: bool) {
+        let Some(rpc) = self.discord_rpc else {
+            return;
+        };
+        if self.active_tab != self.rpc_last_mode {
+            self.rpc_last_mode = self.active_tab;
+            self.rpc_mode_start_unix = discord_rpc::current_unix_secs();
+            force = true;
+        }
+        let interval = Duration::from_secs(u64::from(
+            self.client_settings.discord_rpc.update_interval_secs.clamp(1, 15),
+        ));
+        if !force && !self.rpc_dirty && self.rpc_last_sync.elapsed() < interval {
+            return;
+        }
+
+        let game_title = self
+            .game
+            .game_exe_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.game.get_window_title().into_owned());
+        let project_title = if self.persist_record_project {
+            self.project_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| game_title.clone())
+        } else {
+            game_title.clone()
+        };
+        let room_name = savestate_window::SaveStateMetaStore::resolve_room_name(self.game, self.game.room.id);
+        let fps = self.game.room.speed.max(1);
+
+        let snap = match self.active_tab {
+            WorkspaceTab::Record => {
+                let slot_num = self.config.quicksave_slot + 1;
+                let slot_title = self
+                    .savestate_meta
+                    .slot(self.config.quicksave_slot)
+                    .map(|m| m.title.trim())
+                    .unwrap_or("");
+                let save_label = if !slot_title.is_empty() {
+                    format!("Save #{} - {}", slot_num, slot_title)
+                } else {
+                    format!("Save #{}", slot_num)
+                };
+                let save_title = if !slot_title.is_empty() {
+                    slot_title.to_owned()
+                } else {
+                    format!("#{}", slot_num)
+                };
+                let current_frame = self.config.current_frame;
+                let total_frames = self.replay.frame_count().max(current_frame);
+                let percent_text = if total_frames > 0 {
+                    format!(
+                        "{}%",
+                        ((current_frame as f64 / total_frames as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u32
+                    )
+                } else {
+                    "0%".to_owned()
+                };
+                ActivitySnapshot {
+                    mode: ActivityMode::TasEditor,
+                    project_title: project_title.clone(),
+                    title: project_title,
+                    game_title,
+                    time_text: discord_rpc::format_frame_timecode(current_frame, fps),
+                    save_label,
+                    save_title,
+                    current_frame,
+                    total_frames,
+                    room_name,
+                    percent_text,
+                    start_unix_secs: self.rpc_mode_start_unix,
+                }
+            },
+            WorkspaceTab::Replay => {
+                let current_frame = self.replay_player.current_frame;
+                let total_frames = self.replay_player.active_replay.frame_count();
+                let title = if !self.replay_player.source_name.trim().is_empty() {
+                    self.replay_player.source_name.trim().to_owned()
+                } else {
+                    project_title.clone()
+                };
+                let time_text = if total_frames > 0 {
+                    format!(
+                        "{} / {}",
+                        discord_rpc::format_frame_timecode(current_frame, fps),
+                        discord_rpc::format_frame_timecode(total_frames, fps)
+                    )
+                } else {
+                    discord_rpc::format_frame_timecode(current_frame, fps)
+                };
+                let percent_text = if total_frames > 0 {
+                    format!(
+                        "{}%",
+                        ((current_frame as f64 / total_frames as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u32
+                    )
+                } else {
+                    "0%".to_owned()
+                };
+                ActivitySnapshot {
+                    mode: ActivityMode::WatchingReplay,
+                    project_title,
+                    title,
+                    game_title,
+                    time_text,
+                    save_label: String::new(),
+                    save_title: String::new(),
+                    current_frame,
+                    total_frames,
+                    room_name,
+                    percent_text,
+                    start_unix_secs: self.rpc_mode_start_unix,
+                }
+            },
+        };
+
+        rpc.update(&self.client_settings.discord_rpc, &snap, force || self.rpc_dirty);
+        self.rpc_dirty = false;
+        self.rpc_last_sync = Instant::now();
+    }
+
     fn run(mut self, context: &mut imgui::Context) -> SessionExit {
+        self.sync_discord_rpc(true);
         'gui: loop {
             let time_start = Instant::now();
+            self.stepped_this_frame = false;
+            self.sync_discord_rpc(false);
 
             if self.theme_dirty {
                 let palette = self.client_settings.active_palette();
-                palette.apply_to_imgui(context.style_mut());
+                self.client_settings.apply_to_imgui(context.style_mut());
                 let (g_good, c_good, g_bad, c_bad) = palette.studio_grid_colours();
                 if self.clean_state {
                     self.grid_colour = g_good;
@@ -1298,6 +1516,30 @@ impl UIState<'_> {
             // poll window events
             if !self.poll_window_events(io) {
                 break 'gui;
+            }
+
+            let is_busy_now = |state: &Self| {
+                (state.active_tab == WorkspaceTab::Replay
+                    && (state.replay_player.playing
+                        || (state.replay_settings.show_trajectory && state.replay_player.is_scanning())))
+                    || (state.active_tab == WorkspaceTab::Record
+                        && (state.stepped_this_frame
+                            || state.run_until_frame.is_some()
+                            || state.tas_assist.is_stepping_active()
+                            || state.tas_assist.needs_preview_refresh(&state.record_settings, state.game_running)
+                            || (state.record_settings.show_trajectory_in_record
+                                && state.record_trajectory_scanner.is_some())
+                            || state.windows.iter().any(|(w, _)| w.is_actively_animating())))
+                    || state.clean_state_instant.is_some()
+            };
+            let busy = is_busy_now(&self);
+
+            let (pause_render, min_sleep) =
+                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy, 66);
+            if pause_render {
+                crate::gml::datetime::sleep_relaxed(min_sleep);
+                context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1.0 / 1000.0, 0.1);
+                continue 'gui;
             }
 
             // present imgui
@@ -1329,7 +1571,16 @@ impl UIState<'_> {
             self.update_grid_colour();
             self.render_ui_frame(context);
 
-            context.io_mut().delta_time = time_start.elapsed().as_micros() as f32 / 1000000.0;
+            let busy_after = is_busy_now(&self);
+            let (_, target_dur) =
+                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy_after, 66);
+            let elapsed = time_start.elapsed();
+            if elapsed < target_dur {
+                crate::gml::datetime::sleep_relaxed(target_dur - elapsed);
+            }
+
+            context.io_mut().delta_time =
+                (time_start.elapsed().as_micros() as f32 / 1_000_000.0).clamp(1.0 / 1000.0, 0.1);
         }
 
         self.save_config();
@@ -1346,6 +1597,8 @@ impl UIState<'_> {
         }
         self.armed_special.fill(false);
         self.armed_mouse_special.fill(false);
+        self.tas_assist.cancel_active_stepping();
+        self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
         match target {
             WorkspaceTab::Replay => {
@@ -1498,7 +1751,12 @@ impl UIState<'_> {
                         true,
                     );
                     self.record_history.clear();
-                    self.record_history.seed(0, self.cached_savestate.clone());
+                    let p_hash = self.replay.prefix_hash(0);
+                    let sim_snap = Rc::new(SimSnapshot::capture(self.game, self.game_renderer_state.clone()));
+                    self.record_history
+                        .seed_full(0, p_hash, self.cached_savestate.clone(), sim_snap);
+                    self.record_trajectory_scanner = None;
+                    self.record_trajectory_scan_failed_hash = None;
                     if let Some((room_id, x, y)) = find_primary_player_position_cfg(
                         self.game,
                         &mut self.object_classifier,
@@ -1516,6 +1774,7 @@ impl UIState<'_> {
                             y,
                             is_action_frame: false,
                         });
+                        self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
                     }
                     self.startup_successful = init_res.is_ok();
                     self.game_running = init_res.is_ok();
@@ -1545,6 +1804,8 @@ impl UIState<'_> {
         self.game.audio.set_output_enabled(false);
         self.armed_special.fill(false);
         self.armed_mouse_special.fill(false);
+        self.tas_assist.cancel_active_stepping();
+        self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
         self.game.render_filter = self.record_settings.to_visual_filter();
 
@@ -1584,6 +1845,9 @@ impl UIState<'_> {
         self.replay_resume_state = None;
         self.record_trajectory = self.replay_player.trajectory.clone();
         self.record_trajectory.truncate(self.config.current_frame + 1);
+        self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+        self.record_trajectory_scanner = None;
+        self.record_trajectory_scan_failed_hash = None;
         let _ = self.replay.to_file(&self.project_path.join("backup.gmtas"));
 
         self.game.renderer.resize_framebuffer(
@@ -1597,10 +1861,16 @@ impl UIState<'_> {
         save_rep.truncate_frames(self.config.current_frame);
         let st = SaveState::from(self.game, save_rep, self.game_renderer_state.clone(), true);
         if let Some(slot_path) = self.save_paths.get(self.config.quicksave_slot) {
-            let _ = st.save_to_file(slot_path, &mut self.lz4_buffer);
+            if st.save_to_file(slot_path, &mut self.lz4_buffer).is_ok() {
+                self.savestate_meta
+                    .record_saved_state(self.config.quicksave_slot, &st, self.game);
+            }
         }
         self.record_history.clear();
-        self.record_history.seed(self.config.current_frame, st.clone());
+        let p_hash = self.replay.prefix_hash(self.config.current_frame);
+        let sim_snap = Rc::new(SimSnapshot::capture(self.game, self.game_renderer_state.clone()));
+        self.record_history
+            .seed_full(self.config.current_frame, p_hash, st.clone(), sim_snap);
         self.cached_savestate = st;
 
         self.instance_reports = self
@@ -1904,32 +2174,44 @@ impl UIState<'_> {
     }
 
     fn render_ui_frame(&mut self, context: &mut imgui::Context) {
-        // draw imgui
-        let start_xy = f64::from(self.grid_start.elapsed().as_millis().rem_euclid(2048) as i16) / -32.0;
-        self.game.renderer.draw_sprite_tiled(
-            self.grid_ref,
-            start_xy,
-            start_xy,
-            1.0,
-            1.0,
-            self.grid_colour.as_decimal() as _,
-            0.5,
-            Some(self.config.ui_width.into()),
-            Some(self.config.ui_height.into()),
-        );
+        let ui_w = u32::from(self.config.ui_width.max(1));
+        let ui_h = u32::from(self.config.ui_height.max(1));
+        self.game.renderer.set_suppress_draws(false);
+        self.game.renderer.reset_target();
+        self.game.renderer.resize_framebuffer(ui_w, ui_h, false);
+        self.game.renderer.set_state(&self.ui_renderer_state);
+        self.game.renderer.set_view(0, 0, ui_w as i32, ui_h as i32, 0.0, 0, 0, ui_w as i32, ui_h as i32);
+        self.game.renderer.clear_view(self.grid_colour_background, 1.0);
+
+        if !self.client_settings.low_end_mode {
+            let grid_ms = if self.client_settings.power_saving_idle && (!self.window_focused || self.window_minimized) {
+                0i16
+            } else {
+                self.grid_start.elapsed().as_millis().rem_euclid(2048) as i16
+            };
+            let start_xy = f64::from(grid_ms) / -32.0;
+            self.game.renderer.draw_sprite_tiled(
+                self.grid_ref,
+                start_xy,
+                start_xy,
+                1.0,
+                1.0,
+                self.grid_colour.as_decimal() as _,
+                0.5,
+                Some(self.config.ui_width.into()),
+                Some(self.config.ui_height.into()),
+            );
+        }
 
         let draw_data = context.render();
+        let fb_w = i32::from(self.config.ui_width.max(1));
+        let fb_h = i32::from(self.config.ui_height.max(1));
         for draw_list in draw_data.draw_lists() {
-            //let draw_list: &DrawList = draw_list;
             let vertex_buffer = draw_list.vtx_buffer();
             let index_buffer = draw_list.idx_buffer();
             for cmd in draw_list.commands() {
                 match cmd {
                     DrawCmd::Elements { count, cmd_params } => {
-                        // TODO: don't use the primitive builder for this, it allocates a lot and
-                        // also doesn't do instanced drawing I think?
-                        let fb_w = i32::from(self.config.ui_width.max(1));
-                        let fb_h = i32::from(self.config.ui_height.max(1));
                         let clip_x0 = (cmd_params.clip_rect[0].floor() as i32).clamp(0, fb_w);
                         let clip_y0 = (cmd_params.clip_rect[1].floor() as i32).clamp(0, fb_h);
                         let clip_x1 = (cmd_params.clip_rect[2].ceil() as i32).clamp(0, fb_w);
@@ -1939,37 +2221,19 @@ impl UIState<'_> {
                         if clip_w <= 0 || clip_h <= 0 {
                             continue;
                         }
-
-                        self.game.renderer.reset_primitive_2d(
-                            PrimitiveType::TriList,
-                            if cmd_params.texture_id.id() == 0 {
-                                None
-                            } else {
-                                Some(AtlasRef(cmd_params.texture_id.id() as i32))
-                            },
-                        );
-
-                        for i in 0..count {
-                            let Some(&idx) = index_buffer.get(cmd_params.idx_offset + i) else {
-                                continue;
-                            };
-                            let Some(&vert) = vertex_buffer.get(cmd_params.vtx_offset + usize::from(idx)) else {
-                                continue;
-                            };
-                            self.game.renderer.vertex_2d(
-                                f64::from(vert.pos[0]) - 0.5,
-                                f64::from(vert.pos[1]) - 0.5,
-                                vert.uv[0].into(),
-                                vert.uv[1].into(),
-                                i32::from(vert.col[0]) | (i32::from(vert.col[1]) << 8) | (i32::from(vert.col[2]) << 16),
-                                f64::from(vert.col[3]) / 255.0,
-                            );
-                        }
-
+                        let tex = if cmd_params.texture_id.id() == 0 {
+                            None
+                        } else {
+                            Some(AtlasRef(cmd_params.texture_id.id() as i32))
+                        };
+                        let vtx_slice = vertex_buffer.get(cmd_params.vtx_offset..).unwrap_or(&[]);
+                        let idx_slice = index_buffer
+                            .get(cmd_params.idx_offset..cmd_params.idx_offset.saturating_add(count))
+                            .unwrap_or(&[]);
                         self.game
                             .renderer
                             .set_view(clip_x0, clip_y0, clip_w, clip_h, 0.0, clip_x0, clip_y0, clip_w, clip_h);
-                        self.game.renderer.draw_primitive_2d();
+                        self.game.renderer.draw_imgui_triangles(tex, vtx_slice, idx_slice);
                     },
                     DrawCmd::RawCallback { callback, raw_cmd } => {
                         unsafe { callback(draw_list.raw(), raw_cmd) };
@@ -1995,6 +2259,21 @@ impl UIState<'_> {
                 ev @ Event::KeyboardDown(key) | ev @ Event::KeyboardUp(key) => {
                     let state = matches!(ev, Event::KeyboardDown(_));
                     if state {
+                        self.window_minimized = false;
+                        self.window_focused = true;
+                        if !matches!(
+                            key,
+                            Key::LeftShift
+                                | Key::RightShift
+                                | Key::LeftControl
+                                | Key::RightControl
+                                | Key::LeftAlt
+                                | Key::RightAlt
+                                | Key::LeftSuper
+                                | Key::RightSuper
+                        ) {
+                            io.sync_platform_inputs(false);
+                        }
                         // Only cancel mouse selection when pressing down a key
                         if key == Key::Escape {
                             if self.setting_mouse_pos {
@@ -2003,6 +2282,7 @@ impl UIState<'_> {
                             }
                             // Cancel running until a frame when Escape was pressed
                             self.run_until_frame = None;
+                            self.tas_assist.cancel_active_stepping();
                         }
 
                         if !self.config.set_mouse_using_textbox {
@@ -2018,6 +2298,7 @@ impl UIState<'_> {
                         Key::LeftShift | Key::RightShift => io.add_key_event(imgui::Key::ModShift, state),
                         Key::LeftControl | Key::RightControl => io.add_key_event(imgui::Key::ModCtrl, state),
                         Key::LeftAlt | Key::RightAlt => io.add_key_event(imgui::Key::ModAlt, state),
+                        Key::LeftSuper | Key::RightSuper => io.add_key_event(imgui::Key::ModSuper, state),
                         _ => (),
                     }
                 },
@@ -2025,27 +2306,73 @@ impl UIState<'_> {
                     io.add_input_character(chr);
                 },
                 Event::MouseMove((x, y)) => {
-                    io.mouse_pos = [x as f32, y as f32];
+                    let pos = [x as f32, y as f32];
+                    self.last_mouse_pos = Some(pos);
+                    io.add_mouse_pos_event(pos);
                 },
-                ev @ Event::MouseDown(btn) | ev @ Event::MouseUp(btn) => usize::try_from(input::ramen2mb(btn))
-                    .ok()
-                    .and_then(|x| x.checked_sub(1))
-                    .into_iter()
-                    .for_each(|x| io.mouse_down[x] = matches!(ev, Event::MouseDown(_))),
-                Event::ScrollUp => io.add_mouse_wheel_event([0.0, 1.0]),
-                Event::ScrollDown => io.add_mouse_wheel_event([0.0, -1.0]),
+                Event::MouseEnter => {
+                    io.sync_platform_inputs(true);
+                    io.sync_window_cursor_pos(&self.game.window, self.last_mouse_pos);
+                },
+                ev @ Event::MouseDown(btn) | ev @ Event::MouseUp(btn) => {
+                    let down = matches!(ev, Event::MouseDown(_));
+                    if down {
+                        self.window_minimized = false;
+                        io.sync_platform_inputs(false);
+                        if !io.mouse_pos[0].is_finite() || io.mouse_pos[0] < -1.0e30 {
+                            io.sync_window_cursor_pos(&self.game.window, self.last_mouse_pos);
+                        }
+                    }
+                    io.add_mouse_button_event(ramen_mb_to_imgui(btn), down);
+                },
+                Event::ScrollUp => {
+                    io.add_mouse_wheel_event([0.0, 1.0]);
+                },
+                Event::ScrollDown => {
+                    io.add_mouse_wheel_event([0.0, -1.0]);
+                },
                 Event::Resize((width, height)) => {
-                    self.config.ui_width = u16::try_from(width).unwrap_or(u16::MAX);
-                    self.config.ui_height = u16::try_from(height).unwrap_or(u16::MAX);
-                    io.display_size = [f32::from(width), f32::from(height)];
-                    self.game.renderer.resize_framebuffer(width as _, height as _, false);
+                    if width > 0 && height > 0 {
+                        self.window_minimized = false;
+                        self.config.ui_width = u16::try_from(width).unwrap_or(u16::MAX);
+                        self.config.ui_height = u16::try_from(height).unwrap_or(u16::MAX);
+                        io.display_size = [f32::from(width), f32::from(height)];
+                        self.game.renderer.resize_framebuffer(width as _, height as _, false);
+                    }
                     self.clear_context_menu = true;
                 },
-                Event::Focus(false) => {
-                    io.clear_inputs();
-                    self.clear_context_menu = true;
+                Event::Minimise(minimized) => {
+                    self.window_minimized = minimized;
+                    if minimized {
+                        self.window_focused = false;
+                        io.set_focus(false);
+                        self.record_settings_window.cancel_capture();
+                        for (win, _) in &mut self.windows {
+                            win.on_focus_lost();
+                        }
+                        self.clear_context_menu = true;
+                    }
+                },
+                Event::Focus(focused) => {
+                    self.window_focused = focused;
+                    io.set_focus(focused);
+                    if focused {
+                        self.window_minimized = false;
+                        io.sync_platform_inputs(true);
+                        io.sync_window_cursor_pos(&self.game.window, self.last_mouse_pos);
+                    } else {
+                        self.clear_context_menu = true;
+                        self.record_settings_window.cancel_capture();
+                        for (win, _) in &mut self.windows {
+                            win.on_focus_lost();
+                        }
+                        if !self.config.set_mouse_using_textbox {
+                            self.setting_mouse_pos = false;
+                        }
+                    }
                 },
                 Event::Maximise(b) => {
+                    self.window_minimized = false;
                     self.config.ui_maximised = b;
                     self.clear_context_menu = true;
                 },
@@ -2072,8 +2399,16 @@ impl UIState<'_> {
             },
         }
 
-        if self.client_settings_ui.draw_studio_window(frame, &mut self.client_settings) {
+        let cs_events = self.client_settings_ui.draw_studio_window(
+            frame,
+            &mut self.client_settings,
+            self.discord_rpc.map(|r| r.status()),
+        );
+        if cs_events.theme_changed {
             self.theme_dirty = true;
+        }
+        if cs_events.discord_changed {
+            self.rpc_dirty = true;
         }
 
         if self.active_tab == WorkspaceTab::Replay {
@@ -2118,70 +2453,174 @@ impl UIState<'_> {
                 &mut self.object_classifier,
                 &mut self.client_settings,
             );
-            if was_capturing || self.record_settings_window.is_capturing() {
+            if was_capturing || self.record_settings_window.is_capturing() || frame.io().want_text_input {
                 self.keybindings.disable_bindings();
-            } else if !frame.io().want_text_input {
+            } else {
                 self.apply_simultaneous_special_functions(frame);
+                if self.keybindings.keybind_pressed(Binding::ToggleTasAssist, frame) {
+                    self.record_settings.tas_assist_open = !self.record_settings.tas_assist_open;
+                    self.record_settings.save();
+                }
+                if self.keybindings.keybind_pressed(Binding::ToggleFuturePreview, frame) {
+                    self.record_settings.show_future_preview = !self.record_settings.show_future_preview;
+                    self.record_settings.save();
+                }
+                if self.keybindings.keybind_pressed(Binding::ToggleBulletPrediction, frame) {
+                    self.record_settings.show_bullet_prediction = !self.record_settings.show_bullet_prediction;
+                    self.record_settings.save();
+                }
+                if self.keybindings.keybind_pressed(Binding::ToggleMagnifier, frame) {
+                    self.record_settings.magnifier_enabled = !self.record_settings.magnifier_enabled;
+                    self.record_settings.save();
+                }
             }
             if visual_filter_changed {
                 self.game.render_filter = self.record_settings.to_visual_filter();
                 self.refresh_record_frame_visuals();
             }
 
-            let mut context = EmulatorContext {
-                game: self.game,
-                frame,
-                game_running: &mut self.game_running,
-                setting_mouse_pos: &mut self.setting_mouse_pos,
-                new_mouse_pos: &mut self.new_mouse_pos,
-                new_rand: &mut self.new_rand,
-                err_string: &mut self.err_string,
-                replay: &mut self.replay,
-                config: &mut self.config,
+            macro_rules! make_context {
+                () => {
+                    EmulatorContext {
+                        game: self.game,
+                        frame,
+                        game_running: &mut self.game_running,
+                        setting_mouse_pos: &mut self.setting_mouse_pos,
+                        new_mouse_pos: &mut self.new_mouse_pos,
+                        new_rand: &mut self.new_rand,
+                        err_string: &mut self.err_string,
+                        replay: &mut self.replay,
+                        config: &mut self.config,
 
-                keyboard_state: &mut self.keyboard_state,
-                mouse_state: &mut self.mouse_state,
-                armed_special: &mut self.armed_special,
-                armed_mouse_special: &mut self.armed_mouse_special,
-                savestate: &mut self.cached_savestate,
-                renderer_state: &mut self.game_renderer_state,
-                save_buffer: &mut self.lz4_buffer,
-                instance_reports: &mut self.instance_reports,
+                        keyboard_state: &mut self.keyboard_state,
+                        mouse_state: &mut self.mouse_state,
+                        armed_special: &mut self.armed_special,
+                        armed_mouse_special: &mut self.armed_mouse_special,
+                        savestate: &mut self.cached_savestate,
+                        renderer_state: &mut self.game_renderer_state,
+                        save_buffer: &mut self.lz4_buffer,
+                        instance_reports: &mut self.instance_reports,
 
-                clean_state: &mut self.clean_state,
-                run_until_frame: &mut self.run_until_frame,
+                        clean_state: &mut self.clean_state,
+                        run_until_frame: &mut self.run_until_frame,
 
-                startup_successful: &self.startup_successful,
-                ui_renderer_state: &self.ui_renderer_state,
-                fps_text: &fps_text,
-                save_paths: &self.save_paths,
-                project_path: &self.project_path,
-                keybind_path: &self.keybind_path,
+                        startup_successful: &self.startup_successful,
+                        ui_renderer_state: &self.ui_renderer_state,
+                        fps_text: &fps_text,
+                        save_paths: &self.save_paths,
+                        project_path: &self.project_path,
+                        keybind_path: &self.keybind_path,
 
-                win_frame_height: self.win_frame_height,
-                win_border_size: self.win_border_size,
-                win_padding: self.win_padding,
+                        win_frame_height: self.win_frame_height,
+                        win_border_size: self.win_border_size,
+                        win_padding: self.win_padding,
 
-                keybindings: &mut self.keybindings,
-                replay_settings: &mut self.replay_settings,
-                record_settings: &mut self.record_settings,
-                client_settings: &mut self.client_settings,
-                record_history: &mut self.record_history,
-                object_classifier: &mut self.object_classifier,
-                mesh_cache: &mut self.mesh_cache,
-                record_trajectory: &mut self.record_trajectory,
-                frame_stepper_req: &mut self.frame_stepper_req,
+                        keybindings: &mut self.keybindings,
+                        replay_settings: &mut self.replay_settings,
+                        record_settings: &mut self.record_settings,
+                        client_settings: &mut self.client_settings,
+                        record_history: &mut self.record_history,
+                        object_classifier: &mut self.object_classifier,
+                        mesh_cache: &mut self.mesh_cache,
+                        record_trajectory: &mut self.record_trajectory,
+                        record_trajectory_version: &mut self.record_trajectory_version,
+                        tas_assist: &mut self.tas_assist,
+                        savestate_meta: &mut self.savestate_meta,
+                        frame_stepper_req: &mut self.frame_stepper_req,
+                        stepped_this_frame: &mut self.stepped_this_frame,
 
-                _clear_context_menu: self.clear_context_menu,
-                _request_context_menu: false,
-                _context_menu_requested: false,
-                _modal_dialog: None,
-            };
+                        _clear_context_menu: self.clear_context_menu,
+                        _request_context_menu: false,
+                        _context_menu_requested: false,
+                        _modal_dialog: None,
+                    }
+                };
+            }
 
             let mut new_context_menu_window: Option<usize> = self.context_menu_window;
             let mut new_modal_window: Option<(usize, &'static str)> = None;
 
-            for (index, (win, focus)) in self.windows.iter_mut().enumerate() {
+            {
+                let mut context = make_context!();
+                for (index, (win, focus)) in self.windows.iter_mut().enumerate().skip(1) {
+                    if *focus {
+                        context.frame.set_next_window_focus();
+                        *focus = false;
+                    }
+                    win.show_window(&mut context);
+
+                    if !self.clear_context_menu {
+                        if context.context_menu_clear_requested() {
+                            self.clear_context_menu = true;
+                        } else if context.context_menu_requested() {
+                            new_context_menu_window = Some(index);
+                            self.context_menu_pos = context.frame.mouse_pos();
+                        }
+                    }
+                    context.reset_context_menu_state(self.clear_context_menu);
+
+                    if let Some(modal) = context._modal_dialog {
+                        new_modal_window = Some((index, modal));
+                    }
+                    context._modal_dialog = None;
+                }
+            }
+
+            {
+                let mut assist_ctx = tas_assist::TasAssistUiCtx {
+                    frame,
+                    game: self.game,
+                    game_running: &mut self.game_running,
+                    err_string: &mut self.err_string,
+                    replay: &self.replay,
+                    config: &self.config,
+                    keyboard_state: &mut self.keyboard_state,
+                    mouse_state: &self.mouse_state,
+                    armed_special: &mut self.armed_special,
+                    new_mouse_pos: &self.new_mouse_pos,
+                    new_rand: &mut self.new_rand,
+                    renderer_state: &self.game_renderer_state,
+                    ui_renderer_state: &self.ui_renderer_state,
+                    run_until_frame: &mut self.run_until_frame,
+                    record_settings: &mut self.record_settings,
+                    client_settings: &self.client_settings,
+                    object_classifier: &mut self.object_classifier,
+                };
+                self.tas_assist.draw_window(&mut assist_ctx);
+            }
+
+            match std::mem::replace(&mut self.frame_stepper_req, FrameStepperRequest::None) {
+                FrameStepperRequest::Backward => self.step_record_backward(),
+                FrameStepperRequest::Forward => self.step_record_forward(),
+                FrameStepperRequest::None => {},
+            }
+
+            if !self.stepped_this_frame {
+                if self.record_settings.show_trajectory_in_record && self.game_running && self.err_string.is_none() {
+                    self.tick_record_trajectory_scan();
+                }
+
+                let preview_budget_us = if self.client_settings.low_end_mode { 1500 } else { 3500 };
+                self.tas_assist.refresh_preview(
+                    self.game,
+                    &self.game_renderer_state,
+                    &self.ui_renderer_state,
+                    &self.config,
+                    &self.replay,
+                    &self.keyboard_state,
+                    &self.mouse_state,
+                    self.new_mouse_pos,
+                    self.new_rand.as_ref(),
+                    &self.record_settings,
+                    &mut self.object_classifier,
+                    self.client_settings.low_end_mode,
+                    self.game_running,
+                    preview_budget_us,
+                );
+            }
+
+            let mut context = make_context!();
+            if let Some((win, focus)) = self.windows.first_mut() {
                 if *focus {
                     context.frame.set_next_window_focus();
                     *focus = false;
@@ -2192,14 +2631,14 @@ impl UIState<'_> {
                     if context.context_menu_clear_requested() {
                         self.clear_context_menu = true;
                     } else if context.context_menu_requested() {
-                        new_context_menu_window = Some(index);
+                        new_context_menu_window = Some(0);
                         self.context_menu_pos = context.frame.mouse_pos();
                     }
                 }
                 context.reset_context_menu_state(self.clear_context_menu);
 
                 if let Some(modal) = context._modal_dialog {
-                    new_modal_window = Some((index, modal));
+                    new_modal_window = Some((0, modal));
                 }
                 context._modal_dialog = None;
             }
@@ -2258,12 +2697,6 @@ impl UIState<'_> {
 
             self.windows.retain(|(win, _)| win.is_open());
             drop(context);
-
-            match std::mem::replace(&mut self.frame_stepper_req, FrameStepperRequest::None) {
-                FrameStepperRequest::Backward => self.step_record_backward(),
-                FrameStepperRequest::Forward => self.step_record_forward(),
-                FrameStepperRequest::None => {},
-            }
         }
 
         self.draw_confirm_continue_modal(frame);
@@ -2617,7 +3050,9 @@ impl UIState<'_> {
         let mut zero_rep = self.replay.clone();
         zero_rep.truncate_frames(0);
         let st = SaveState::from(self.game, zero_rep, self.game_renderer_state.clone(), true);
-        self.record_history.seed(0, st);
+        let p_hash = self.replay.prefix_hash(0);
+        let sim_snap = Rc::new(SimSnapshot::capture(self.game, self.game_renderer_state.clone()));
+        self.record_history.seed_full(0, p_hash, st, sim_snap);
 
         if let Some((room_id, x, y)) = find_primary_player_position_cfg(
             self.game,
@@ -2636,80 +3071,362 @@ impl UIState<'_> {
                 y,
                 is_action_frame: false,
             });
+            self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         }
         true
+    }
+
+    fn tick_record_trajectory_scan(&mut self) {
+        let total = self.replay.frame_count();
+        if self.record_trajectory.len() < total + 1 {
+            self.record_trajectory.resize(total + 1, None);
+        }
+        if total == 0 {
+            if self.record_trajectory[0].is_none() {
+                if let Some((room_id, x, y)) = find_primary_player_position_cfg(
+                    self.game,
+                    &mut self.object_classifier,
+                    self.record_settings.player_object_override,
+                    &self.record_settings.object_overrides,
+                    self.record_settings.revision,
+                    2,
+                ) {
+                    self.record_trajectory[0] = Some(TrajectoryPoint {
+                        room_id,
+                        x,
+                        y,
+                        is_action_frame: false,
+                    });
+                    self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+                }
+            }
+            self.record_trajectory_scanner = None;
+            return;
+        }
+
+        let cur_hash = self.replay.prefix_hash(total);
+        if self.record_trajectory_scan_failed_hash == Some(cur_hash) {
+            self.record_trajectory_scanner = None;
+            return;
+        }
+
+        // Find the earliest missing frame in 1..=total whose predecessor has a usable checkpoint (or any existing scanner).
+        if let Some(ref sc) = self.record_trajectory_scanner {
+            if sc.replay_hash != cur_hash || sc.target_end != total || sc.next_frame >= total {
+                self.record_trajectory_scanner = None;
+            }
+        }
+
+        let mut scanner = if let Some(sc) = self.record_trajectory_scanner.take() {
+            sc
+        } else {
+            let mut chosen: Option<(usize, Rc<SimSnapshot>)> = None;
+            for f in 1..=total {
+                if self.record_trajectory[f].is_none() {
+                    if let Some((ckpt_f, ckpt_snap)) = self.record_history.best_sim_checkpoint_before(f - 1, &self.replay)
+                    {
+                        chosen = Some((ckpt_f, ckpt_snap));
+                        break;
+                    }
+                }
+            }
+            let Some((start_f, start_snap)) = chosen else {
+                return;
+            };
+            RecordTrajectoryScanner {
+                next_frame: start_f,
+                target_end: total,
+                replay_hash: cur_hash,
+                snapshot: start_snap,
+            }
+        };
+
+        let saved_live = SimSnapshot::capture(self.game, self.game_renderer_state.clone());
+        let _ = scanner.snapshot.restore(self.game);
+        let prev_sup = self.game.renderer.set_suppress_draws(true);
+        let prev_audio = self.game.audio.output_enabled();
+        self.game.audio.set_output_enabled(false);
+        self.game.speculative_sim = true;
+
+        let budget = Duration::from_micros(if self.client_settings.low_end_mode { 2000 } else { 4500 });
+        let t0 = Instant::now();
+        let mut stepped = 0usize;
+        let mut scan_ok = true;
+
+        while scanner.next_frame < scanner.target_end && (stepped == 0 || t0.elapsed() < budget) {
+            let f = scanner.next_frame;
+            let Some(frame_data) = self.replay.get_frame(f).cloned() else {
+                break;
+            };
+            if step_replay_frame_in_batch(self.game, &frame_data, true).is_some() {
+                self.record_trajectory_scan_failed_hash = Some(cur_hash);
+                scan_ok = false;
+                break;
+            }
+            let next_f = f + 1;
+            if self.record_trajectory[next_f].is_none() {
+                if let Some((room_id, x, y)) = find_primary_player_position_cfg(
+                    self.game,
+                    &mut self.object_classifier,
+                    self.record_settings.player_object_override,
+                    &self.record_settings.object_overrides,
+                    self.record_settings.revision,
+                    2,
+                ) {
+                    let has_action = frame_data
+                        .inputs
+                        .iter()
+                        .any(|inp| matches!(inp, replay::Input::KeyPress(_) | replay::Input::MousePress(_)));
+                    self.record_trajectory[next_f] = Some(TrajectoryPoint {
+                        room_id,
+                        x,
+                        y,
+                        is_action_frame: has_action,
+                    });
+                    self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+                }
+            }
+            if next_f % 16 == 0 && self.record_history.will_record_sim_checkpoint(next_f) {
+                let p_hash = self.replay.prefix_hash(next_f);
+                let ren_state = self.game.renderer.state();
+                self.record_history.record_sim_checkpoint(next_f, p_hash, || {
+                    SimSnapshot::capture(self.game, ren_state)
+                });
+            }
+            scanner.next_frame = next_f;
+            stepped += 1;
+        }
+
+        let more_missing = scan_ok
+            && scanner.next_frame < scanner.target_end
+            && self
+                .record_trajectory
+                .get(scanner.next_frame + 1..=total)
+                .map(|s| s.iter().any(|p| p.is_none()))
+                .unwrap_or(false);
+
+        if more_missing {
+            scanner.snapshot = Rc::new(SimSnapshot::capture(self.game, self.game.renderer.state()));
+            self.record_trajectory_scanner = Some(scanner);
+        }
+
+        let restored_ren = saved_live.restore(self.game);
+        self.game_renderer_state = restored_ren;
+        self.game.speculative_sim = false;
+        self.game.renderer.set_suppress_draws(prev_sup);
+        self.game.audio.set_output_enabled(prev_audio);
+        self.game.renderer.set_state(&self.ui_renderer_state);
     }
 
     fn seek_record_frame_with_max_checkpoint(&mut self, target_frame: usize, max_checkpoint_frame: usize) {
         let target = target_frame.min(self.replay.frame_count());
         let cap = max_checkpoint_frame.min(target);
-        let start_frame = if let Some((ckpt_frame, ckpt_state)) =
-            self.record_history.best_checkpoint_before(cap, &self.replay)
+        self.stepped_this_frame = true;
+        self.tas_assist.invalidate_preview();
+
+        enum SeekStart {
+            Sim(usize),
+            Full(usize),
+        }
+
+        let seek_start = if target > 0 {
+            let seek_cap = cap.min(target - 1);
+            if let Some((ckpt_frame, ckpt_snap)) = self.record_history.best_sim_checkpoint_before(seek_cap, &self.replay) {
+                let ren = ckpt_snap.restore(self.game);
+                self.game.render_filter = self.record_settings.to_visual_filter();
+                self.game_renderer_state = ren;
+                if self.game.room.show_colour && self.game.auto_draw {
+                    SeekStart::Sim(ckpt_frame)
+                } else if let Some((full_frame, ckpt_full)) =
+                    self.record_history.best_full_checkpoint_before(cap, &self.replay)
+                {
+                    let (_, ren) = (*ckpt_full).clone().load_into(self.game);
+                    self.game.render_filter = self.record_settings.to_visual_filter();
+                    self.game_renderer_state = ren;
+                    SeekStart::Full(full_frame)
+                } else {
+                    if !self.reset_record_to_frame_zero() {
+                        return;
+                    }
+                    SeekStart::Full(0)
+                }
+            } else if let Some((ckpt_frame, ckpt_full)) =
+                self.record_history.best_full_checkpoint_before(cap, &self.replay)
+            {
+                let (_, ren) = (*ckpt_full).clone().load_into(self.game);
+                self.game.render_filter = self.record_settings.to_visual_filter();
+                self.game_renderer_state = ren;
+                SeekStart::Full(ckpt_frame)
+            } else {
+                if !self.reset_record_to_frame_zero() {
+                    return;
+                }
+                SeekStart::Full(0)
+            }
+        } else if let Some((ckpt_frame, ckpt_full)) =
+            self.record_history.best_full_checkpoint_before(cap, &self.replay)
         {
-            let (_, ren) = ckpt_state.load_into(self.game);
+            let (_, ren) = (*ckpt_full).clone().load_into(self.game);
             self.game.render_filter = self.record_settings.to_visual_filter();
             self.game_renderer_state = ren;
-            self.game.renderer.resize_framebuffer(
-                u32::from(self.config.ui_width.max(1)),
-                u32::from(self.config.ui_height.max(1)),
-                false,
-            );
-            self.game.renderer.set_state(&self.ui_renderer_state);
-            ckpt_frame
+            SeekStart::Full(ckpt_frame)
         } else {
             if !self.reset_record_to_frame_zero() {
                 return;
             }
-            0
+            SeekStart::Full(0)
         };
 
-        for f in start_frame..target {
-            let Some(frame_data) = self.replay.get_frame(f).cloned() else {
-                break;
-            };
-            let restore_ui = f + 1 == target;
-            if let Some(err) = step_replay_frame(
-                self.game,
-                &frame_data,
-                &mut self.game_renderer_state,
-                &self.ui_renderer_state,
-                self.config.ui_width,
-                self.config.ui_height,
-                restore_ui,
-            ) {
-                self.err_string = Some(err);
-                self.game_running = false;
+        let (start_frame, mut game_state_active) = match seek_start {
+            SeekStart::Sim(f) => (f, true),
+            SeekStart::Full(f) => (f, false),
+        };
+
+        if start_frame == target {
+            if !game_state_active {
+                self.game.renderer.resize_framebuffer(
+                    u32::from(self.config.ui_width.max(1)),
+                    u32::from(self.config.ui_height.max(1)),
+                    false,
+                );
+            }
+            self.game.renderer.set_suppress_draws(false);
+            self.game.renderer.set_state(&self.ui_renderer_state);
+        } else if start_frame < target {
+            let prev_audio = self.game.audio.output_enabled();
+            self.game.audio.set_output_enabled(false);
+            let mut batch_open = false;
+
+            for f in start_frame..target {
+                let Some(frame_data) = self.replay.get_frame(f).cloned() else {
+                    break;
+                };
+                let next_f = f + 1;
+                let is_last = next_f == target;
+                let can_suppress = !is_last && self.game.room.show_colour && self.game.auto_draw;
+
+                if !can_suppress && !batch_open {
+                    let draw_stored_prev =
+                        !game_state_active || !self.game.room.show_colour || !self.game.auto_draw;
+                    prepare_replay_draw_frame(
+                        self.game,
+                        if game_state_active { None } else { Some(&self.game_renderer_state) },
+                        draw_stored_prev,
+                    );
+                    game_state_active = true;
+                    batch_open = true;
+                } else if can_suppress && !game_state_active {
+                    self.game.renderer.set_state(&self.game_renderer_state);
+                    game_state_active = true;
+                }
+
+                if let Some(err) = step_replay_frame_in_batch(self.game, &frame_data, can_suppress) {
+                    if batch_open {
+                        end_replay_batch(
+                            self.game,
+                            &mut self.game_renderer_state,
+                            &self.ui_renderer_state,
+                            self.config.ui_width,
+                            self.config.ui_height,
+                        );
+                        batch_open = false;
+                        game_state_active = false;
+                    } else {
+                        self.game.renderer.set_suppress_draws(false);
+                        self.game.renderer.set_state(&self.ui_renderer_state);
+                        game_state_active = false;
+                    }
+                    self.err_string = Some(err);
+                    self.game_running = false;
+                    break;
+                }
+
+                if self.record_trajectory.len() <= next_f {
+                    self.record_trajectory.resize(next_f + 1, None);
+                }
+                if let Some((room_id, x, y)) = find_primary_player_position_cfg(
+                    self.game,
+                    &mut self.object_classifier,
+                    self.record_settings.player_object_override,
+                    &self.record_settings.object_overrides,
+                    self.record_settings.revision,
+                    2,
+                ) {
+                    let has_action = frame_data
+                        .inputs
+                        .iter()
+                        .any(|inp| matches!(inp, replay::Input::KeyPress(_) | replay::Input::MousePress(_)));
+                    self.record_trajectory[next_f] = Some(TrajectoryPoint {
+                        room_id,
+                        x,
+                        y,
+                        is_action_frame: has_action,
+                    });
+                    self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+                }
+
+                let needs_full_ckpt = (!self.game.room.show_colour || !self.game.auto_draw) && next_f % 16 == 0;
+
+                if is_last && batch_open {
+                    end_replay_batch(
+                        self.game,
+                        &mut self.game_renderer_state,
+                        &self.ui_renderer_state,
+                        self.config.ui_width,
+                        self.config.ui_height,
+                    );
+                    batch_open = false;
+                    game_state_active = false;
+                } else if needs_full_ckpt {
+                    if batch_open {
+                        end_replay_batch(
+                            self.game,
+                            &mut self.game_renderer_state,
+                            &self.ui_renderer_state,
+                            self.config.ui_width,
+                            self.config.ui_height,
+                        );
+                        batch_open = false;
+                        game_state_active = false;
+                    }
+                    let p_hash = self.replay.prefix_hash(next_f);
+                    let ren_state = self.game_renderer_state.clone();
+                    self.record_history.record_full_checkpoint(next_f, p_hash, || {
+                        let mut rep = self.replay.clone();
+                        rep.truncate_frames(next_f);
+                        SaveState::from(self.game, rep, ren_state, true)
+                    });
+                }
+
+                // Store lightweight checkpoints globally (sparse/medium) and near the target.
+                if self.game.room.show_colour && self.game.auto_draw {
+                    let store_sim = next_f + 40 >= target || next_f % 16 == 0;
+                    if store_sim && self.record_history.will_record_sim_checkpoint(next_f) {
+                        let p_hash = self.replay.prefix_hash(next_f);
+                        let ren_state = if is_last || !game_state_active {
+                            self.game_renderer_state.clone()
+                        } else {
+                            self.game.renderer.state()
+                        };
+                        self.record_history.record_sim_checkpoint(next_f, p_hash, || {
+                            SimSnapshot::capture(self.game, ren_state)
+                        });
+                    }
+                }
+            }
+            if batch_open {
+                end_replay_batch(
+                    self.game,
+                    &mut self.game_renderer_state,
+                    &self.ui_renderer_state,
+                    self.config.ui_width,
+                    self.config.ui_height,
+                );
+            } else if game_state_active {
+                self.game.renderer.set_suppress_draws(false);
                 self.game.renderer.set_state(&self.ui_renderer_state);
-                break;
             }
-            let next_f = f + 1;
-            if self.record_trajectory.len() <= next_f {
-                self.record_trajectory.resize(next_f + 1, None);
-            }
-            if let Some((room_id, x, y)) = find_primary_player_position_cfg(
-                self.game,
-                &mut self.object_classifier,
-                self.record_settings.player_object_override,
-                &self.record_settings.object_overrides,
-                self.record_settings.revision,
-                2,
-            ) {
-                let has_action = frame_data
-                    .inputs
-                    .iter()
-                    .any(|inp| matches!(inp, replay::Input::KeyPress(_) | replay::Input::MousePress(_)));
-                self.record_trajectory[next_f] = Some(TrajectoryPoint {
-                    room_id,
-                    x,
-                    y,
-                    is_action_frame: has_action,
-                });
-            }
-            self.record_history.record_checkpoint(next_f, || {
-                let mut rep = self.replay.clone();
-                rep.truncate_frames(next_f);
-                SaveState::from(self.game, rep, self.game_renderer_state.clone(), true)
-            });
+            self.game.audio.set_output_enabled(prev_audio);
         }
 
         self.config.current_frame = target;
@@ -2762,6 +3479,8 @@ impl UIState<'_> {
 
         let next_f = cur + 1;
         self.config.current_frame = next_f;
+        self.stepped_this_frame = true;
+        self.tas_assist.on_frame_advanced();
         if self.record_trajectory.len() <= next_f {
             self.record_trajectory.resize(next_f + 1, None);
         }
@@ -2783,14 +3502,26 @@ impl UIState<'_> {
                 y,
                 is_action_frame: has_action,
             });
+            self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         }
         self.sync_input_states_from_game();
         self.refresh_instance_reports();
-        self.record_history.record_checkpoint(next_f, || {
-            let mut rep = self.replay.clone();
-            rep.truncate_frames(next_f);
-            SaveState::from(self.game, rep, self.game_renderer_state.clone(), true)
-        });
+        if self.record_history.will_record_sim_checkpoint(next_f) {
+            let p_hash = self.replay.prefix_hash(next_f);
+            let ren_state = self.game_renderer_state.clone();
+            self.record_history.record_sim_checkpoint(next_f, p_hash, || {
+                SimSnapshot::capture(self.game, ren_state)
+            });
+        }
+        if !self.game.room.show_colour || !self.game.auto_draw {
+            let p_hash = self.replay.prefix_hash(next_f);
+            let ren_state = self.game_renderer_state.clone();
+            self.record_history.record_full_checkpoint(next_f, p_hash, || {
+                let mut rep = self.replay.clone();
+                rep.truncate_frames(next_f);
+                SaveState::from(self.game, rep, ren_state, true)
+            });
+        }
     }
 
     fn refresh_record_frame_visuals(&mut self) {
@@ -2801,7 +3532,16 @@ impl UIState<'_> {
         if cur == 0 || cur > self.replay.frame_count() {
             return;
         }
-        let Some((from_f, _)) = self.record_history.best_checkpoint_before(cur - 1, &self.replay) else {
+        let from_f = self
+            .record_history
+            .best_sim_checkpoint_before(cur - 1, &self.replay)
+            .map(|(f, _)| f)
+            .or_else(|| {
+                self.record_history
+                    .best_full_checkpoint_before(cur - 1, &self.replay)
+                    .map(|(f, _)| f)
+            });
+        let Some(from_f) = from_f else {
             return;
         };
         if cur.saturating_sub(from_f) > 60 {
@@ -2824,6 +3564,8 @@ impl UIState<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn special_input_functions_apply_and_badge() {
@@ -2865,6 +3607,7 @@ mod tests {
 
     #[test]
     fn large_hitbox_draw_list_exceeding_64k_vertices_does_not_abort() {
+        let _imgui_guard = IMGUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = imgui::Context::create();
         ctx.set_ini_filename(None);
         setup_imgui_font(&mut ctx, false);
@@ -2927,6 +3670,169 @@ mod tests {
         assert_eq!(parsed_cancel.frame_count(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_loss_recovers_advance_keybind_and_same_tick_button_click() {
+        let _imgui_guard = IMGUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = imgui::Context::create();
+        ctx.set_ini_filename(None);
+        setup_imgui_font(&mut ctx, false);
+        let _ = ctx.fonts().build_rgba32_texture();
+        {
+            let io = ctx.io_mut();
+            io.display_size = [800.0, 600.0];
+            io.delta_time = 1.0 / 60.0;
+        }
+
+        // Frame 1: lay out a Control window with Advance button and simulate Alt+Tab while Space is held
+        let mut btn_center = [60.0f32, 35.0f32];
+        {
+            let io = ctx.io_mut();
+            io.add_mouse_pos_event(btn_center);
+            io.add_key_event(imgui::Key::LeftAlt, true);
+            io.add_key_event(imgui::Key::ModAlt, true);
+            io.add_key_event(imgui::Key::Space, true);
+        }
+        {
+            let ui = ctx.new_frame();
+            assert!(ui.io().key_alt);
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    let pos = ui.cursor_screen_pos();
+                    btn_center = [pos[0] + 60.0, pos[1] + 15.0];
+                    let _ = ui.button_with_size("Advance###Advance", [120.0, 30.0]);
+                });
+            let _ = ctx.render();
+        }
+
+        // Lose focus while Alt & Space were held, run an unfocused frame
+        ctx.io_mut().set_focus(false);
+        {
+            let ui = ctx.new_frame();
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    let _ = ui.button_with_size("Advance###Advance", [120.0, 30.0]);
+                });
+            let _ = ctx.render();
+        }
+
+        // Regain focus, move to exact Advance button center, and press Space (Advance bind)
+        let keybindings = keybinds::Keybindings::default();
+        {
+            let io = ctx.io_mut();
+            io.set_focus(true);
+            io.add_mouse_pos_event(btn_center);
+            io.add_key_event(imgui::Key::Space, true);
+        }
+        {
+            let ui = ctx.new_frame();
+            assert!(!ui.io().key_alt, "ModAlt should be cleared on focus loss");
+            assert!(!ui.io().key_ctrl, "ModCtrl should not be stuck");
+            assert!(
+                keybindings.keybind_pressed(keybinds::Binding::Advance, ui),
+                "Advance keybind must trigger after focus recovery"
+            );
+            assert_eq!(ui.io().mouse_pos, btn_center);
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    let _ = ui.button_with_size("Advance###Advance", [120.0, 30.0]);
+                });
+            let _ = ctx.render();
+        }
+
+        // Release Space cleanly
+        ctx.io_mut().add_key_event(imgui::Key::Space, false);
+        {
+            let ui = ctx.new_frame();
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    let _ = ui.button_with_size("Advance###Advance", [120.0, 30.0]);
+                });
+            let _ = ctx.render();
+        }
+
+        // Enqueue MouseDown + MouseUp in the same poll_events batch and run two frames
+        {
+            let io = ctx.io_mut();
+            io.add_mouse_button_event(imgui::MouseButton::Left, true);
+            io.add_mouse_button_event(imgui::MouseButton::Left, false);
+        }
+        let mut clicked_count = 0usize;
+        for _ in 0..2 {
+            let ui = ctx.new_frame();
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    if ui.button_with_size("Advance###Advance", [120.0, 30.0]) {
+                        clicked_count += 1;
+                    }
+                });
+            let _ = ctx.render();
+        }
+        assert_eq!(clicked_count, 1, "Same-tick press+release must click Advance button");
+
+        // Verify unfocused frame clears stale input state and restoring fallback mouse_pos on focus allows click without MouseMove
+        ctx.io_mut().set_focus(false);
+        {
+            let ui = ctx.new_frame();
+            assert!(ui.io().mouse_pos[0] < -1.0e30);
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    let _ = ui.button_with_size("Advance###Advance", [120.0, 30.0]);
+                });
+            let _ = ctx.render();
+        }
+        {
+            let io = ctx.io_mut();
+            io.set_focus(true);
+            io.add_mouse_pos_event(btn_center);
+            io.add_mouse_button_event(imgui::MouseButton::Left, true);
+            io.add_mouse_button_event(imgui::MouseButton::Left, false);
+        }
+        let mut clicked_after_refocus = 0usize;
+        for _ in 0..2 {
+            let ui = ctx.new_frame();
+            assert_eq!(ui.io().mouse_pos, btn_center);
+            ui.window("Control")
+                .position([0.0, 0.0], imgui::Condition::Always)
+                .size([200.0, 120.0], imgui::Condition::Always)
+                .build(|| {
+                    if ui.button_with_size("Advance###Advance", [120.0, 30.0]) {
+                        clicked_after_refocus += 1;
+                    }
+                });
+            let _ = ctx.render();
+        }
+        assert_eq!(clicked_after_refocus, 1);
+    }
+
+    #[test]
+    fn record_settings_cancel_capture_restores_keybinds_on_unfocus() {
+        let mut win = RecordSettingsWindow::new();
+        assert!(!win.is_capturing());
+        win.cancel_capture();
+        assert!(!win.is_capturing());
+
+        let mut kb = keybinds::Keybindings::default();
+        kb.disable_bindings();
+        kb.update_disable_bindings();
+
+        let mut editor = keybinds::KeybindEditorState::new();
+        assert!(!editor.is_capturing());
+        editor.cancel_capture();
+        assert!(!editor.is_capturing());
     }
 }
 

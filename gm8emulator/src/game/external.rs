@@ -122,6 +122,25 @@ impl ExternalManager {
         }
     }
 
+    pub fn restore_state_if_changed(&mut self, state: &ExternalState) {
+        let same_len = self.externals.len() == state.signatures.len();
+        let same = same_len
+            && self.externals.iter().zip(state.signatures.iter()).all(|(cur, saved)| match (cur, saved) {
+                (None, None) => true,
+                (Some(ext), Some(sig)) => {
+                    ext.signature.dll == sig.dll
+                        && ext.signature.symbol == sig.symbol
+                        && ext.signature.call_conv == sig.call_conv
+                        && ext.signature.type_args == sig.type_args
+                        && ext.signature.type_return == sig.type_return
+                },
+                _ => false,
+            });
+        if !same {
+            self.load_state(state.clone());
+        }
+    }
+
     fn should_dummy(&self, signature: &dll::ExternalSignature) -> Option<gml::Value> {
         let dll = &signature.dll;
         let sym = &signature.symbol;

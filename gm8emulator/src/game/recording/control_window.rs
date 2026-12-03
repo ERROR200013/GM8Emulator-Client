@@ -20,6 +20,9 @@ pub struct ControlWindow {
     rerecord_text: String,
     rng_select: RNGSelect,
     seed_base: (i32, i32, i32),
+    cached_rerecords: u64,
+    cached_seed_plain: Option<(i32, crate::client_settings::Language)>,
+    cached_rerecord_lang: Option<crate::client_settings::Language>,
     playing_tas: bool,
     playback_accum: f64,
     last_tick: std::time::Instant,
@@ -49,16 +52,38 @@ impl Window for ControlWindow {
 
             let content_width = info.frame.content_region_avail()[0];
 
-            let adv_lbl = format!("{}###Advance", tr(lang, "Advance", "След. кадр"));
-            if (info.frame.button_with_size(&adv_lbl, [content_width, 20.0])
-                || info.keybind_pressed(Binding::Advance)
-                || run_until_frame
-              ) && *info.game_running
-                && info.err_string.is_none()
-            {
+            let adv_pressed = info.frame.button_with_size(&format!("{}###Advance", tr(lang, "Advance", "След. кадр")), [content_width, 20.0])
+                || info.keybind_pressed(Binding::Advance);
+            if (adv_pressed || run_until_frame) && *info.game_running && info.err_string.is_none() {
                 self.playing_tas = false;
+                info.tas_assist.cancel_active_stepping();
                 info.game.audio.set_output_enabled(false);
-                self.advance_frame_internal(info, false);
+                info.tas_assist.ensure_next_frame_lethal_checked(
+                    info.game,
+                    info.renderer_state,
+                    info.ui_renderer_state,
+                    info.config,
+                    info.replay,
+                    info.keyboard_state,
+                    info.mouse_state,
+                    *info.new_mouse_pos,
+                    info.new_rand.as_ref(),
+                    info.record_settings,
+                    info.object_classifier,
+                    info.client_settings.low_end_mode,
+                    *info.game_running,
+                );
+                let blocked = info.tas_assist.should_block_for_death(
+                    info.config.current_frame,
+                    info.record_settings.auto_stop_before_death,
+                    adv_pressed,
+                    lang,
+                );
+                if blocked {
+                    *info.run_until_frame = None;
+                } else {
+                    self.advance_frame_internal(info, false);
+                }
             }
 
             let has_future_frames = info.config.current_frame < info.replay.frame_count();
@@ -75,6 +100,7 @@ impl Window for ControlWindow {
                 [0.22, 0.24, 0.28, 0.7]
             };
             let col_tok = info.frame.push_style_color(imgui::StyleColor::Button, play_btn_col);
+            let mut play_just_pressed = false;
             if info.frame.button_with_size(&play_label, [content_width, 20.0]) {
                 if self.playing_tas {
                     self.playing_tas = false;
@@ -82,9 +108,11 @@ impl Window for ControlWindow {
                     info.game.audio.set_output_enabled(false);
                 } else if has_future_frames && *info.game_running && info.err_string.is_none() {
                     *info.run_until_frame = None;
+                    info.tas_assist.cancel_active_stepping();
                     self.playing_tas = true;
                     self.playback_accum = 0.0;
                     self.last_tick = std::time::Instant::now();
+                    play_just_pressed = true;
                 }
             }
             col_tok.end();
@@ -112,18 +140,94 @@ impl Window for ControlWindow {
                 self.playing_tas = false;
                 self.playback_accum = 0.0;
                 *info.run_until_frame = None;
+                info.tas_assist.cancel_active_stepping();
                 info.game.audio.set_output_enabled(false);
                 if info.config.current_frame < info.replay.frame_count() {
                     *info.frame_stepper_req = FrameStepperRequest::Forward;
                 } else {
-                    self.advance_frame_internal(info, false);
+                    info.tas_assist.ensure_next_frame_lethal_checked(
+                        info.game,
+                        info.renderer_state,
+                        info.ui_renderer_state,
+                        info.config,
+                        info.replay,
+                        info.keyboard_state,
+                        info.mouse_state,
+                        *info.new_mouse_pos,
+                        info.new_rand.as_ref(),
+                        info.record_settings,
+                        info.object_classifier,
+                        info.client_settings.low_end_mode,
+                        *info.game_running,
+                    );
+                    if !info.tas_assist.should_block_for_death(
+                        info.config.current_frame,
+                        info.record_settings.auto_stop_before_death,
+                        true,
+                        lang,
+                    ) {
+                        self.advance_frame_internal(info, false);
+                    }
                 }
             }
 
-            if info.frame.is_key_pressed(imgui::Key::Escape) && self.playing_tas {
+            if info.frame.is_key_pressed(imgui::Key::Escape) && (self.playing_tas || info.tas_assist.is_stepping_active()) {
                 self.playing_tas = false;
                 self.playback_accum = 0.0;
+                info.tas_assist.cancel_active_stepping();
                 info.game.audio.set_output_enabled(false);
+            }
+
+            if info.tas_assist.is_stepping_active()
+                && !self.playing_tas
+                && info.run_until_frame.is_none()
+                && *info.game_running
+                && info.err_string.is_none()
+            {
+                info.game.audio.set_output_enabled(false);
+                for _ in 0..4 {
+                    if !info.tas_assist.is_stepping_active() || !*info.game_running || info.err_string.is_some() {
+                        break;
+                    }
+                    let was_hold_jump = matches!(
+                        info.tas_assist.step_until,
+                        crate::game::recording::tas_assist::StepUntilMode::HoldJumpFrames { .. }
+                    );
+                    if was_hold_jump {
+                        info.tas_assist.prepare_hold_jump_frame(info.keyboard_state, info.armed_special);
+                    }
+                    info.tas_assist.refresh_preview(
+                        info.game,
+                        info.renderer_state,
+                        info.ui_renderer_state,
+                        info.config,
+                        info.replay,
+                        info.keyboard_state,
+                        info.mouse_state,
+                        *info.new_mouse_pos,
+                        info.new_rand.as_ref(),
+                        info.record_settings,
+                        info.object_classifier,
+                        info.client_settings.low_end_mode,
+                        *info.game_running,
+                        1000,
+                    );
+                    if info.tas_assist.should_block_for_death(
+                        info.config.current_frame,
+                        info.record_settings.auto_stop_before_death,
+                        false,
+                        lang,
+                    ) {
+                        break;
+                    }
+                    self.advance_frame_internal(info, false);
+                    info.tas_assist.on_step_completed(
+                        info.game,
+                        info.record_settings,
+                        info.object_classifier,
+                        lang,
+                    );
+                }
             }
 
             if self.playing_tas {
@@ -150,6 +254,34 @@ impl Window for ControlWindow {
                         && info.err_string.is_none()
                         && info.config.current_frame < info.replay.frame_count()
                     {
+                        if info.record_settings.auto_stop_before_death {
+                            info.tas_assist.ensure_next_frame_lethal_checked(
+                                info.game,
+                                info.renderer_state,
+                                info.ui_renderer_state,
+                                info.config,
+                                info.replay,
+                                info.keyboard_state,
+                                info.mouse_state,
+                                *info.new_mouse_pos,
+                                info.new_rand.as_ref(),
+                                info.record_settings,
+                                info.object_classifier,
+                                info.client_settings.low_end_mode,
+                                *info.game_running,
+                            );
+                            if info.tas_assist.should_block_for_death(
+                                info.config.current_frame,
+                                true,
+                                steps == 0 && play_just_pressed,
+                                lang,
+                            ) {
+                                self.playing_tas = false;
+                                self.playback_accum = 0.0;
+                                info.game.audio.set_output_enabled(false);
+                                break;
+                            }
+                        }
                         self.playback_accum -= step_dt;
                         self.advance_frame_internal(info, true);
                         steps += 1;
@@ -273,6 +405,21 @@ impl Window for ControlWindow {
                 info.config.save();
             }
 
+            let assist_col = info.frame.push_style_color(
+                imgui::StyleColor::Button,
+                if info.record_settings.tas_assist_open {
+                    [0.24, 0.50, 0.36, 1.0]
+                } else {
+                    [0.20, 0.28, 0.42, 1.0]
+                },
+            );
+            let assist_lbl = format!("{}###tas_assist_btn", tr(lang, "TAS Assist / Solvers", "TAS Assist / Брутфорсер"));
+            if info.frame.button_with_size(&assist_lbl, [content_width, 20.0]) {
+                info.record_settings.tas_assist_open = !info.record_settings.tas_assist_open;
+                info.record_settings.save();
+            }
+            assist_col.end();
+
             if info.frame.button_with_size_and_pos(">", Vec2(18.0, 18.0), Vec2(content_width - 18.0, seed_y))
                 || info.keybind_pressed(Binding::NextRand)
             {
@@ -326,6 +473,10 @@ impl Window for ControlWindow {
             _ => false,
         }
     }
+
+    fn is_actively_animating(&self) -> bool {
+        self.playing_tas
+    }
 }
 
 impl ControlWindow {
@@ -335,6 +486,9 @@ impl ControlWindow {
             seed_text: format!("Seed: {}", 0),
             rng_select: RNGSelect::new("Pick RNG"),
             seed_base: (0, 0, 0), // Stores (base_seed, cycles, result_seed) to not have to re-calculate that every frame
+            cached_rerecords: u64::MAX,
+            cached_seed_plain: None,
+            cached_rerecord_lang: None,
             playing_tas: false,
             playback_accum: 0.0,
             last_tick: std::time::Instant::now(),
@@ -343,8 +497,13 @@ impl ControlWindow {
 
     fn update_texts(&mut self, info: &mut EmulatorContext) {
         let lang = info.client_settings.language;
-        self.rerecord_text = format!("{}: {}", tr(lang, "Re-Records", "Перезаписи"), info.config.rerecords);
+        if self.cached_rerecords != info.config.rerecords || self.cached_rerecord_lang != Some(lang) {
+            self.cached_rerecords = info.config.rerecords;
+            self.cached_rerecord_lang = Some(lang);
+            self.rerecord_text = format!("{}: {}", tr(lang, "Re-Records", "Перезаписи"), info.config.rerecords);
+        }
         if let Some(rand) = info.new_rand {
+            self.cached_seed_plain = None;
             self.seed_text = match *rand {
                 FrameRng::Increment(amount) => {
                     if self.seed_base.0 != info.game.rand.seed() || self.seed_base.1 != amount {
@@ -364,7 +523,11 @@ impl ControlWindow {
                 },
             }
         } else {
-            self.seed_text = format!("{}: {}", tr(lang, "Seed", "Сид"), info.game.rand.seed());
+            let cur_seed = info.game.rand.seed();
+            if self.cached_seed_plain != Some((cur_seed, lang)) {
+                self.cached_seed_plain = Some((cur_seed, lang));
+                self.seed_text = format!("{}: {}", tr(lang, "Seed", "Сид"), cur_seed);
+            }
         }
     }
 
@@ -400,6 +563,8 @@ impl ControlWindow {
             if info.replay.frame_count() > info.config.current_frame {
                 info.replay.truncate_frames(info.config.current_frame);
                 info.record_history.truncate_after(info.config.current_frame);
+                info.record_trajectory.truncate(info.config.current_frame + 1);
+                *info.record_trajectory_version = info.record_trajectory_version.wrapping_add(1);
                 info.config.rerecords += 1;
                 info.config.save();
             }
@@ -439,6 +604,7 @@ impl ControlWindow {
                     y,
                     is_action_frame: false,
                 });
+                *info.record_trajectory_version = info.record_trajectory_version.wrapping_add(1);
             }
         }
 
@@ -475,6 +641,7 @@ impl ControlWindow {
                 y,
                 is_action_frame: has_action,
             });
+            *info.record_trajectory_version = info.record_trajectory_version.wrapping_add(1);
         }
 
         if !consume_events {
@@ -525,14 +692,27 @@ impl ControlWindow {
         *info.new_mouse_pos = None;
 
         info.update_instance_reports();
+        *info.stepped_this_frame = true;
+        info.tas_assist.on_frame_advanced();
 
         let checkpoint_frame = info.config.current_frame;
-        let clean_state = *info.clean_state;
-        info.record_history.record_checkpoint(checkpoint_frame, || {
-            let mut rep = info.replay.clone();
-            rep.truncate_frames(checkpoint_frame);
-            crate::game::savestate::SaveState::from(info.game, rep, info.renderer_state.clone(), clean_state)
-        });
+        if info.record_history.will_record_sim_checkpoint(checkpoint_frame) {
+            let p_hash = info.replay.prefix_hash(checkpoint_frame);
+            let ren_state = info.renderer_state.clone();
+            info.record_history.record_sim_checkpoint(checkpoint_frame, p_hash, || {
+                crate::game::savestate::SimSnapshot::capture(info.game, ren_state)
+            });
+        }
+        if !info.game.room.show_colour || !info.game.auto_draw {
+            let p_hash = info.replay.prefix_hash(checkpoint_frame);
+            let clean_state = *info.clean_state;
+            let ren_state = info.renderer_state.clone();
+            info.record_history.record_full_checkpoint(checkpoint_frame, p_hash, || {
+                let mut rep = info.replay.clone();
+                rep.truncate_frames(checkpoint_frame);
+                crate::game::savestate::SaveState::from(info.game, rep, ren_state, clean_state)
+            });
+        }
     }
 
     fn update_keyboard_state(&self, keyboard_state: &mut [KeyState; 256], frame: &mut Frame) {
@@ -544,34 +724,7 @@ impl ControlWindow {
 
     fn update_mouse_state(&self, mouse_state: &mut [KeyState; 3], frame: &mut Frame) {
         for (i, state) in mouse_state.iter().enumerate() {
-            let i = i as i8 + 1;
-            match state {
-                KeyState::NeutralWillPress => {
-                    frame.inputs.push(replay::Input::MousePress(i));
-                },
-                KeyState::NeutralWillDouble | KeyState::NeutralDoubleEveryFrame => {
-                    frame.inputs.push(replay::Input::MousePress(i));
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                },
-                KeyState::NeutralWillTriple => {
-                    frame.inputs.push(replay::Input::MousePress(i));
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                    frame.inputs.push(replay::Input::MousePress(i));
-                },
-                KeyState::HeldWillRelease | KeyState::NeutralWillCactus => {
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                },
-                KeyState::HeldWillDouble | KeyState::HeldDoubleEveryFrame => {
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                    frame.inputs.push(replay::Input::MousePress(i));
-                },
-                KeyState::HeldWillTriple => {
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                    frame.inputs.push(replay::Input::MousePress(i));
-                    frame.inputs.push(replay::Input::MouseRelease(i));
-                },
-                KeyState::Neutral | KeyState::Held => (),
-            }
+            state.push_mouse_inputs(i as i8 + 1, &mut frame.inputs);
         }
     }
 

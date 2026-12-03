@@ -15,14 +15,26 @@ use std::{collections::HashMap, fmt};
 const CHUNK_SIZE: usize = 256;
 
 /// Slab-like fixed size memory chunk with standard vacant/occupied system.
-#[derive(Clone)]
 struct Chunk<T> {
     slots: Box<[Option<T>; CHUNK_SIZE]>,
     vacant: usize,
 }
 
+impl<T: Clone> Clone for Chunk<T> {
+    fn clone(&self) -> Self {
+        if self.vacant == CHUNK_SIZE {
+            Self::new()
+        } else {
+            Self {
+                slots: self.slots.clone(),
+                vacant: self.vacant,
+            }
+        }
+    }
+}
+
 /// How many chunks ChunkList preallocates (16 + 102400 bytes each for instances).
-static CHUNKS_PREALLOCATED: usize = 8;
+static CHUNKS_PREALLOCATED: usize = 2;
 
 /// Growable container managing allocated Chunks.
 #[derive(Clone)]
@@ -563,3 +575,18 @@ fn defrag_map(map: &HashMap<i32, Vec<usize>>, all_insts: &[usize]) -> HashMap<i3
 }
 
 // TODO: Maybe preallocating order/draw_order would increase perf - test this!
+
+#[cfg(test)]
+mod tests {
+    use super::ChunkList;
+
+    #[test]
+    fn chunk_list_clone_with_empty_and_occupied_chunks() {
+        let mut list = ChunkList::new();
+        let idx = list.insert(42u32);
+        let cloned = list.clone();
+        assert_eq!(cloned.get(idx), Some(&42u32));
+        assert_eq!(cloned.get(idx + 1), None);
+        assert_eq!(cloned.0.len(), list.0.len());
+    }
+}

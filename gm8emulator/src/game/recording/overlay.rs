@@ -30,6 +30,22 @@ pub struct TrajectoryPoint {
     pub is_action_frame: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictedBulletStep {
+    pub step_offset: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictedBulletTrack {
+    #[allow(dead_code)]
+    pub inst_id: i32,
+    pub room_id: i32,
+    pub spawned_in_future: bool,
+    pub points: Vec<PredictedBulletStep>,
+}
+
 const MAX_EXACT_GRID_DIM: i32 = 192;
 const MAX_EXACT_GRID_CACHE: usize = 4096;
 
@@ -56,9 +72,117 @@ struct ColliderMesh {
     outline_segs: Vec<([f32; 2], [f32; 2])>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrajectoryCacheKey {
+    source_tag: u8,
+    room_id: i32,
+    traj_version: u64,
+    traj_len: usize,
+    current_frame: usize,
+    mode_tag: u8,
+    win_past: usize,
+    win_future: usize,
+    low_end_mode: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTrajectoryRun {
+    bounds: [f32; 4], // [min_x, min_y, max_x, max_y]
+    pts: Vec<[f32; 2]>,
+}
+
+#[derive(Default)]
+pub struct TrajectoryRenderCache {
+    key: Option<TrajectoryCacheKey>,
+    past_runs: Vec<CachedTrajectoryRun>,
+    future_runs: Vec<CachedTrajectoryRun>,
+    action_past: Vec<[f32; 2]>,
+    action_future: Vec<[f32; 2]>,
+    dots_past: Vec<[f32; 2]>,
+    dots_future: Vec<[f32; 2]>,
+    current_pt: Option<[f32; 2]>,
+}
+
+impl TrajectoryRenderCache {
+    fn update_if_needed(
+        &mut self,
+        source_tag: u8,
+        room_id: i32,
+        traj_version: u64,
+        current_frame: usize,
+        trajectory_mode: TrajectoryMode,
+        window_past: usize,
+        window_future: usize,
+        low_end_mode: bool,
+        trajectory: &[Option<TrajectoryPoint>],
+    ) {
+        let total = trajectory.len();
+        let mode_tag = match trajectory_mode {
+            TrajectoryMode::FullRoom => 0,
+            TrajectoryMode::Window => 1,
+        };
+        let key = TrajectoryCacheKey {
+            source_tag,
+            room_id,
+            traj_version,
+            traj_len: total,
+            current_frame,
+            mode_tag,
+            win_past: if mode_tag == 1 { window_past } else { 0 },
+            win_future: if mode_tag == 1 { window_future } else { 0 },
+            low_end_mode,
+        };
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+
+        let (win_start, win_end) = match trajectory_mode {
+            TrajectoryMode::FullRoom => (0usize, total),
+            TrajectoryMode::Window => {
+                let s = current_frame.saturating_sub(window_past);
+                let e = (current_frame + window_future + 1).min(total);
+                (s, e)
+            },
+        };
+
+        let cur = current_frame.min(total);
+        if win_start < cur {
+            let (runs, actions, dots) =
+                build_trajectory_span_cache(trajectory, room_id, win_start..(cur + 1).min(win_end), low_end_mode);
+            self.past_runs = runs;
+            self.action_past = actions;
+            self.dots_past = dots;
+        } else {
+            self.past_runs.clear();
+            self.action_past.clear();
+            self.dots_past.clear();
+        }
+
+        if cur < win_end {
+            let (runs, actions, dots) = build_trajectory_span_cache(trajectory, room_id, cur..win_end, low_end_mode);
+            self.future_runs = runs;
+            self.action_future = actions;
+            self.dots_future = dots;
+        } else {
+            self.future_runs.clear();
+            self.action_future.clear();
+            self.dots_future.clear();
+        }
+
+        self.current_pt = trajectory
+            .get(cur)
+            .and_then(|o| *o)
+            .filter(|pt| pt.room_id == room_id)
+            .map(|pt| [pt.x, pt.y]);
+
+        self.key = Some(key);
+    }
+}
+
 pub struct ColliderMeshCache {
     meshes: HashMap<(i32, usize), ColliderMesh>,
     exact_meshes: HashMap<ExactGridKey, ExactGridMesh>,
+    pub trajectory_cache: TrajectoryRenderCache,
 }
 
 impl ColliderMeshCache {
@@ -66,6 +190,7 @@ impl ColliderMeshCache {
         Self {
             meshes: HashMap::new(),
             exact_meshes: HashMap::new(),
+            trajectory_cache: TrajectoryRenderCache::default(),
         }
     }
 
@@ -409,6 +534,7 @@ fn build_collider_mesh(collider: &Collider) -> ColliderMesh {
 pub struct ObjectClassifier {
     categories: Vec<HitboxCategory>,
     explicit_ignore: Vec<bool>,
+    object_names: Vec<String>,
     primary_player: Option<i32>,
     auto_player_mask_sprite: Option<i32>,
     cached_revision: u64,
@@ -421,6 +547,7 @@ impl ObjectClassifier {
         Self {
             categories: Vec::new(),
             explicit_ignore: Vec::new(),
+            object_names: Vec::new(),
             primary_player: None,
             auto_player_mask_sprite: None,
             cached_revision: 0,
@@ -476,6 +603,13 @@ impl ObjectClassifier {
             return false;
         }
         self.explicit_ignore.get(object_index as usize).copied().unwrap_or(false)
+    }
+
+    pub fn object_name(&self, object_index: i32) -> Option<&str> {
+        if object_index < 0 {
+            return None;
+        }
+        self.object_names.get(object_index as usize).map(String::as_str).filter(|s| !s.is_empty())
     }
 
     #[allow(dead_code)]
@@ -755,6 +889,7 @@ impl ObjectClassifier {
             }
         }
         self.auto_player_mask_sprite = best_mask.map(|(id, _)| id);
+        self.object_names = raw_names;
     }
 }
 
@@ -1234,6 +1369,7 @@ pub struct OverlayHudInfo<'a> {
     pub target_fps: f32,
     pub playback_speed: f32,
     pub trajectory: &'a [Option<TrajectoryPoint>],
+    pub trajectory_version: u64,
 }
 
 pub struct RecordOverlayParams<'a> {
@@ -1256,11 +1392,13 @@ pub struct RecordOverlayParams<'a> {
     pub visual_colors: &'a VisualColors,
     pub hitbox_shape: HitboxShapeMode,
     pub hitbox_fill_alpha: f32,
+    pub low_end_mode: bool,
     pub player_object_override: Option<i32>,
     pub player_mask_override: Option<i32>,
     pub object_overrides: &'a HashMap<String, ObjectOverride>,
     pub settings_revision: u64,
     pub trajectory: &'a [Option<TrajectoryPoint>],
+    pub trajectory_version: u64,
 }
 
 pub fn draw_overlays(
@@ -1273,6 +1411,7 @@ pub fn draw_overlays(
     mesh_cache: &mut ColliderMeshCache,
     hud: &OverlayHudInfo<'_>,
     colors: &VisualColors,
+    low_end_mode: bool,
 ) {
     classifier.ensure_classified(game, settings);
     let fb_w = game.unscaled_width.max(1) as f32;
@@ -1283,6 +1422,47 @@ pub fn draw_overlays(
     let game_max = [game_origin[0] + display_size[0], game_origin[1] + display_size[1]];
 
     let viewports = collect_viewports(game);
+    let mut bullet_player_pos: Option<(f64, f64)> = None;
+    let bullet_tracks = if settings.show_bullet_prediction {
+        let primary_id = classifier.primary_player_id();
+        let mut fallback: Option<(f64, f64)> = None;
+        let mut p_iter = game.room.instance_list.iter_by_drawing();
+        while let Some(handle) = p_iter.next(&game.room.instance_list) {
+            let inst = game.room.instance_list.get(handle);
+            let obj_id = inst.object_index.get();
+            if Some(obj_id) == primary_id {
+                let px = inst.x.get().into_inner();
+                let py = inst.y.get().into_inner();
+                if px.is_finite() && py.is_finite() {
+                    bullet_player_pos = Some((px, py));
+                }
+                break;
+            }
+            if fallback.is_none() && classifier.category_of(obj_id) == HitboxCategory::Player {
+                let px = inst.x.get().into_inner();
+                let py = inst.y.get().into_inner();
+                if px.is_finite() && py.is_finite() {
+                    fallback = Some((px, py));
+                }
+            }
+        }
+        if bullet_player_pos.is_none() {
+            bullet_player_pos = fallback;
+        }
+        let max_tracks = if low_end_mode { 64 } else { 160 };
+        predict_bullet_tracks_kinematic(
+            game,
+            classifier,
+            settings.bullet_prediction_frames.clamp(5, 60),
+            settings.bullet_prediction_all_moving,
+            max_tracks,
+            bullet_player_pos,
+        )
+    } else {
+        Vec::new()
+    };
+    let bullet_player_now = bullet_player_pos.map(|(x, y)| (x as f32, y as f32));
+
     for vp in &viewports {
         let (vp_min, vp_max) = vp.clip_rect(game_origin, scale_x, scale_y);
         let clip_min = [vp_min[0].max(game_origin[0]), vp_min[1].max(game_origin[1])];
@@ -1309,12 +1489,33 @@ pub fn draw_overlays(
                     settings.trajectory_alpha,
                     hud.current_frame,
                     hud.trajectory,
+                    hud.trajectory_version,
+                    1,
                     colors,
+                    low_end_mode,
+                    &mut mesh_cache.trajectory_cache,
                 );
             }
             if settings.show_trajectory && settings.trajectory_show_gm_paths {
                 let alpha_byte = (settings.trajectory_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
                 draw_gm_paths(&draw_list, vp, game, game_origin, scale_x, scale_y, alpha_byte, colors);
+            }
+            if settings.show_bullet_prediction && !bullet_tracks.is_empty() {
+                draw_bullet_trajectories(
+                    &draw_list,
+                    vp,
+                    game.room.id,
+                    game_origin,
+                    scale_x,
+                    scale_y,
+                    &bullet_tracks,
+                    bullet_player_now,
+                    &[],
+                    colors,
+                    settings.bullet_prediction_dots,
+                    true,
+                    low_end_mode,
+                );
             }
             if settings.show_hitboxes {
                 draw_hitboxes_opts(
@@ -1381,6 +1582,11 @@ pub fn draw_record_overlays(
 
             draw_list.with_clip_rect_intersect(clip_min, clip_max, || {
                 if params.show_trajectory && !params.trajectory.is_empty() {
+                    let (traj_mode, traj_past, traj_future) = if params.low_end_mode {
+                        (TrajectoryMode::Window, 400, 200)
+                    } else {
+                        (TrajectoryMode::FullRoom, 150, 150)
+                    };
                     draw_trajectory(
                         &draw_list,
                         vp,
@@ -1388,16 +1594,20 @@ pub fn draw_record_overlays(
                         game_origin,
                         scale_x,
                         scale_y,
-                        TrajectoryMode::FullRoom,
-                        150,
-                        150,
+                        traj_mode,
+                        traj_past,
+                        traj_future,
                         true,
                         true,
                         2.0,
                         0.85,
                         params.current_frame,
                         params.trajectory,
+                        params.trajectory_version,
+                        2,
                         params.visual_colors,
+                        params.low_end_mode,
+                        &mut mesh_cache.trajectory_cache,
                     );
                 }
                 if params.show_hitboxes {
@@ -1446,6 +1656,184 @@ pub fn draw_record_overlays(
     }
 }
 
+fn simplify_trajectory_run(pts: &[([f32; 2], bool)]) -> CachedTrajectoryRun {
+    if pts.is_empty() {
+        return CachedTrajectoryRun {
+            bounds: [0.0; 4],
+            pts: Vec::new(),
+        };
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(p, _) in pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+
+    if pts.len() <= 2 {
+        return CachedTrajectoryRun {
+            bounds: [min_x, min_y, max_x, max_y],
+            pts: pts.iter().map(|p| p.0).collect(),
+        };
+    }
+
+    const PERP_EPS_SQ: f32 = 0.15 * 0.15;
+    const DUP_EPS_SQ: f32 = 0.25;
+    let mut out: Vec<([f32; 2], bool)> = Vec::with_capacity(pts.len().min(64));
+    out.push(pts[0]);
+
+    for &cur in &pts[1..pts.len() - 1] {
+        let last = out.last().unwrap().0;
+        let dx_last = cur.0[0] - last[0];
+        let dy_last = cur.0[1] - last[1];
+        if !cur.1 && (dx_last * dx_last + dy_last * dy_last) < DUP_EPS_SQ {
+            continue;
+        }
+
+        while out.len() >= 2 && !out.last().unwrap().1 {
+            let a = out[out.len() - 2].0;
+            let b = out[out.len() - 1].0;
+            let c = cur.0;
+            let acx = c[0] - a[0];
+            let acy = c[1] - a[1];
+            let len_sq = acx * acx + acy * acy;
+            let abx = b[0] - a[0];
+            let aby = b[1] - a[1];
+            let collapse = if len_sq <= 1e-6 {
+                (abx * abx + aby * aby) < DUP_EPS_SQ
+            } else {
+                let t = (abx * acx + aby * acy) / len_sq;
+                if (0.0..=1.0).contains(&t) {
+                    let cross = abx * acy - aby * acx;
+                    (cross * cross) / len_sq < PERP_EPS_SQ
+                } else {
+                    false
+                }
+            };
+            if collapse {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        out.push(cur);
+    }
+
+    let end_pt = pts[pts.len() - 1];
+    while out.len() >= 2 && !out.last().unwrap().1 {
+        let a = out[out.len() - 2].0;
+        let b = out[out.len() - 1].0;
+        let c = end_pt.0;
+        let acx = c[0] - a[0];
+        let acy = c[1] - a[1];
+        let len_sq = acx * acx + acy * acy;
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let collapse = if len_sq <= 1e-6 {
+            (abx * abx + aby * aby) < DUP_EPS_SQ
+        } else {
+            let t = (abx * acx + aby * acy) / len_sq;
+            if (0.0..=1.0).contains(&t) {
+                let cross = abx * acy - aby * acx;
+                (cross * cross) / len_sq < PERP_EPS_SQ
+            } else {
+                false
+            }
+        };
+        if collapse {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    if out.last().map(|p| p.0 != end_pt.0 || end_pt.1).unwrap_or(true) || out.len() < 2 {
+        out.push(end_pt);
+    }
+
+    CachedTrajectoryRun {
+        bounds: [min_x, min_y, max_x, max_y],
+        pts: out.into_iter().map(|p| p.0).collect(),
+    }
+}
+
+fn build_trajectory_span_cache(
+    trajectory: &[Option<TrajectoryPoint>],
+    room_id: i32,
+    range: std::ops::Range<usize>,
+    low_end_mode: bool,
+) -> (Vec<CachedTrajectoryRun>, Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let range_len = range.len();
+    let dense_low_end = low_end_mode && range_len > 250;
+    let mut runs = Vec::new();
+    let mut current_run: Vec<([f32; 2], bool)> = Vec::new();
+    let mut action_pts = Vec::new();
+    let mut raw_dots = Vec::new();
+    let mut prev_pos: Option<[f32; 2]> = None;
+
+    for f in range {
+        let Some(pt) = trajectory.get(f).and_then(|o| *o) else {
+            if !current_run.is_empty() {
+                runs.push(simplify_trajectory_run(&current_run));
+                current_run.clear();
+            }
+            prev_pos = None;
+            continue;
+        };
+        if pt.room_id != room_id || !pt.x.is_finite() || !pt.y.is_finite() {
+            if !current_run.is_empty() {
+                runs.push(simplify_trajectory_run(&current_run));
+                current_run.clear();
+            }
+            prev_pos = None;
+            continue;
+        }
+
+        let pos = [pt.x, pt.y];
+        if let Some(prev) = prev_pos {
+            let dx = pos[0] - prev[0];
+            let dy = pos[1] - prev[1];
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > 96.0 * 96.0 {
+                if !current_run.is_empty() {
+                    runs.push(simplify_trajectory_run(&current_run));
+                    current_run.clear();
+                }
+            } else if !pt.is_action_frame && dist_sq < 0.0025 {
+                // Stationary non-action frame: keep previous vertex, skip redundant dot/vertex
+                continue;
+            }
+        }
+
+        current_run.push((pos, pt.is_action_frame));
+        if pt.is_action_frame {
+            action_pts.push(pos);
+        } else if !dense_low_end {
+            raw_dots.push(pos);
+        }
+        prev_pos = Some(pos);
+    }
+
+    if !current_run.is_empty() {
+        runs.push(simplify_trajectory_run(&current_run));
+    }
+
+    const MAX_SPAN_DOTS: usize = 240;
+    let dots = if raw_dots.len() > MAX_SPAN_DOTS {
+        let stride = (raw_dots.len() + MAX_SPAN_DOTS - 1) / MAX_SPAN_DOTS;
+        raw_dots.into_iter().step_by(stride).collect()
+    } else {
+        raw_dots
+    };
+
+    (runs, action_pts, dots)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_trajectory(
     draw_list: &imgui::DrawListMut<'_>,
     vp: &RoomViewport,
@@ -1462,21 +1850,27 @@ fn draw_trajectory(
     alpha: f32,
     current_frame: usize,
     trajectory: &[Option<TrajectoryPoint>],
+    traj_version: u64,
+    source_tag: u8,
     colors: &VisualColors,
+    low_end_mode: bool,
+    cache: &mut TrajectoryRenderCache,
 ) {
-    let total = trajectory.len();
-    if total == 0 {
+    if trajectory.is_empty() {
         return;
     }
 
-    let (win_start, win_end) = match trajectory_mode {
-        TrajectoryMode::FullRoom => (0usize, total),
-        TrajectoryMode::Window => {
-            let s = current_frame.saturating_sub(window_past);
-            let e = (current_frame + window_future + 1).min(total);
-            (s, e)
-        },
-    };
+    cache.update_if_needed(
+        source_tag,
+        room_id,
+        traj_version,
+        current_frame,
+        trajectory_mode,
+        window_past,
+        window_future,
+        low_end_mode,
+        trajectory,
+    );
 
     let alpha_byte = (alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
     let past_rgb = VisualColors::rgb_u8(colors.traj_past);
@@ -1497,57 +1891,76 @@ fn draw_trajectory(
         alpha_byte,
     );
     let action_col = ImColor32::from_rgba(act_rgb[0], act_rgb[1], act_rgb[2], alpha_byte);
+    let bounds = vp.visible_room_bounds(96.0);
 
-    let draw_span = |range: std::ops::Range<usize>, line_col: ImColor32, dot_col: ImColor32| {
-        let mut prev: Option<(f32, f32, [f32; 2])> = None;
-        for f in range {
-            let Some(pt) = trajectory.get(f).and_then(|o| *o) else {
-                prev = None;
+    let in_bounds = |pt: [f32; 2]| -> bool {
+        f64::from(pt[0]) >= bounds[0]
+            && f64::from(pt[0]) <= bounds[2]
+            && f64::from(pt[1]) >= bounds[1]
+            && f64::from(pt[1]) <= bounds[3]
+    };
+
+    let draw_runs = |runs: &[CachedTrajectoryRun], line_col: ImColor32| {
+        if !show_path {
+            return;
+        }
+        for run in runs {
+            if run.pts.len() < 2 {
                 continue;
-            };
-            if pt.room_id != room_id {
-                prev = None;
+            }
+            if f64::from(run.bounds[2]) < bounds[0]
+                || f64::from(run.bounds[0]) > bounds[2]
+                || f64::from(run.bounds[3]) < bounds[1]
+                || f64::from(run.bounds[1]) > bounds[3]
+            {
                 continue;
             }
-            let screen = vp.room_to_screen(f64::from(pt.x), f64::from(pt.y), game_origin, scale_x, scale_y);
-            if show_path {
-                if let Some((px, py, prev_screen)) = prev {
-                    let dist_sq = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
-                    // Break trajectory line on room wraps or teleports
-                    if dist_sq <= 96.0 * 96.0 {
-                        draw_list
-                            .add_line(prev_screen, screen, line_col)
-                            .thickness(thickness)
-                            .build();
-                    }
-                }
-            }
-            if show_dots {
-                if pt.is_action_frame {
-                    draw_list
-                        .add_circle(screen, (thickness * 1.4).max(2.5), action_col)
-                        .filled(true)
-                        .build();
-                } else {
-                    draw_list.add_circle(screen, 1.6, dot_col).filled(true).build();
-                }
-            }
-            prev = Some((pt.x, pt.y, screen));
+            let screen_pts: Vec<[f32; 2]> = run
+                .pts
+                .iter()
+                .map(|&p| vp.room_to_screen(f64::from(p[0]), f64::from(p[1]), game_origin, scale_x, scale_y))
+                .collect();
+            draw_list.add_polyline(screen_pts, line_col).thickness(thickness).build();
         }
     };
 
-    let cur = current_frame.min(total);
-    if win_start < cur {
-        draw_span(win_start..(cur + 1).min(win_end), past_col, dot_past_col);
-    }
-    if cur < win_end {
-        draw_span(cur..win_end, future_col, dot_future_col);
-    }
+    let draw_dots_and_actions = |dots: &[[f32; 2]], actions: &[[f32; 2]], dot_col: ImColor32| {
+        if !show_dots {
+            return;
+        }
+        for &p in dots {
+            if !in_bounds(p) {
+                continue;
+            }
+            let screen = vp.room_to_screen(f64::from(p[0]), f64::from(p[1]), game_origin, scale_x, scale_y);
+            draw_list
+                .add_rect([screen[0] - 1.5, screen[1] - 1.5], [screen[0] + 1.5, screen[1] + 1.5], dot_col)
+                .filled(true)
+                .build();
+        }
+        let act_radius = (thickness * 1.4).max(2.5);
+        for &p in actions {
+            if !in_bounds(p) {
+                continue;
+            }
+            let screen = vp.room_to_screen(f64::from(p[0]), f64::from(p[1]), game_origin, scale_x, scale_y);
+            draw_list
+                .add_circle(screen, act_radius, action_col)
+                .num_segments(8)
+                .filled(true)
+                .build();
+        }
+    };
+
+    draw_runs(&cache.past_runs, past_col);
+    draw_runs(&cache.future_runs, future_col);
+    draw_dots_and_actions(&cache.dots_past, &cache.action_past, dot_past_col);
+    draw_dots_and_actions(&cache.dots_future, &cache.action_future, dot_future_col);
 
     // Highlight current frame player marker
-    if let Some(Some(cur_pt)) = trajectory.get(cur) {
-        if cur_pt.room_id == room_id {
-            let s = vp.room_to_screen(f64::from(cur_pt.x), f64::from(cur_pt.y), game_origin, scale_x, scale_y);
+    if let Some(cur_pt) = cache.current_pt {
+        if in_bounds(cur_pt) {
+            let s = vp.room_to_screen(f64::from(cur_pt[0]), f64::from(cur_pt[1]), game_origin, scale_x, scale_y);
             draw_list
                 .add_circle(s, 4.5, ImColor32::from_rgba(255, 255, 255, 235))
                 .thickness(1.5)
@@ -1622,6 +2035,401 @@ fn draw_gm_paths(
             scale_y,
         );
         draw_list.add_circle(cur, 3.5, node_col).filled(true).build();
+    }
+}
+
+pub fn extrapolate_kinematic_steps(
+    x0: f64,
+    y0: f64,
+    hspeed0: f64,
+    vspeed0: f64,
+    speed0: f64,
+    friction: f64,
+    gravity: f64,
+    gravity_dir_deg: f64,
+    horizon: usize,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Vec<PredictedBulletStep> {
+    let mut points = Vec::with_capacity(horizon + 1);
+    if !x0.is_finite() || !y0.is_finite() {
+        return points;
+    }
+    points.push(PredictedBulletStep {
+        step_offset: 0,
+        x: x0 as f32,
+        y: y0 as f32,
+    });
+
+    let mut x = x0;
+    let mut y = y0;
+    let mut hspeed = if hspeed0.is_finite() { hspeed0 } else { 0.0 };
+    let mut vspeed = if vspeed0.is_finite() { vspeed0 } else { 0.0 };
+    let mut speed = if speed0.is_finite() { speed0 } else { hspeed.hypot(vspeed) };
+    let fric = if friction.is_finite() { friction } else { 0.0 };
+    let grav = if gravity.is_finite() { gravity } else { 0.0 };
+    let grav_rad = if gravity_dir_deg.is_finite() {
+        gravity_dir_deg.to_radians()
+    } else {
+        270.0f64.to_radians()
+    };
+    let gx = grav_rad.cos() * grav;
+    let gy = grav_rad.sin() * grav;
+
+    for step in 1..=horizon {
+        if fric != 0.0 && speed != 0.0 {
+            if speed >= 0.0 {
+                if fric > speed {
+                    speed = 0.0;
+                    hspeed = 0.0;
+                    vspeed = 0.0;
+                } else {
+                    let new_speed = speed - fric;
+                    let ratio = if speed.abs() > 1e-12 { new_speed / speed } else { 0.0 };
+                    speed = new_speed;
+                    hspeed *= ratio;
+                    vspeed *= ratio;
+                }
+            } else if fric > -speed {
+                speed = 0.0;
+                hspeed = 0.0;
+                vspeed = 0.0;
+            } else {
+                let new_speed = speed + fric;
+                let ratio = if speed.abs() > 1e-12 { new_speed / speed } else { 0.0 };
+                speed = new_speed;
+                hspeed *= ratio;
+                vspeed *= ratio;
+            }
+        }
+        if grav != 0.0 {
+            hspeed += gx;
+            vspeed -= gy;
+            speed = hspeed.hypot(vspeed);
+        }
+        x += hspeed;
+        y += vspeed;
+        if !x.is_finite() || !y.is_finite() || x < min_x || x > max_x || y < min_y || y > max_y {
+            break;
+        }
+        points.push(PredictedBulletStep {
+            step_offset: step,
+            x: x as f32,
+            y: y as f32,
+        });
+    }
+    points
+}
+
+pub fn predict_bullet_tracks_kinematic(
+    game: &Game,
+    classifier: &ObjectClassifier,
+    horizon: usize,
+    include_other: bool,
+    max_tracks: usize,
+    focus_point: Option<(f64, f64)>,
+) -> Vec<PredictedBulletTrack> {
+    if horizon == 0 || max_tracks == 0 {
+        return Vec::new();
+    }
+
+    let focus = focus_point.unwrap_or((f64::from(game.room.width) * 0.5, f64::from(game.room.height) * 0.5));
+    let min_x = -240.0;
+    let min_y = -240.0;
+    let max_x = f64::from(game.room.width.max(1)) + 240.0;
+    let max_y = f64::from(game.room.height.max(1)) + 240.0;
+
+    let mut candidates: Vec<(f64, usize)> = Vec::new();
+    let mut iter = game.room.instance_list.iter_by_drawing();
+    while let Some(handle) = iter.next(&game.room.instance_list) {
+        let inst = game.room.instance_list.get(handle);
+        let obj_id = inst.object_index.get();
+        let cat = classifier.category_of(obj_id);
+        if cat != HitboxCategory::Hazard && !(include_other && cat == HitboxCategory::Other) {
+            continue;
+        }
+        let ix = inst.x.get().into_inner();
+        let iy = inst.y.get().into_inner();
+        if !ix.is_finite() || !iy.is_finite() {
+            continue;
+        }
+        let has_vel = inst.hspeed.get().into_inner().abs() > 1e-4
+            || inst.vspeed.get().into_inner().abs() > 1e-4
+            || inst.gravity.get().into_inner().abs() > 1e-5;
+        let path_id = inst.path_index.get();
+        let has_path = path_id >= 0
+            && inst.path_speed.get().into_inner().abs() > 1e-6
+            && game
+                .assets
+                .paths
+                .get_asset(path_id)
+                .map(|p| p.length != Real::from(0.0) && !p.control_nodes.is_empty())
+                .unwrap_or(false);
+        if !has_vel && !has_path {
+            continue;
+        }
+        let dist_sq = (ix - focus.0).powi(2) + (iy - focus.1).powi(2);
+        candidates.push((dist_sq, handle));
+    }
+
+    if candidates.len() > max_tracks {
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.truncate(max_tracks);
+    }
+
+    let mut tracks = Vec::with_capacity(candidates.len());
+    for (_, handle) in candidates {
+        let inst = game.room.instance_list.get(handle);
+        let x0 = inst.x.get().into_inner();
+        let y0 = inst.y.get().into_inner();
+        let path_id = inst.path_index.get();
+        let active_path = if path_id >= 0 && inst.path_speed.get().into_inner().abs() > 1e-6 {
+            game.assets
+                .paths
+                .get_asset(path_id)
+                .filter(|p| p.length != Real::from(0.0) && !p.control_nodes.is_empty())
+        } else {
+            None
+        };
+
+        let points = if let Some(path) = active_path {
+            let mut pts = Vec::with_capacity(horizon + 1);
+            pts.push(PredictedBulletStep {
+                step_offset: 0,
+                x: x0 as f32,
+                y: y0 as f32,
+            });
+            let mut p_pos = inst.path_position.get();
+            let mut p_spd = inst.path_speed.get();
+            let p_scale = inst.path_scale.get();
+            let p_orient_rad = inst.path_orientation.get().to_radians();
+            let sin_a = p_orient_rad.sin().into_inner();
+            let cos_a = p_orient_rad.cos().into_inner();
+            let p_endaction = inst.path_endaction.get();
+            let mut p_xstart = inst.path_xstart.get();
+            let mut p_ystart = inst.path_ystart.get();
+            let mut active = true;
+
+            for step in 1..=horizon {
+                if !active || p_scale == Real::from(0.0) {
+                    break;
+                }
+                let point_speed = path.get_point(p_pos).speed;
+                let offset = p_spd * (point_speed / Real::from(100.0)) / (path.length * p_scale);
+                let new_pos = p_pos + offset;
+                if new_pos <= Real::from(0.0) || new_pos >= Real::from(1.0) {
+                    let reversed = new_pos < Real::from(0.0);
+                    let opposite = if reversed { new_pos + Real::from(1.0) } else { new_pos - Real::from(1.0) };
+                    match p_endaction {
+                        1 => {
+                            p_pos = opposite;
+                        },
+                        2 => {
+                            let start_p = if reversed { Real::from(1.0) } else { Real::from(0.0) };
+                            let end_p = if reversed { Real::from(0.0) } else { Real::from(1.0) };
+                            p_pos = opposite;
+                            let sp = path.get_point(start_p);
+                            let ep = path.get_point(end_p);
+                            let mut size_h = (ep.x - sp.x).into_inner();
+                            let mut size_v = (ep.y - sp.y).into_inner();
+                            crate::util::rotate_around_center(&mut size_h, &mut size_v, sin_a, cos_a);
+                            p_xstart += Real::from(size_h) * p_scale;
+                            p_ystart += Real::from(size_v) * p_scale;
+                        },
+                        3 => {
+                            p_pos = Real::from(1.0) - opposite;
+                            p_spd = if reversed { p_spd.abs() } else { -p_spd.abs() };
+                        },
+                        _ => {
+                            p_pos = Real::from(1.0);
+                            active = false;
+                        },
+                    }
+                } else {
+                    p_pos = new_pos;
+                }
+
+                let mut pt = path.get_point(p_pos);
+                pt.x -= path.start.x;
+                pt.y -= path.start.y;
+                pt.x *= p_scale;
+                pt.y *= p_scale;
+                let mut rx = pt.x.into_inner();
+                let mut ry = pt.y.into_inner();
+                crate::util::rotate_around_center(&mut rx, &mut ry, sin_a, cos_a);
+                let nx = rx + p_xstart.into_inner();
+                let ny = ry + p_ystart.into_inner();
+                if !nx.is_finite() || !ny.is_finite() || nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+                    break;
+                }
+                pts.push(PredictedBulletStep {
+                    step_offset: step,
+                    x: nx as f32,
+                    y: ny as f32,
+                });
+            }
+            pts
+        } else {
+            extrapolate_kinematic_steps(
+                x0,
+                y0,
+                inst.hspeed.get().into_inner(),
+                inst.vspeed.get().into_inner(),
+                inst.speed.get().into_inner(),
+                inst.friction.get().into_inner(),
+                inst.gravity.get().into_inner(),
+                inst.gravity_direction.get().into_inner(),
+                horizon,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            )
+        };
+
+        if points.len() >= 2 {
+            let p0 = points[0];
+            let max_disp = points
+                .iter()
+                .map(|p| (p.x - p0.x).hypot(p.y - p0.y))
+                .fold(0.0f32, f32::max);
+            if max_disp >= 0.25 {
+                tracks.push(PredictedBulletTrack {
+                    inst_id: inst.id.get(),
+                    room_id: game.room.id,
+                    spawned_in_future: false,
+                    points,
+                });
+            }
+        }
+    }
+    tracks
+}
+
+pub fn draw_bullet_trajectories(
+    draw_list: &imgui::DrawListMut<'_>,
+    vp: &RoomViewport,
+    room_id: i32,
+    game_origin: [f32; 2],
+    scale_x: f32,
+    scale_y: f32,
+    tracks: &[PredictedBulletTrack],
+    player_now: Option<(f32, f32)>,
+    player_future: &[(usize, f32, f32)],
+    colors: &VisualColors,
+    show_dots: bool,
+    show_danger: bool,
+    low_end_mode: bool,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+
+    let rgb = VisualColors::rgb_u8(colors.traj_bullet);
+    let bounds = vp.visible_room_bounds(96.0);
+    let in_bounds = |x: f32, y: f32| -> bool {
+        f64::from(x) >= bounds[0]
+            && f64::from(x) <= bounds[2]
+            && f64::from(y) >= bounds[1]
+            && f64::from(y) <= bounds[3]
+    };
+
+    for track in tracks {
+        if track.room_id != room_id || track.points.len() < 2 {
+            continue;
+        }
+        if !track.points.iter().any(|p| in_bounds(p.x, p.y)) {
+            continue;
+        }
+
+        let total_pts = track.points.len();
+        let mut prev: Option<(f32, f32, [f32; 2])> = None;
+        let mut last_seg: Option<([f32; 2], [f32; 2])> = None;
+        let mut closest_risk: Option<(f32, [f32; 2])> = None;
+
+        for (idx, pt) in track.points.iter().enumerate() {
+            let s = vp.room_to_screen(f64::from(pt.x), f64::from(pt.y), game_origin, scale_x, scale_y);
+            let t = if total_pts > 1 {
+                idx as f32 / (total_pts - 1) as f32
+            } else {
+                0.0
+            };
+            let alpha = (215.0 - 140.0 * t).round().clamp(70.0, 225.0) as u8;
+            let seg_col = ImColor32::from_rgba(rgb[0], rgb[1], rgb[2], alpha);
+
+            if let Some((px, py, ps)) = prev {
+                let dist = (pt.x - px).hypot(pt.y - py);
+                if dist <= 128.0 {
+                    draw_list.add_line(ps, s, seg_col).thickness(1.5).build();
+                    if dist >= 0.2 {
+                        last_seg = Some((ps, s));
+                    }
+                }
+            }
+
+            if idx == 0 && track.spawned_in_future {
+                draw_list
+                    .add_circle(s, 3.5, ImColor32::from_rgba(255, 210, 75, 235))
+                    .thickness(1.4)
+                    .build();
+            }
+
+            if show_dots && !low_end_mode && pt.step_offset > 0 && pt.step_offset % 5 == 0 {
+                draw_list
+                    .add_circle(s, 2.0, ImColor32::from_rgba(rgb[0], rgb[1], rgb[2], alpha.saturating_add(20)))
+                    .filled(true)
+                    .build();
+            }
+
+            if show_danger && pt.step_offset > 0 {
+                let p_ref = player_future
+                    .iter()
+                    .find(|(step, _, _)| *step == pt.step_offset)
+                    .map(|&(_, x, y)| (x, y))
+                    .or(player_now);
+                if let Some((px, py)) = p_ref {
+                    let d = (pt.x - px).hypot(pt.y - py);
+                    if d <= 14.0 && closest_risk.map(|(cur, _)| d < cur).unwrap_or(true) {
+                        closest_risk = Some((d, s));
+                    }
+                }
+            }
+
+            prev = Some((pt.x, pt.y, s));
+        }
+
+        if let Some((a, b)) = last_seg {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len >= 3.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let head_len = 5.0f32;
+                let cos_a = 0.8829f32; // cos(28 deg)
+                let sin_a = 0.4695f32; // sin(28 deg)
+                let w1 = [
+                    b[0] - head_len * (ux * cos_a - uy * sin_a),
+                    b[1] - head_len * (ux * sin_a + uy * cos_a),
+                ];
+                let w2 = [
+                    b[0] - head_len * (ux * cos_a + uy * sin_a),
+                    b[1] - head_len * (-ux * sin_a + uy * cos_a),
+                ];
+                let arrow_col = ImColor32::from_rgba(rgb[0], rgb[1], rgb[2], 195);
+                draw_list.add_line(b, w1, arrow_col).thickness(1.3).build();
+                draw_list.add_line(b, w2, arrow_col).thickness(1.3).build();
+            }
+        }
+
+        if let Some((_, risk_screen)) = closest_risk {
+            draw_list
+                .add_circle(risk_screen, 5.5, ImColor32::from_rgba(255, 45, 45, 240))
+                .thickness(1.8)
+                .build();
+        }
     }
 }
 
@@ -2128,19 +2936,17 @@ fn draw_visual_triggers(
 
         if show_labels && drawn_labels < 48 {
             drawn_labels += 1;
-            let name = game
-                .assets
-                .objects
-                .get_asset(obj_id)
-                .map(|o| o.name.decode(game.encoding).replace('\0', ""))
-                .unwrap_or_else(|| format!("obj_{}", obj_id));
+            let name: std::borrow::Cow<'_, str> = classifier
+                .object_name(obj_id)
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(format!("obj_{}", obj_id)));
             let pill_max = [label_pos[0] + name.len() as f32 * 6.8 + 6.0, label_pos[1] + 14.0];
             draw_list
                 .add_rect([label_pos[0] - 2.0, label_pos[1] - 1.0], pill_max, ImColor32::from_rgba(10, 12, 18, 200))
                 .rounding(3.0)
                 .filled(true)
                 .build();
-            draw_list.add_text([label_pos[0] + 1.0, label_pos[1]], outline_col, &name);
+            draw_list.add_text([label_pos[0] + 1.0, label_pos[1]], outline_col, name.as_ref());
         }
     }
 }
@@ -2630,5 +3436,73 @@ mod tests {
 
         let inst = Instance::new_dummy(None);
         assert_eq!(inst.last_collision_mask.get(), -1);
+    }
+
+    #[test]
+    fn kinematic_bullet_extrapolation_handles_gravity_and_friction() {
+        let straight = extrapolate_kinematic_steps(10.0, 20.0, 3.0, -4.0, 5.0, 0.0, 0.0, 270.0, 4, -100.0, -100.0, 500.0, 500.0);
+        assert_eq!(straight.len(), 5);
+        assert_eq!(straight[0].step_offset, 0);
+        assert!((straight[0].x - 10.0).abs() < 1e-5);
+        assert!((straight[4].x - 22.0).abs() < 1e-5);
+        assert!((straight[4].y - 4.0).abs() < 1e-5);
+
+        // Downward gravity (270 deg => sin = -1 => vspeed increases by +0.5/frame)
+        let arc = extrapolate_kinematic_steps(0.0, 0.0, 2.0, -1.0, 2.236, 0.0, 0.5, 270.0, 3, -100.0, -100.0, 500.0, 500.0);
+        assert_eq!(arc.len(), 4);
+        assert!((arc[1].y - (-0.5)).abs() < 1e-4);
+        assert!((arc[2].y - (-0.5)).abs() < 1e-4);
+        assert!((arc[3].y - 0.0).abs() < 1e-4);
+
+        // Friction = 1.5 on speed 3.0 => stops after 2 frames
+        let fric = extrapolate_kinematic_steps(0.0, 0.0, 3.0, 0.0, 3.0, 1.5, 0.0, 270.0, 4, -100.0, -100.0, 500.0, 500.0);
+        assert_eq!(fric.len(), 5);
+        assert!((fric[1].x - 1.5).abs() < 1e-4);
+        assert!((fric[2].x - 1.5).abs() < 1e-4);
+        assert!((fric[4].x - 1.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn trajectory_cache_simplifies_collinear_splits_teleports_and_caps_dots() {
+        let mut traj: Vec<Option<TrajectoryPoint>> = Vec::new();
+        // Straight run of 50 frames along X (collinear) with one action frame at i=25
+        for i in 0..50 {
+            traj.push(Some(TrajectoryPoint {
+                room_id: 1,
+                x: 100.0 + i as f32 * 3.0,
+                y: 200.0,
+                is_action_frame: i == 25,
+            }));
+        }
+        // Teleport jump (>96 px) at i=50..55 in same room
+        for i in 0..5 {
+            traj.push(Some(TrajectoryPoint {
+                room_id: 1,
+                x: 500.0 + i as f32 * 2.0,
+                y: 400.0,
+                is_action_frame: false,
+            }));
+        }
+
+        let (runs, actions, dots) = build_trajectory_span_cache(&traj, 1, 0..traj.len(), false);
+        assert_eq!(runs.len(), 2, "teleport should split into 2 polyline runs");
+        assert!(runs[0].pts.len() <= 3, "collinear run should collapse intermediate non-action vertices (got {})", runs[0].pts.len());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0], [100.0 + 25.0 * 3.0, 200.0]);
+        assert!(!dots.is_empty());
+
+        // Long trajectory of 1000 moving points -> dots should be capped to <= 240
+        let long_traj: Vec<Option<TrajectoryPoint>> = (0..1000)
+            .map(|i| {
+                Some(TrajectoryPoint {
+                    room_id: 2,
+                    x: i as f32 * 1.5,
+                    y: (i as f32 * 0.1).sin() * 20.0,
+                    is_action_frame: false,
+                })
+            })
+            .collect();
+        let (_lruns, _lacts, ldots) = build_trajectory_span_cache(&long_traj, 2, 0..1000, false);
+        assert!(ldots.len() <= 240, "expected capped dots <= 240, got {}", ldots.len());
     }
 }

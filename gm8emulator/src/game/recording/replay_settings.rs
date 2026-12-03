@@ -75,6 +75,12 @@ pub struct ReplaySettings {
     pub trajectory_thickness: f32,
     pub trajectory_alpha: f32,
 
+    // Boss / Avoidance Bullet Trajectory Prediction
+    pub show_bullet_prediction: bool,
+    pub bullet_prediction_frames: usize,
+    pub bullet_prediction_all_moving: bool,
+    pub bullet_prediction_dots: bool,
+
     // FPS & Playback speed
     pub show_fps_overlay: bool,
     pub use_custom_fps: bool,
@@ -109,6 +115,10 @@ impl ReplaySettings {
             trajectory_show_dots: true,
             trajectory_thickness: 2.0,
             trajectory_alpha: 0.85,
+            show_bullet_prediction: false,
+            bullet_prediction_frames: 25,
+            bullet_prediction_all_moving: false,
+            bullet_prediction_dots: true,
             show_fps_overlay: true,
             use_custom_fps: false,
             custom_fps: 50.0,
@@ -164,6 +174,20 @@ impl ReplaySettings {
                 }
                 if let Some(v) = sec.get("alpha").and_then(|s| s.parse::<f32>().ok()) {
                     settings.trajectory_alpha = v.clamp(0.1, 1.0);
+                }
+            }
+            if let Some(sec) = ini.section(Some("bullet_prediction")) {
+                if let Some(v) = sec.get("enabled") {
+                    settings.show_bullet_prediction = parse_bool(v);
+                }
+                if let Some(v) = sec.get("frames").and_then(|s| s.trim().parse::<usize>().ok()) {
+                    settings.bullet_prediction_frames = v.clamp(5, 60);
+                }
+                if let Some(v) = sec.get("all_moving") {
+                    settings.bullet_prediction_all_moving = parse_bool(v);
+                }
+                if let Some(v) = sec.get("show_dots") {
+                    settings.bullet_prediction_dots = parse_bool(v);
                 }
             }
             if let Some(sec) = ini.section(Some("fps")) {
@@ -251,6 +275,12 @@ impl ReplaySettings {
             .set("show_dots", b(self.trajectory_show_dots))
             .set("thickness", format!("{:.2}", self.trajectory_thickness))
             .set("alpha", format!("{:.2}", self.trajectory_alpha));
+
+        ini.with_section(Some("bullet_prediction"))
+            .set("enabled", b(self.show_bullet_prediction))
+            .set("frames", self.bullet_prediction_frames.clamp(5, 60).to_string())
+            .set("all_moving", b(self.bullet_prediction_all_moving))
+            .set("show_dots", b(self.bullet_prediction_dots));
 
         ini.with_section(Some("fps"))
             .set("show_fps_overlay", b(self.show_fps_overlay))
@@ -479,6 +509,57 @@ impl ReplaySettingsWindow {
                         frame.text_colored(
                             [act_c[0], act_c[1], act_c[2], 1.0],
                             tr(lang, "Action", "Действ."),
+                        );
+                    }
+
+                    frame.separator();
+                    changed |= frame.checkbox(
+                        format!(
+                            "{}##rep_bp_enable",
+                            tr(
+                                lang,
+                                "Predict Boss & Bullet Trajectories",
+                                "Предсказание пуль (Боссы / Avoidance)"
+                            )
+                        ),
+                        &mut settings.show_bullet_prediction,
+                    );
+                    frame.same_line();
+                    colors_changed |= frame
+                        .color_edit3_config("##rep_col_tbul", &mut client_settings.visual_colors.traj_bullet)
+                        .inputs(false)
+                        .build();
+                    if settings.show_bullet_prediction {
+                        let mut bp_hor = settings.bullet_prediction_frames as i32;
+                        if frame
+                            .slider_config(
+                                format!("{}##rep_bp_hor", tr(lang, "Bullet Lookahead", "Горизонт пуль")),
+                                5,
+                                60,
+                            )
+                            .display_format("%d f")
+                            .build(&mut bp_hor)
+                        {
+                            settings.bullet_prediction_frames = bp_hor.clamp(5, 60) as usize;
+                            changed = true;
+                        }
+                        changed |= frame.checkbox(
+                            format!(
+                                "{}##rep_bp_all",
+                                tr(
+                                    lang,
+                                    "Include All Moving Non-Player Objects",
+                                    "Все движущиеся объекты"
+                                )
+                            ),
+                            &mut settings.bullet_prediction_all_moving,
+                        );
+                        changed |= frame.checkbox(
+                            format!(
+                                "{}##rep_bp_dots",
+                                tr(lang, "Timing Dots (every 5f)", "Точки времени (каждые 5к)")
+                            ),
+                            &mut settings.bullet_prediction_dots,
                         );
                     }
                     frame.spacing();
@@ -855,6 +936,10 @@ mod tests {
         cfg.show_trajectory = false;
         cfg.trajectory_show_path = false;
         cfg.trajectory_show_gm_paths = true;
+        cfg.show_bullet_prediction = true;
+        cfg.bullet_prediction_frames = 35;
+        cfg.bullet_prediction_all_moving = true;
+        cfg.bullet_prediction_dots = false;
         cfg.player_object_override = Some(3);
         cfg.player_mask_override = Some(42);
         cfg.save();
@@ -863,6 +948,10 @@ mod tests {
         assert!(!loaded.show_trajectory);
         assert!(!loaded.trajectory_show_path);
         assert!(loaded.trajectory_show_gm_paths);
+        assert!(loaded.show_bullet_prediction);
+        assert_eq!(loaded.bullet_prediction_frames, 35);
+        assert!(loaded.bullet_prediction_all_moving);
+        assert!(!loaded.bullet_prediction_dots);
         assert_eq!(loaded.player_object_override, Some(3));
         assert_eq!(loaded.player_mask_override, Some(42));
 

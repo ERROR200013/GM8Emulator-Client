@@ -347,16 +347,231 @@ impl UiCustomFunction for imgui::Ui {
     }
 }
 
+pub fn ramen_mb_to_imgui(btn: ramen::input::MouseButton) -> imgui::MouseButton {
+    match btn {
+        ramen::input::MouseButton::Left => imgui::MouseButton::Left,
+        ramen::input::MouseButton::Right => imgui::MouseButton::Right,
+        ramen::input::MouseButton::Middle => imgui::MouseButton::Middle,
+    }
+}
+
+fn is_releasable_imgui_key(key: imgui::Key) -> bool {
+    !matches!(
+        key,
+        imgui::Key::MouseLeft
+            | imgui::Key::MouseRight
+            | imgui::Key::MouseMiddle
+            | imgui::Key::MouseX1
+            | imgui::Key::MouseX2
+            | imgui::Key::MouseWheelX
+            | imgui::Key::MouseWheelY
+            | imgui::Key::ReservedForModCtrl
+            | imgui::Key::ReservedForModShift
+            | imgui::Key::ReservedForModAlt
+            | imgui::Key::ReservedForModSuper
+            | imgui::Key::ModShortcut
+    )
+}
+
 pub trait IoCustomFunctions {
     fn clear_inputs(&mut self);
+    fn set_focus(&mut self, focused: bool);
+    fn sync_platform_inputs(&mut self, release_stuck_mouse: bool);
+    fn sync_window_cursor_pos(&mut self, window: &ramen::window::Window, fallback: Option<[f32; 2]>);
 }
 
 impl IoCustomFunctions for imgui::Io {
     fn clear_inputs(&mut self) {
+        let saved_pos = self.mouse_pos;
+        let has_valid_pos = saved_pos[0].is_finite()
+            && saved_pos[1].is_finite()
+            && saved_pos[0] > -1.0e30
+            && saved_pos[1] > -1.0e30;
+
+        for &key in imgui::Key::VARIANTS.iter() {
+            if is_releasable_imgui_key(key) {
+                self.add_key_event(key, false);
+            }
+        }
+        for &btn in imgui::MouseButton::VARIANTS.iter() {
+            self.add_mouse_button_event(btn, false);
+        }
+
+        unsafe {
+            let raw = self as *mut imgui::Io as *mut c::ImGuiIO;
+            c::ImGuiIO_ClearInputKeys(raw);
+            c::ImGuiIO_ClearInputCharacters(raw);
+        }
+
         self.keys_down = [false; c::ImGuiKey_COUNT as usize];
         self.mouse_down = [false; 5];
+
+        if has_valid_pos {
+            self.mouse_pos = saved_pos;
+            self.add_mouse_pos_event(saved_pos);
+        }
+    }
+
+    fn set_focus(&mut self, focused: bool) {
+        unsafe {
+            c::ImGuiIO_AddFocusEvent(self as *mut imgui::Io as *mut c::ImGuiIO, focused);
+        }
+        if !focused {
+            self.clear_inputs();
+        }
+    }
+
+    fn sync_platform_inputs(&mut self, release_stuck_mouse: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(vkey: i32) -> i16;
+                fn GetSystemMetrics(n_index: i32) -> i32;
+            }
+
+            let vk_down = |vk: i32| -> bool { unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 } };
+
+            let lshift = vk_down(0xA0);
+            let rshift = vk_down(0xA1);
+            let lctrl = vk_down(0xA2);
+            let rctrl = vk_down(0xA3);
+            let lalt = vk_down(0xA4);
+            let ralt = vk_down(0xA5);
+            let lwin = vk_down(0x5B);
+            let rwin = vk_down(0x5C);
+
+            self.add_key_event(imgui::Key::LeftShift, lshift);
+            self.add_key_event(imgui::Key::RightShift, rshift);
+            self.add_key_event(imgui::Key::ModShift, lshift || rshift);
+            self.add_key_event(imgui::Key::LeftCtrl, lctrl);
+            self.add_key_event(imgui::Key::RightCtrl, rctrl);
+            self.add_key_event(imgui::Key::ModCtrl, lctrl || rctrl);
+            self.add_key_event(imgui::Key::LeftAlt, lalt);
+            self.add_key_event(imgui::Key::RightAlt, ralt);
+            self.add_key_event(imgui::Key::ModAlt, lalt || ralt);
+            self.add_key_event(imgui::Key::LeftSuper, lwin);
+            self.add_key_event(imgui::Key::RightSuper, rwin);
+            self.add_key_event(imgui::Key::ModSuper, lwin || rwin);
+
+            if release_stuck_mouse {
+                let swapped = unsafe { GetSystemMetrics(23) != 0 };
+                let left_down = if swapped { vk_down(0x02) } else { vk_down(0x01) };
+                let right_down = if swapped { vk_down(0x01) } else { vk_down(0x02) };
+                let mid_down = vk_down(0x04);
+                for &(btn, down) in &[
+                    (imgui::MouseButton::Left, left_down),
+                    (imgui::MouseButton::Right, right_down),
+                    (imgui::MouseButton::Middle, mid_down),
+                ] {
+                    if !down {
+                        self.add_mouse_button_event(btn, false);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = release_stuck_mouse;
+        }
+    }
+
+    fn sync_window_cursor_pos(&mut self, window: &ramen::window::Window, fallback: Option<[f32; 2]>) {
+        #[cfg(target_os = "windows")]
+        {
+            #[repr(C)]
+            struct Point {
+                x: i32,
+                y: i32,
+            }
+            #[repr(C)]
+            struct Rect {
+                left: i32,
+                top: i32,
+                right: i32,
+                bottom: i32,
+            }
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetCursorPos(lp_point: *mut Point) -> i32;
+                fn ScreenToClient(hwnd: *mut std::ffi::c_void, lp_point: *mut Point) -> i32;
+                fn GetClientRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut Rect) -> i32;
+            }
+            let hwnd = window.hwnd().cast::<std::ffi::c_void>();
+            let mut pt = Point { x: 0, y: 0 };
+            let mut rc = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe {
+                if !hwnd.is_null()
+                    && GetCursorPos(&mut pt) != 0
+                    && ScreenToClient(hwnd, &mut pt) != 0
+                    && GetClientRect(hwnd, &mut rc) != 0
+                {
+                    if pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom {
+                        self.add_mouse_pos_event([pt.x as f32, pt.y as f32]);
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = window;
+        if let Some(pos) = fallback {
+            self.add_mouse_pos_event(pos);
+        }
     }
 }
+pub fn setup_imgui_font(context: &mut imgui::Context, launcher_style: bool) {
+    context.io_mut().backend_flags.insert(imgui::BackendFlags::RENDERER_HAS_VTX_OFFSET);
+    #[cfg(target_os = "windows")]
+    {
+        let font_candidates = [
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\tahoma.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ];
+        for path in &font_candidates {
+            if let Ok(ttf) = std::fs::read(path) {
+                if launcher_style {
+                    let config = imgui::FontConfig {
+                        glyph_ranges: imgui::FontGlyphRanges::cyrillic(),
+                        oversample_h: 2,
+                        oversample_v: 2,
+                        ..Default::default()
+                    };
+                    context.fonts().add_font(&[imgui::FontSource::TtfData {
+                        data: &ttf,
+                        size_pixels: 16.0,
+                        config: Some(config),
+                    }]);
+                } else {
+                    // Keep ProggyClean metrics in the TAS editor while merging Cyrillic glyphs
+                    let merge_config = imgui::FontConfig {
+                        glyph_ranges: imgui::FontGlyphRanges::cyrillic(),
+                        oversample_h: 2,
+                        oversample_v: 2,
+                        glyph_offset: [0.0, 1.0],
+                        ..Default::default()
+                    };
+                    context.fonts().add_font(&[
+                        imgui::FontSource::DefaultFontData { config: None },
+                        imgui::FontSource::TtfData {
+                            data: &ttf,
+                            size_pixels: 14.0,
+                            config: Some(merge_config),
+                        },
+                    ]);
+                }
+                return;
+            }
+        }
+    }
+    let _ = (context, launcher_style);
+}
+
 pub struct EmuClipboardProvider;
 impl imgui::ClipboardBackend for EmuClipboardProvider {
     fn get(&mut self) -> Option<String> {
