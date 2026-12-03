@@ -2794,7 +2794,11 @@ impl Game {
         }
 
         if let Some(time) = frame.new_time {
+            let prev_time = self.clock.as_nanos();
             self.clock = GameClock::SpoofedNanos(time);
+            if !self.speculative_sim && self.audio.output_enabled() && time > prev_time.saturating_add(100_000_000) {
+                self.audio.sync_active_sounds_to_mixer(&self.assets.sounds, time);
+            }
         }
 
         self.input.mouse_move_to((frame.mouse_x as i32, frame.mouse_y as i32));

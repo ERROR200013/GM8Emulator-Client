@@ -35,6 +35,8 @@ pub struct EmulatorContext<'a> {
     pub setting_mouse_pos: &'a mut bool,
     pub new_mouse_pos: &'a mut Option<(i32, i32)>,
     pub new_rand: &'a mut Option<FrameRng>,
+    pub new_time_delta_ms: &'a mut Option<u64>,
+    pub window_trick_advance_req: &'a mut bool,
     pub config: &'a mut ProjectConfig,
     pub err_string: &'a mut Option<String>,
     pub replay: &'a mut Replay,
@@ -287,6 +289,7 @@ impl EmulatorContext<'_> {
 
         self.clear_context_menu();
         *self.new_rand = None;
+        *self.new_time_delta_ms = None;
         *self.new_mouse_pos = None;
         *self.err_string = None;
         *self.game_running = true;

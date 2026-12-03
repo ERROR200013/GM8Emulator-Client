@@ -16,6 +16,7 @@ mod savestate_window;
 mod set_mouse_dialog;
 pub mod tas_assist;
 mod window;
+pub mod window_trick;
 
 use crate::{
     client_settings::{tr, ClientSettings, ClientSettingsUiState, Language, VisualColors},
@@ -98,6 +99,7 @@ struct RecordSnapshot {
     mouse_state: [KeyState; 3],
     new_mouse_pos: Option<(i32, i32)>,
     new_rand: Option<FrameRng>,
+    new_time_delta_ms: Option<u64>,
     current_frame: usize,
     clean_state: bool,
     game_running: bool,
@@ -210,6 +212,11 @@ struct UIState<'g> {
 
     /// New RNG seed selected by the user, if they have changed it, to be taken into use on next frame advance
     new_rand: Option<FrameRng>,
+
+    /// Pending Window Trick clock jump (ms) to be applied on the next frame advance
+    new_time_delta_ms: Option<u64>,
+    window_trick_advance_req: bool,
+    window_trick: window_trick::WindowTrickState,
 
     /// The currently open windows
     windows: Vec<(Box<dyn Window>, bool)>,
@@ -1305,6 +1312,9 @@ impl Game {
             grid_colour_background: if clean_state { clear_good } else { clear_bad },
             instance_reports,
             new_rand: None,
+            new_time_delta_ms: None,
+            window_trick_advance_req: false,
+            window_trick: window_trick::WindowTrickState::new(),
             save_paths,
             keybind_path,
             keybindings,
@@ -1616,6 +1626,7 @@ impl UIState<'_> {
                     mouse_state: self.mouse_state,
                     new_mouse_pos: self.new_mouse_pos,
                     new_rand: self.new_rand.clone(),
+                    new_time_delta_ms: self.new_time_delta_ms,
                     current_frame: self.config.current_frame,
                     clean_state: self.clean_state,
                     game_running: self.game_running,
@@ -1694,6 +1705,7 @@ impl UIState<'_> {
                     self.mouse_state = snap.mouse_state;
                     self.new_mouse_pos = snap.new_mouse_pos;
                     self.new_rand = snap.new_rand;
+                    self.new_time_delta_ms = snap.new_time_delta_ms;
                     self.config.current_frame = snap.current_frame;
                     self.clean_state = snap.clean_state;
                     self.game_running = snap.game_running;
@@ -1836,6 +1848,7 @@ impl UIState<'_> {
         }
         self.new_mouse_pos = None;
         self.new_rand = None;
+        self.new_time_delta_ms = None;
         self.err_string = None;
         self.clean_state = true;
         self.game_running = true;
@@ -2465,6 +2478,10 @@ impl UIState<'_> {
                     self.record_settings.tas_assist_open = !self.record_settings.tas_assist_open;
                     self.record_settings.save();
                 }
+                if self.keybindings.keybind_pressed(Binding::ToggleWindowTrick, frame) {
+                    self.record_settings.window_trick_open = !self.record_settings.window_trick_open;
+                    self.record_settings.save();
+                }
                 if self.keybindings.keybind_pressed(Binding::ToggleFuturePreview, frame) {
                     self.record_settings.show_future_preview = !self.record_settings.show_future_preview;
                     self.record_settings.save();
@@ -2492,6 +2509,8 @@ impl UIState<'_> {
                         setting_mouse_pos: &mut self.setting_mouse_pos,
                         new_mouse_pos: &mut self.new_mouse_pos,
                         new_rand: &mut self.new_rand,
+                        new_time_delta_ms: &mut self.new_time_delta_ms,
+                        window_trick_advance_req: &mut self.window_trick_advance_req,
                         err_string: &mut self.err_string,
                         replay: &mut self.replay,
                         config: &mut self.config,
@@ -2546,6 +2565,7 @@ impl UIState<'_> {
 
             {
                 let mut context = make_context!();
+                self.window_trick.draw_window(&mut context);
                 for (index, (win, focus)) in self.windows.iter_mut().enumerate().skip(1) {
                     if *focus {
                         context.frame.set_next_window_focus();
@@ -2605,6 +2625,9 @@ impl UIState<'_> {
                 }
 
                 let preview_budget_us = if self.client_settings.low_end_mode { 1500 } else { 3500 };
+                let next_frame_new_time = self.new_time_delta_ms.and_then(|d| {
+                    window_trick::compute_window_trick_target_time(self.game.clock.as_nanos(), d)
+                });
                 self.tas_assist.refresh_preview(
                     self.game,
                     &self.game_renderer_state,
@@ -2615,6 +2638,7 @@ impl UIState<'_> {
                     &self.mouse_state,
                     self.new_mouse_pos,
                     self.new_rand.as_ref(),
+                    next_frame_new_time,
                     &self.record_settings,
                     &mut self.object_classifier,
                     self.client_settings.low_end_mode,
@@ -2879,6 +2903,7 @@ impl UIState<'_> {
         self.armed_mouse_special.fill(false);
         self.new_mouse_pos = None;
         self.new_rand = None;
+        self.new_time_delta_ms = None;
     }
 
     fn apply_simultaneous_special_functions(&mut self, frame: &imgui::Ui) {
@@ -3554,12 +3579,14 @@ impl UIState<'_> {
         let saved_armed = self.armed_special;
         let saved_mouse = self.new_mouse_pos;
         let saved_rand = self.new_rand.clone();
+        let saved_wt = self.new_time_delta_ms;
         self.seek_record_frame_with_max_checkpoint(cur, cur - 1);
         self.keyboard_state = saved_kb;
         self.mouse_state = saved_mb;
         self.armed_special = saved_armed;
         self.new_mouse_pos = saved_mouse;
         self.new_rand = saved_rand;
+        self.new_time_delta_ms = saved_wt;
     }
 }
 

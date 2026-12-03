@@ -120,6 +120,10 @@ impl UIState<'_> {
                             self.record_settings.tas_assist_open = true;
                             self.record_settings.save();
                         }
+                        if frame.menu_item(tr(lang, "Window Trick", "Window Trick (Трюк окна)")) {
+                            self.record_settings.window_trick_open = true;
+                            self.record_settings.save();
+                        }
                         if frame.menu_item(tr(lang, "Record Settings", "Настройки Record")) {
                             self.record_settings.window_open = true;
                         }
@@ -276,6 +280,23 @@ impl UIState<'_> {
                     self.record_settings.save();
                 }
                 ta_tok.end();
+
+                frame.same_line();
+                let wt_tok = frame.push_style_color(
+                    StyleColor::Button,
+                    if self.new_time_delta_ms.is_some() {
+                        [0.72, 0.45, 0.14, 1.0]
+                    } else if self.record_settings.window_trick_open {
+                        [0.24, 0.50, 0.36, 1.0]
+                    } else {
+                        [0.18, 0.20, 0.25, 1.0]
+                    },
+                );
+                if frame.small_button(format!("{}##btn_window_trick", tr(lang, "Window Trick", "Window Trick"))) {
+                    self.record_settings.window_trick_open = !self.record_settings.window_trick_open;
+                    self.record_settings.save();
+                }
+                wt_tok.end();
             }
 
             frame.separator();

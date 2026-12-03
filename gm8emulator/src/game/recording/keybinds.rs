@@ -41,6 +41,7 @@ pub enum Binding {
     ToggleFuturePreview,
     ToggleMagnifier,
     ToggleBulletPrediction,
+    ToggleWindowTrick,
 }
 
 impl Display for Binding {
@@ -75,6 +76,7 @@ impl Binding {
             Self::ToggleFuturePreview => tr(lang, "Toggle Future Trajectory Preview", "Предсказание траектории (вкл/выкл)"),
             Self::ToggleMagnifier => tr(lang, "Toggle Pixel Magnifier", "Экранная лупа (вкл/выкл)"),
             Self::ToggleBulletPrediction => tr(lang, "Toggle Bullet Trajectory Prediction", "Предсказание траектории пуль (вкл/выкл)"),
+            Self::ToggleWindowTrick => tr(lang, "Toggle Window Trick", "Окно Window Trick"),
         }
     }
 
@@ -105,6 +107,7 @@ impl Binding {
             Self::ToggleFuturePreview => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::P])),
             Self::ToggleMagnifier => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::G])),
             Self::ToggleBulletPrediction => Some(KeyCombination::from(&vec![imgui::Key::ModCtrl, imgui::Key::B])),
+            Self::ToggleWindowTrick => None,
         }
     }
 }
@@ -186,6 +189,7 @@ impl Keybindings {
         insert!(Binding::ToggleFuturePreview);
         insert!(Binding::ToggleMagnifier);
         insert!(Binding::ToggleBulletPrediction);
+        insert!(Binding::ToggleWindowTrick);
     }
 
     pub fn keybind_pressed(&self, bind: Binding, frame: &imgui::Ui) -> bool {

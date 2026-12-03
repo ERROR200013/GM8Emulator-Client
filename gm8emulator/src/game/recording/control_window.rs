@@ -52,8 +52,13 @@ impl Window for ControlWindow {
 
             let content_width = info.frame.content_region_avail()[0];
 
+            let wt_adv = std::mem::replace(info.window_trick_advance_req, false);
+            let next_frame_new_time = info.new_time_delta_ms.and_then(|d| {
+                super::window_trick::compute_window_trick_target_time(info.game.clock.as_nanos(), d)
+            });
             let adv_pressed = info.frame.button_with_size(&format!("{}###Advance", tr(lang, "Advance", "След. кадр")), [content_width, 20.0])
-                || info.keybind_pressed(Binding::Advance);
+                || info.keybind_pressed(Binding::Advance)
+                || wt_adv;
             if (adv_pressed || run_until_frame) && *info.game_running && info.err_string.is_none() {
                 self.playing_tas = false;
                 info.tas_assist.cancel_active_stepping();
@@ -68,6 +73,7 @@ impl Window for ControlWindow {
                     info.mouse_state,
                     *info.new_mouse_pos,
                     info.new_rand.as_ref(),
+                    next_frame_new_time,
                     info.record_settings,
                     info.object_classifier,
                     info.client_settings.low_end_mode,
@@ -155,6 +161,7 @@ impl Window for ControlWindow {
                         info.mouse_state,
                         *info.new_mouse_pos,
                         info.new_rand.as_ref(),
+                        next_frame_new_time,
                         info.record_settings,
                         info.object_classifier,
                         info.client_settings.low_end_mode,
@@ -206,6 +213,7 @@ impl Window for ControlWindow {
                         info.mouse_state,
                         *info.new_mouse_pos,
                         info.new_rand.as_ref(),
+                        next_frame_new_time,
                         info.record_settings,
                         info.object_classifier,
                         info.client_settings.low_end_mode,
@@ -265,6 +273,7 @@ impl Window for ControlWindow {
                                 info.mouse_state,
                                 *info.new_mouse_pos,
                                 info.new_rand.as_ref(),
+                                next_frame_new_time,
                                 info.record_settings,
                                 info.object_classifier,
                                 info.client_settings.low_end_mode,
@@ -360,6 +369,9 @@ impl Window for ControlWindow {
             }
             info.frame.text(&self.rerecord_text);
             info.frame.text(&info.fps_text);
+            if let Some(wt_ms) = *info.new_time_delta_ms {
+                info.frame.text_colored([1.0, 0.80, 0.28, 1.0], &format!("WT: +{} ms", wt_ms));
+            }
 
             let keyboard_label = match info.config.full_keyboard {
                 true => format!("{}###KeyboardLayout", tr(lang, "Simple Keyboard", "Простая клавиатура")),
@@ -419,6 +431,23 @@ impl Window for ControlWindow {
                 info.record_settings.save();
             }
             assist_col.end();
+
+            let wt_col = info.frame.push_style_color(
+                imgui::StyleColor::Button,
+                if info.new_time_delta_ms.is_some() {
+                    [0.72, 0.45, 0.14, 1.0]
+                } else if info.record_settings.window_trick_open {
+                    [0.24, 0.50, 0.36, 1.0]
+                } else {
+                    [0.20, 0.28, 0.42, 1.0]
+                },
+            );
+            let wt_lbl = format!("{}###window_trick_btn", tr(lang, "Window Trick", "Window Trick (Трюк окна)"));
+            if info.frame.button_with_size(&wt_lbl, [content_width, 20.0]) {
+                info.record_settings.window_trick_open = !info.record_settings.window_trick_open;
+                info.record_settings.save();
+            }
+            wt_col.end();
 
             if info.frame.button_with_size_and_pos(">", Vec2(18.0, 18.0), Vec2(content_width - 18.0, seed_y))
                 || info.keybind_pressed(Binding::NextRand)
@@ -582,6 +611,13 @@ impl ControlWindow {
                 new_frame.new_seed = Some(rand.clone());
             }
 
+            if let Some(delta_ms) = *info.new_time_delta_ms {
+                new_frame.new_time = super::window_trick::compute_window_trick_target_time(
+                    info.game.clock.as_nanos(),
+                    delta_ms,
+                );
+            }
+
             frame = new_frame;
         }
 
@@ -689,6 +725,7 @@ impl ControlWindow {
         info.game.renderer.set_state(info.ui_renderer_state);
         info.clear_context_menu();
         *info.new_rand = None;
+        *info.new_time_delta_ms = None;
         *info.new_mouse_pos = None;
 
         info.update_instance_reports();

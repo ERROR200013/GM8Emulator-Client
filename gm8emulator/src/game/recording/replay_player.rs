@@ -1351,13 +1351,18 @@ impl ReplayPlayerState {
                     } else {
                         input_summary.join(" ")
                     };
+                    let wt_tag = match f.new_time {
+                        Some(t_ns) => format!(" | [Window Trick -> {} ms]", t_ns / 1_000_000),
+                        None => String::new(),
+                    };
                     frame.text_disabled(&format!(
-                        "{}: ({}, {}) | {}: {}",
+                        "{}: ({}, {}) | {}: {}{}",
                         tr(lang, "Next frame mouse", "Мышь сл. кадра"),
                         f.mouse_x,
                         f.mouse_y,
                         tr(lang, "Inputs", "Ввод"),
-                        summary
+                        summary,
+                        wt_tag
                     ));
                 } else if self.has_loaded_replay {
                     if total == 0 {

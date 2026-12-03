@@ -52,6 +52,7 @@ pub struct PreviewSignature {
     pub mouse_hash: u64,
     pub new_mouse_pos: Option<(i32, i32)>,
     pub new_rand_key: Option<(u8, i32)>,
+    pub new_time: Option<u128>,
     pub horizon: usize,
     pub settings_revision: u64,
     pub bullet_pred_enabled: bool,
@@ -463,6 +464,7 @@ impl TasAssistState {
         mouse_state: &[KeyState; 3],
         new_mouse_pos: Option<(i32, i32)>,
         new_rand: Option<&FrameRng>,
+        new_time: Option<u128>,
         record_settings: &RecordSettings,
         classifier: &mut ObjectClassifier,
         low_end_mode: bool,
@@ -527,6 +529,7 @@ impl TasAssistState {
                 FrameRng::Increment(n) => (1, *n),
                 FrameRng::Override(s) => (2, *s),
             }),
+            new_time,
             horizon: player_horizon,
             settings_revision: record_settings.revision,
             bullet_pred_enabled: record_settings.show_bullet_prediction,
@@ -559,6 +562,7 @@ impl TasAssistState {
         mouse_state: &[KeyState; 3],
         new_mouse_pos: Option<(i32, i32)>,
         new_rand: Option<&FrameRng>,
+        new_time: Option<u128>,
         record_settings: &RecordSettings,
         classifier: &mut ObjectClassifier,
         low_end_mode: bool,
@@ -575,6 +579,7 @@ impl TasAssistState {
             mouse_state,
             new_mouse_pos,
             new_rand,
+            new_time,
             record_settings,
             classifier,
             low_end_mode,
@@ -600,6 +605,7 @@ impl TasAssistState {
             mouse_state,
             new_mouse_pos,
             new_rand.cloned(),
+            new_time,
             (game.input.mouse_x(), game.input.mouse_y()),
         );
         let Some(fdata) = frames.first() else {
@@ -685,6 +691,7 @@ impl TasAssistState {
         mouse_state: &[KeyState; 3],
         new_mouse_pos: Option<(i32, i32)>,
         new_rand: Option<&FrameRng>,
+        new_time: Option<u128>,
         record_settings: &RecordSettings,
         classifier: &mut ObjectClassifier,
         low_end_mode: bool,
@@ -725,6 +732,7 @@ impl TasAssistState {
             mouse_state,
             new_mouse_pos,
             new_rand,
+            new_time,
             record_settings,
             classifier,
             low_end_mode,
@@ -784,6 +792,7 @@ impl TasAssistState {
                 mouse_state,
                 new_mouse_pos,
                 new_rand.cloned(),
+                new_time,
                 (game.input.mouse_x(), game.input.mouse_y()),
             );
             let collect_bullets = want_bullet_exact.then_some((bullet_horizon, include_other, max_tracks));
@@ -1871,6 +1880,7 @@ impl TasAssistState {
                     &cur_mouse,
                     if step == 0 { *info.new_mouse_pos } else { None },
                     if step == 0 { info.new_rand.clone() } else { None },
+                    None,
                     base_mouse,
                 ));
                 cur_kb = advance_key_states(&cur_kb);
@@ -1922,6 +1932,7 @@ impl TasAssistState {
             info.keyboard_state,
             info.mouse_state,
             *info.new_mouse_pos,
+            None,
             None,
             base_mouse,
         );
@@ -2760,6 +2771,7 @@ pub fn build_single_speculative_frame(
     mouse_state: &[KeyState; 3],
     new_mouse_pos: Option<(i32, i32)>,
     new_rand: Option<FrameRng>,
+    new_time: Option<u128>,
     fallback_mouse: (i32, i32),
 ) -> Frame {
     let mut inputs = Vec::with_capacity(8);
@@ -2776,7 +2788,7 @@ pub fn build_single_speculative_frame(
         inputs,
         events: Vec::new(),
         new_seed: new_rand,
-        new_time: None,
+        new_time,
     }
 }
 
@@ -2789,6 +2801,7 @@ pub fn build_speculative_frames(
     mouse_state: &[KeyState; 3],
     new_mouse_pos: Option<(i32, i32)>,
     new_rand: Option<FrameRng>,
+    new_time: Option<u128>,
     fallback_mouse: (i32, i32),
 ) -> Vec<Frame> {
     let mut frames = Vec::with_capacity(horizon);
@@ -2810,6 +2823,7 @@ pub fn build_speculative_frames(
             &cur_mouse,
             if step == 0 { new_mouse_pos } else { None },
             if step == 0 { new_rand.clone() } else { None },
+            if step == 0 { new_time } else { None },
             cur_mxy,
         );
         cur_mxy = (frame.mouse_x, frame.mouse_y);
@@ -3225,6 +3239,7 @@ mod tests {
             &mouse,
             Some((120, 240)),
             Some(FrameRng::Increment(7)),
+            None,
             (0, 0),
         );
         assert_eq!(frames.len(), 3);

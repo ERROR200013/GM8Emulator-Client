@@ -1347,4 +1347,75 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn window_trick_ext_audio_position_jump_and_mixer_sync() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_wt_audio_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("avoidance_track.wav");
+        // 10 seconds @ 48kHz mono PCM16 (480,000 frames)
+        std::fs::write(&wav_path, build_test_pcm16_wav(480_000, 48000, 12000)).unwrap();
+
+        let mut mgr = AudioManager::new_for_test(48000, 2, true);
+        let dec = |s: &crate::gml::String| s.decode(encoding_rs::UTF_8).into_owned();
+        let dirs = [dir.as_path()];
+        let rt = crate::game::external::dll::ValueType::Real;
+
+        assert_eq!(val_real(mgr.call_external_audio(ExtAudioDll::GmFmodSimple, "FMODinit", rt, &[], &dec, &dirs, 0, false)), 1.0);
+        let snd = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODSoundAdd",
+            rt,
+            &[crate::gml::Value::Str("avoidance_track.wav".into()), 0.into(), 1.into()],
+            &dec,
+            &dirs,
+            0,
+            false,
+        ));
+        let inst = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODSoundLoop",
+            rt,
+            &[snd.into(), 0.into()],
+            &dec,
+            &dirs,
+            0,
+            false,
+        ));
+
+        let pos_before = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODInstanceGetPosition",
+            rt,
+            &[inst.into()],
+            &dec,
+            &dirs,
+            1_000_000_000, // 1.0 s out of 10.0 s = 0.1
+            false,
+        ));
+        assert!((pos_before - 0.1).abs() < 1e-4, "expected 0.10 before jump, got {}", pos_before);
+
+        // Apply +5000 ms Window Trick clock jump -> 6.0 s out of 10.0 s = 0.6
+        let jumped_ns = crate::game::recording::window_trick::compute_window_trick_target_time(1_000_000_000, 5000).unwrap();
+        mgr.sync_active_sounds_to_mixer(&[], jumped_ns);
+
+        let pos_after = val_real(mgr.call_external_audio(
+            ExtAudioDll::GmFmodSimple,
+            "FMODInstanceGetPosition",
+            rt,
+            &[inst.into()],
+            &dec,
+            &dirs,
+            jumped_ns,
+            false,
+        ));
+        assert!((pos_after - 0.6).abs() < 1e-4, "expected 0.60 after +5s Window Trick, got {}", pos_after);
+
+        let mut buf = [0.0f32; 64];
+        mgr.mixer.as_mut().unwrap().write_samples(&mut buf);
+        assert!(buf[0].abs() > 0.2, "mixer should keep playing synced FMOD audio after Window Trick jump");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -174,6 +174,7 @@ pub struct RecordSettings {
 
     // TAS Assist & Pixel-Perfect Tools
     pub tas_assist_open: bool,
+    pub window_trick_open: bool,
     pub show_future_preview: bool,
     pub future_preview_frames: usize,
     pub auto_stop_before_death: bool,
@@ -225,6 +226,7 @@ impl RecordSettings {
             show_fps_in_frames: false,
             show_trajectory_in_record: true,
             tas_assist_open: true,
+            window_trick_open: false,
             show_future_preview: true,
             future_preview_frames: 25,
             auto_stop_before_death: true,
@@ -369,6 +371,11 @@ impl RecordSettings {
                     s.ruler_enabled = parse_bool(v);
                 }
             }
+            if let Some(sec) = ini.section(Some("window_trick")) {
+                if let Some(v) = sec.get("open") {
+                    s.window_trick_open = parse_bool(v);
+                }
+            }
             if let Some(sec) = ini.section(Some("bullet_prediction")) {
                 if let Some(v) = sec.get("enabled") {
                     s.show_bullet_prediction = parse_bool(v);
@@ -488,6 +495,9 @@ impl RecordSettings {
             .set("magnifier_zoom", self.magnifier_zoom.to_string())
             .set("magnifier_follow_mouse", b(self.magnifier_follow_mouse))
             .set("ruler_enabled", b(self.ruler_enabled));
+
+        ini.with_section(Some("window_trick"))
+            .set("open", b(self.window_trick_open));
 
         ini.with_section(Some("bullet_prediction"))
             .set("enabled", b(self.show_bullet_prediction))
@@ -691,6 +701,13 @@ impl RecordSettingsWindow {
                                     tr(lang, "Show TAS Assist Window (Ctrl+T)", "Показывать окно TAS Assist (Ctrl+T)")
                                 ),
                                 &mut settings.tas_assist_open,
+                            );
+                            changed |= frame.checkbox(
+                                format!(
+                                    "{}##rec_wt_open",
+                                    tr(lang, "Show Window Trick Window", "Показывать окно Window Trick")
+                                ),
+                                &mut settings.window_trick_open,
                             );
                             changed |= frame.checkbox(
                                 format!(
@@ -1550,6 +1567,7 @@ mod tests {
         cfg.show_frames = false;
         cfg.show_fps_in_frames = true;
         cfg.tas_assist_open = false;
+        cfg.window_trick_open = true;
         cfg.show_future_preview = false;
         cfg.future_preview_frames = 42;
         cfg.auto_stop_before_death = false;
@@ -1581,6 +1599,7 @@ mod tests {
         assert!(!loaded.show_frames);
         assert!(loaded.show_fps_in_frames);
         assert!(!loaded.tas_assist_open);
+        assert!(loaded.window_trick_open);
         assert!(!loaded.show_future_preview);
         assert_eq!(loaded.future_preview_frames, 42);
         assert!(!loaded.auto_stop_before_death);

@@ -687,7 +687,11 @@ impl InputEditWindow {
             }
 
             frame.table_set_column_index(0);
-            frame.text(i.to_string());
+            if replay.get_frame(i).and_then(|f| f.new_time).is_some() {
+                frame.text_colored([1.0, 0.80, 0.28, 1.0], format!("{} [WT]", i));
+            } else {
+                frame.text(i.to_string());
+            }
 
             let mut any_button_hovered = false;
             for j in 0..self.keys.len() {
