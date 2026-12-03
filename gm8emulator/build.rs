@@ -74,6 +74,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         .write_bindings(StructGenerator, &mut file)?;
     }
 
+    // Embedded 32-bit WoW64 DLL bridge so gm8emulator works standalone without external gm8emulator-wow64.exe
+    let wow64_candidates = [
+        "../gm8emulator-wow64/target/i686-pc-windows-msvc/release/gm8emulator-wow64.exe",
+        "../target/i686-pc-windows-msvc/release/gm8emulator-wow64.exe",
+        "../gm8emulator-wow64.exe",
+        "data/gm8emulator-wow64.exe",
+    ];
+    for candidate in &wow64_candidates {
+        println!("cargo:rerun-if-changed={}", candidate);
+    }
+    let embedded_wow64_rs = Path::new(&out).join("embedded_wow64.rs");
+    if let Some(src_path) = wow64_candidates.iter().map(Path::new).find(|p| p.is_file()) {
+        let bytes = fs::read(src_path)?;
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in &bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        fs::write(Path::new(&out).join("embedded_wow64.exe"), &bytes)?;
+        fs::write(
+            &embedded_wow64_rs,
+            format!(
+                "pub const EMBEDDED_WOW64_EXE: Option<&[u8]> = Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_wow64.exe\")));\npub const EMBEDDED_WOW64_HASH: u64 = 0x{:016x};\n",
+                hash
+            ),
+        )?;
+    } else {
+        fs::write(
+            &embedded_wow64_rs,
+            "pub const EMBEDDED_WOW64_EXE: Option<&[u8]> = None;\npub const EMBEDDED_WOW64_HASH: u64 = 0;\n",
+        )?;
+    }
+
     // Windows-specific resources
     #[cfg(target_os = "windows")]
     {

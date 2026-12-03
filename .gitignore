@@ -1,6 +1,7 @@
 **/target/
 **/*.rs.bk
 **/*.exe
+!gm8emulator/data/gm8emulator-wow64.exe
 **/*.bin
 **/*.gmk
 **/*.gm81
