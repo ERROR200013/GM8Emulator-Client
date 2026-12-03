@@ -453,8 +453,7 @@ impl Game {
             },
             Instruction::LoopUntil { cond, body } => loop {
                 match self.execute(body, context)? {
-                    ReturnType::Normal => (),
-                    ReturnType::Continue => continue,
+                    ReturnType::Normal | ReturnType::Continue => (),
                     ReturnType::Break => break,
                     ReturnType::Exit => return Ok(ReturnType::Exit),
                 }
@@ -1191,8 +1190,8 @@ impl Game {
             InstanceVariable::MouseLastbutton => Ok(f64::from(self.input.mouse_lastbutton()).into()),
             InstanceVariable::KeyboardKey => Ok(f64::from(self.input.keyboard_key()).into()),
             InstanceVariable::KeyboardLastkey => Ok(f64::from(self.input.keyboard_lastkey()).into()),
-            InstanceVariable::KeyboardLastchar => todo!("keyboard_lastchar getter"),
-            InstanceVariable::KeyboardString => todo!("keyboard_string getter"),
+            InstanceVariable::KeyboardLastchar => Ok(self.keyboard_lastchar.clone().into()),
+            InstanceVariable::KeyboardString => Ok(self.keyboard_string.clone().into()),
             InstanceVariable::CursorSprite => Ok(self.cursor_sprite.into()),
             InstanceVariable::ShowScore => Ok(self.score_capt_d.into()),
             InstanceVariable::ShowLives => Ok(self.lives_capt_d.into()),
@@ -1541,8 +1540,8 @@ impl Game {
                     self.input.set_keyboard_lastkey(vk);
                 }
             },
-            InstanceVariable::KeyboardLastchar => todo!("keyboard_lastchar setter"),
-            InstanceVariable::KeyboardString => todo!("keyboard_string setter"),
+            InstanceVariable::KeyboardLastchar => self.keyboard_lastchar = value.into(),
+            InstanceVariable::KeyboardString => self.keyboard_string = value.into(),
             InstanceVariable::CursorSprite => self.cursor_sprite = value.round(),
             InstanceVariable::ShowScore => {
                 self.has_set_show_score = true;

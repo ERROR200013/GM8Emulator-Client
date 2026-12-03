@@ -137,12 +137,18 @@ impl Grid {
 
     fn range_x(&self, x1: i32, x2: i32) -> std::ops::Range<usize> {
         let (x1, x2) = if x1 < x2 { (x1, x2) } else { (x2, x1) };
-        (x1.max(0) as usize)..((x2 + 1).clamp(0, self.width() as _) as usize)
+        let max = self.width() as i32;
+        let start = x1.clamp(0, max) as usize;
+        let end = x2.saturating_add(1).clamp(0, max) as usize;
+        start..end.max(start)
     }
 
     fn range_y(&self, y1: i32, y2: i32) -> std::ops::Range<usize> {
         let (y1, y2) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
-        (y1.max(0) as usize)..((y2 + 1).clamp(0, self.height() as _) as usize)
+        let max = self.height() as i32;
+        let start = y1.clamp(0, max) as usize;
+        let end = y2.saturating_add(1).clamp(0, max) as usize;
+        start..end.max(start)
     }
 
     /// Goes through each column
@@ -256,6 +262,26 @@ impl Grid {
     pub fn height(&self) -> usize {
         self.height
     }
+
+    pub fn swap_flat(&mut self, i: usize, j: usize) {
+        if i == j || self.height == 0 {
+            return;
+        }
+        let (x1, y1) = (i / self.height, i % self.height);
+        let (x2, y2) = (j / self.height, j % self.height);
+        if x1 == x2 {
+            self.grid[x1].swap(y1, y2);
+        } else {
+            let (col1, col2) = if x1 < x2 {
+                let (left, right) = self.grid.split_at_mut(x2);
+                (&mut left[x1], &mut right[0])
+            } else {
+                let (left, right) = self.grid.split_at_mut(x1);
+                (&mut right[0], &mut left[x2])
+            };
+            std::mem::swap(&mut col1[y1], &mut col2[y2]);
+        }
+    }
 }
 
 pub fn eq(v1: &Value, v2: &Value, precision: Real) -> bool {
@@ -272,11 +298,37 @@ pub fn cmp(v1: &Value, v2: &Value, precision: Real) -> Ordering {
             if (*x - *y).abs() <= precision {
                 Ordering::Equal
             } else {
-                x.partial_cmp(&y).unwrap()
+                x.cmp_nan_first(y)
             }
         },
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Real(_), Value::Str(_)) => Ordering::Less,
         (Value::Str(_), Value::Real(_)) => Ordering::Greater,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_region_out_of_bounds_returns_empty_without_panicking() {
+        let mut grid = Grid::new(5, 5);
+        *grid.get_mut(2, 2).unwrap() = Value::from(42);
+        assert_eq!(grid.region(20, 20, 30, 30).count(), 0);
+        assert_eq!(grid.region(-10, -10, -1, -1).count(), 0);
+        assert_eq!(grid.region(30, 30, 20, 20).count(), 0);
+        assert_eq!(grid.region(i32::MAX, i32::MAX, i32::MAX, i32::MAX).count(), 0);
+        assert_eq!(grid.region(4, 4, 1, 1).count(), 16);
+    }
+
+    #[test]
+    fn ds_cmp_handles_nan_without_panicking() {
+        let nan = Value::Real(Real::from(f64::NAN));
+        let num = Value::from(10);
+        let prec = Real::from(0.00000001);
+        let _ = cmp(&nan, &num, prec);
+        let _ = cmp(&num, &nan, prec);
+        let _ = cmp(&nan, &nan, prec);
     }
 }

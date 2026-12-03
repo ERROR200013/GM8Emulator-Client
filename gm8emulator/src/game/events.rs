@@ -143,8 +143,25 @@ impl Game {
     /// Decrements all active alarms and runs subsequent alarm events for all instances
     pub fn run_alarms(&mut self) -> gml::Result<()> {
         for alarm_id in 0..=11 {
+            let objects = self.event_holders[gml::ev::ALARMS].get(&alarm_id).cloned();
+
+            // In GM8, alarms tick down on all active instances even when no Alarm event exists.
+            let mut active_iter = self.room.instance_list.iter_by_drawing();
+            while let Some(handle) = active_iter.next(&self.room.instance_list) {
+                let instance = self.room.instance_list.get(handle);
+                let obj_id = instance.object_index.get();
+                let has_event = objects.as_ref().map_or(false, |o| o.borrow().contains(&obj_id));
+                if !has_event {
+                    if let Some(alarm) = instance.alarms.borrow_mut().get_mut(&alarm_id) {
+                        if *alarm >= 0 {
+                            *alarm -= 1;
+                        }
+                    }
+                }
+            }
+
             // Get all the objects which have this alarm event registered
-            if let Some(objects) = self.event_holders[gml::ev::ALARMS].get(&alarm_id).map(|x| x.clone()) {
+            if let Some(objects) = objects {
                 for object_id in objects.borrow().iter().copied() {
                     // Iter all instances of this object
                     let mut iter = self.room.instance_list.iter_by_object(object_id);

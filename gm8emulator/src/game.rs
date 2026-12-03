@@ -445,6 +445,8 @@ pub struct Game {
 
     pub error_occurred: bool,
     pub error_last: gml::String,
+    pub keyboard_lastchar: gml::String,
+    pub keyboard_string: gml::String,
 
     pub game_id: i32,
     pub game_exe_path: PathBuf,
@@ -1668,6 +1670,8 @@ impl Game {
             health_capt_d: false,
             error_occurred: false,
             error_last: "".to_string().into(),
+            keyboard_lastchar: "".to_string().into(),
+            keyboard_string: "".to_string().into(),
             audio,
             window,
             window_border,
@@ -2136,6 +2140,8 @@ impl Game {
         self.stored_rooms.clear();
         self.globals = DummyFieldHolder::new();
         self.game_start = true;
+        self.keyboard_lastchar = "".into();
+        self.keyboard_string = "".into();
 
         // Go to first room
         self.room.id = self.room_order.first().copied().ok_or("Empty room order during Game::restart()")?;
@@ -2204,7 +2210,7 @@ impl Game {
                     let speed = instance.timeline_speed.get();
                     let new_position = old_position + speed;
 
-                    if new_position > timeline_len && instance.timeline_loop.get() {
+                    if (new_position > timeline_len || new_position < Real::from(0)) && instance.timeline_loop.get() {
                         if speed >= Real::from(0) {
                             instance.timeline_position.set(Real::from(0));
                         } else {
@@ -2215,23 +2221,30 @@ impl Game {
                     }
 
                     if timeline_len >= Real::from(0) {
-                        if speed > Real::from(0) {
-                            for (_, tree) in moments
-                                .borrow()
-                                .iter()
-                                .filter(|(&x, _)| Real::from(x) >= old_position && Real::from(x) < new_position)
-                            {
-                                self.execute_tree(tree.clone(), handle, handle, 0, 0, object_index)?;
+                        let matched_trees: Vec<_> = {
+                            let borrowed = moments.borrow();
+                            if speed > Real::from(0) {
+                                borrowed
+                                    .iter()
+                                    .filter(|(&x, _)| Real::from(x) >= old_position && Real::from(x) < new_position)
+                                    .map(|(_, tree)| tree.clone())
+                                    .collect()
+                            } else if speed < Real::from(0) {
+                                borrowed
+                                    .iter()
+                                    .filter(|(&x, _)| Real::from(x) <= old_position && Real::from(x) > new_position)
+                                    .rev()
+                                    .map(|(_, tree)| tree.clone())
+                                    .collect()
+                            } else {
+                                Vec::new()
                             }
-                        } else if speed < Real::from(0) {
-                            for (_, tree) in moments
-                                .borrow()
-                                .iter()
-                                .filter(|(&x, _)| Real::from(x) <= old_position && Real::from(x) > new_position)
-                                .rev()
-                            {
-                                self.execute_tree(tree.clone(), handle, handle, 0, 0, object_index)?;
+                        };
+                        for tree in matched_trees {
+                            if self.scene_change.is_some() || !self.room.instance_list.get(handle).is_active() {
+                                break;
                             }
+                            self.execute_tree(tree, handle, handle, 0, 0, object_index)?;
                         }
                     }
                 }

@@ -341,14 +341,17 @@ impl InstanceList {
         self.object_id_map.clear();
         self.object_id_map_inherit.clear();
 
-        let mut iter = self.iter_by_drawing();
-        while let Some(handle) = iter.next(self) {
+        // Keep both Active and Inactive instances in the object maps so iterators ignore
+        // mid-frame activation/deactivation changes and remove_with stays consistent.
+        for &handle in &self.draw_order {
             let instance = self.get(handle);
-            let object_id = instance.object_index.get();
-            let parents = instance.parents.clone();
-            self.object_id_map.entry(object_id).or_default().push(handle);
-            for &parent in parents.borrow().iter() {
-                self.object_id_map_inherit.entry(parent).or_insert(Vec::new()).push(handle);
+            if instance.state.get() != InstanceState::Deleted {
+                let object_id = instance.object_index.get();
+                let parents = instance.parents.clone();
+                self.object_id_map.entry(object_id).or_default().push(handle);
+                for &parent in parents.borrow().iter() {
+                    self.object_id_map_inherit.entry(parent).or_default().push(handle);
+                }
             }
         }
     }
@@ -587,7 +590,8 @@ fn defrag_map(map: &HashMap<i32, Vec<usize>>, all_insts: &[usize]) -> HashMap<i3
 
 #[cfg(test)]
 mod tests {
-    use super::ChunkList;
+    use super::*;
+    use crate::instance::Instance;
 
     #[test]
     fn chunk_list_clone_with_empty_and_occupied_chunks() {
@@ -597,5 +601,37 @@ mod tests {
         assert_eq!(cloned.get(idx), Some(&42u32));
         assert_eq!(cloned.get(idx + 1), None);
         assert_eq!(cloned.0.len(), list.0.len());
+    }
+
+    #[test]
+    fn refresh_maps_and_mid_iteration_deactivation_preserve_remaining_instances() {
+        let mut list = InstanceList::new();
+        let h1 = list.insert(Instance::new_dummy(None));
+        let h2 = list.insert(Instance::new_dummy(None));
+        let h3 = list.insert(Instance::new_dummy(None));
+        for (i, h) in [h1, h2, h3].iter().enumerate() {
+            let inst = list.get(*h);
+            inst.object_index.set(10);
+            inst.id.set(100001 + i as i32);
+            inst.parents.borrow_mut().insert(10);
+        }
+        list.refresh_maps();
+        assert_eq!(list.count(10), 3);
+
+        // Simulate a loop over obj=10 where h1 deactivates itself and deletes nothing yet
+        let mut iter = list.iter_by_object(10);
+        let first = iter.next(&list);
+        assert_eq!(first, Some(h1));
+        list.deactivate(h1);
+        assert_eq!(iter.next(&list), Some(h2));
+        assert_eq!(iter.next(&list), Some(h3));
+        assert_eq!(iter.next(&list), None);
+        assert_eq!(list.count(10), 2);
+
+        // remove_with triggers refresh_maps(); inactive h1 must stay in maps so activating restores count=3 cleanly
+        list.remove_with(|_| false);
+        assert_eq!(list.count(10), 2);
+        list.activate(h1);
+        assert_eq!(list.count(10), 3);
     }
 }

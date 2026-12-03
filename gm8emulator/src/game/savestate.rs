@@ -489,6 +489,8 @@ pub struct SimSnapshot {
     window_offset_spoof: (i32, i32),
     window_sizeable: bool,
     close_requested: bool,
+    keyboard_lastchar: gml::String,
+    keyboard_string: gml::String,
     occupied_text: [bool; 32],
     occupied_bin: [bool; 32],
 }
@@ -589,6 +591,8 @@ impl SimSnapshot {
             window_offset_spoof: game.window_offset_spoof,
             window_sizeable: game.window_sizeable,
             close_requested: game.close_requested,
+            keyboard_lastchar: game.keyboard_lastchar.clone(),
+            keyboard_string: game.keyboard_string.clone(),
             occupied_text,
             occupied_bin,
         }
@@ -700,6 +704,8 @@ impl SimSnapshot {
         game.window_offset_spoof = self.window_offset_spoof;
         game.window_sizeable = self.window_sizeable;
         game.close_requested = self.close_requested;
+        game.keyboard_lastchar = self.keyboard_lastchar.clone();
+        game.keyboard_string = self.keyboard_string.clone();
 
         self.renderer_state.clone()
     }
