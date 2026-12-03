@@ -369,6 +369,9 @@ impl Window for ControlWindow {
             }
             info.frame.text(&self.rerecord_text);
             info.frame.text(&info.fps_text);
+            if let Some((cur, target)) = info.pending_seek_progress {
+                info.frame.text_colored([1.0, 0.78, 0.25, 1.0], &format!("Sync: {}/{} (Esc)", cur, target));
+            }
             if let Some(hold_ms) = info.window_trick_holding_ms {
                 info.frame.text_colored([1.0, 0.68, 0.20, 1.0], &format!("WT HOLD: {} ms...", hold_ms));
             } else if let Some(wt_ms) = *info.new_time_delta_ms {

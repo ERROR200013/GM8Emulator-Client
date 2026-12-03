@@ -79,6 +79,8 @@ pub struct EmulatorContext<'a> {
     pub savestate_meta: &'a mut SaveStateMetaStore,
     pub frame_stepper_req: &'a mut FrameStepperRequest,
     pub stepped_this_frame: &'a mut bool,
+    pub replay_edit_rev: &'a mut u64,
+    pub pending_seek_progress: Option<(usize, usize)>,
 
     // These probably shouldn't be pub. I just don't know how to initialize the struct otherwise.
     pub(crate) _clear_context_menu: bool,
@@ -293,6 +295,8 @@ impl EmulatorContext<'_> {
         *self.new_rand = None;
         *self.new_time_delta_ms = None;
         *self.new_mouse_pos = None;
+        *self.frame_stepper_req = FrameStepperRequest::None;
+        *self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
         *self.err_string = None;
         *self.game_running = true;
 

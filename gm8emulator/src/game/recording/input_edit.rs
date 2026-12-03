@@ -18,6 +18,9 @@ use super::popup_dialog::{string_input::RNGSelect, Dialog, DialogState};
 use imgui::*;
 use ramen::input::Key as RamenKey;
 
+/// Dear ImGui hard cap (`IMGUI_TABLE_MAX_COLUMNS == 64`), minus `ADDITIONAL_COLUMNS` (`4`).
+const MAX_KEY_COLUMNS: usize = 60;
+
 #[derive(PartialEq, Eq)]
 enum MouseSelection {
     None,
@@ -57,6 +60,29 @@ pub fn frame_window_trick_delta_ms(replay: &Replay, frame_idx: usize, room_fps: 
     let target = replay.get_frame(frame_idx)?.new_time?;
     let base = estimate_frame_base_clock_nanos(replay, frame_idx, room_fps);
     Some((target.saturating_sub(base) / 1_000_000) as u64)
+}
+
+/// Computes cached `Option<delta_ms>` for every frame in `0..replay.frame_count()` in O(N) time.
+pub fn compute_all_wt_deltas(replay: &Replay, room_fps: u32) -> Vec<Option<u64>> {
+    let total = replay.frame_count();
+    let step_ns = 1_000_000_000u128 / u128::from(room_fps.max(1));
+    let mut clock = replay.start_time;
+    let mut out = Vec::with_capacity(total);
+    for f in 0..total {
+        if let Some(fr) = replay.get_frame(f) {
+            if let Some(t) = fr.new_time {
+                let delta = (t.saturating_sub(clock) / 1_000_000) as u64;
+                out.push(Some(delta));
+                clock = t;
+            } else {
+                out.push(None);
+            }
+        } else {
+            out.push(None);
+        }
+        clock = clock.saturating_add(step_ns);
+    }
+    out
 }
 
 /// Sets or clears (`delta_ms == 0`) Window Trick `new_time` on `frame_idx`, shifting any subsequent
@@ -116,9 +142,11 @@ pub struct InputEditWindow {
     keys: Vec<u8>,
     pinned_keys: Vec<u8>,
     states: Vec<Vec<KeyState>>,
+    wt_deltas: Vec<Option<u64>>,
     last_frame: usize,
     last_replay_len: usize,
-    last_replay_hash: u64,
+    last_replay_rev: u64,
+    last_room_fps: u32,
     scroll_y: f32,
     hovered_text: Option<&'static str>,
     scroll_to_current_frame: bool,
@@ -126,6 +154,9 @@ pub struct InputEditWindow {
     setting_mouse_pos_for_frame: Option<usize>,
     setting_mouse_pos_end_frame: Option<usize>,
     single_frame_mouse: bool,
+
+    auto_sync_past_edits: bool,
+    dirty_from_frame: Option<usize>,
 
     is_selecting: MouseSelection,
     selection_column: Option<usize>,
@@ -252,29 +283,30 @@ impl Window for InputEditWindow {
 
     fn show_window(&mut self, info: &mut EmulatorContext) {
         let cur_len = info.replay.frame_count();
-        let cur_hash = info.replay.prefix_hash(cur_len);
-        if self.last_frame != info.config.current_frame
-            || !self.updated
+        let cur_rev = *info.replay_edit_rev;
+        let room_fps = info.game.room.speed.max(1);
+        if !self.updated
+            || self.last_frame != info.config.current_frame
             || self.last_replay_len != cur_len
-            || self.last_replay_hash != cur_hash
+            || self.last_replay_rev != cur_rev
+            || self.last_room_fps != room_fps
         {
             let frame_changed = self.last_frame != info.config.current_frame;
             self.updated = true;
             self.last_frame = info.config.current_frame;
             self.last_replay_len = cur_len;
-            self.last_replay_hash = cur_hash;
-            if frame_changed {
+            self.last_replay_rev = cur_rev;
+            self.last_room_fps = room_fps;
+            if frame_changed && info.pending_seek_progress.is_none() {
                 self.scroll_to_current_frame = true;
             }
-            self.update_keys(info.replay);
+            self.update_keys(info.replay, room_fps);
         }
 
         if self.setting_mouse_pos_for_frame.is_some() && !*info.setting_mouse_pos {
             let frame = self.setting_mouse_pos_for_frame.unwrap();
             if frame < info.replay.frame_count() {
-                // If we have a new mouse position, set it to that
                 let new_mouse_pos = info.new_mouse_pos.take().unwrap_or_else(|| {
-                    // Otherwise if we pressed Escape to unset the mouse, use the previous frames mouse position
                     if frame == 0 {
                         (0, 0)
                     } else {
@@ -318,27 +350,52 @@ impl Window for InputEditWindow {
                 self.notify_replay_edited(info, first_new, None);
             }
 
-            let hovered_text = if self.is_selecting != MouseSelection::None {
-                let count = self.selection_start_index.abs_diff(self.selection_end_index) + 1;
-                Some(match self.hovered_text {
-                    Some(text) => format!("{} selected; {}", count, text),
-                    _ => format!("{} selected", count),
-                })
-            } else {
-                self.hovered_text.map(String::from)
-            };
-
-            if let Some(text) = hovered_text {
+            info.frame.same_line();
+            info.frame.checkbox(
+                format!("{}##ie_auto_sync", tr(lang, "Auto-Sync", "Авто-синхр.")),
+                &mut self.auto_sync_past_edits,
+            );
+            if let Some(dirty_f) = self.dirty_from_frame {
                 info.frame.same_line();
-                info.frame.text_disabled(text.as_str());
-                self.hovered_text = None;
+                let tok = info.frame.push_style_color(StyleColor::Button, [0.72, 0.45, 0.14, 1.0]);
+                if info.frame.small_button(format!("{}##ie_sync_now", tr(lang, "Sync Now", "Синхр."))) {
+                    let target = info.config.current_frame.min(info.replay.frame_count());
+                    info.record_history.truncate_after(dirty_f);
+                    *info.frame_stepper_req = FrameStepperRequest::SeekTo(target);
+                    self.dirty_from_frame = None;
+                }
+                tok.end();
             }
 
-            let text = tr(lang, "Single Frame Mouse:", "Мышь 1 кадр:");
+            if let Some((cur_s, tgt_s)) = info.pending_seek_progress {
+                info.frame.same_line();
+                info.frame.text_colored(
+                    [1.0, 0.78, 0.25, 1.0],
+                    &format!("{} {}/{} (Esc)", tr(lang, "Sync:", "Синхр.:"), cur_s, tgt_s),
+                );
+            } else {
+                let hovered_text = if self.is_selecting != MouseSelection::None {
+                    let count = self.selection_start_index.abs_diff(self.selection_end_index) + 1;
+                    Some(match self.hovered_text {
+                        Some(text) => format!("{} selected; {}", count, text),
+                        _ => format!("{} selected", count),
+                    })
+                } else {
+                    self.hovered_text.map(String::from)
+                };
+
+                if let Some(text) = hovered_text {
+                    info.frame.same_line();
+                    info.frame.text_disabled(text.as_str());
+                    self.hovered_text = None;
+                }
+            }
+
+            let text = tr(lang, "1F Mouse:", "Мышь 1к:");
             let size = info.frame.calc_text_size(text);
             let height = info.frame.frame_height_with_spacing();
             let x = info.frame.window_size()[0] - height - size[0];
-            if x > 180.0 {
+            if x > 260.0 {
                 info.frame.set_cursor_pos([x - 8.0, 22.0]);
                 info.frame.text(text);
                 info.frame.same_line();
@@ -363,29 +420,37 @@ impl Window for InputEditWindow {
             let mut table_size = info.frame.window_size();
             table_size[1] = (table_size[1] - INPUT_TABLE_YPOS).max(40.0);
 
+            let total_cols = (self.keys.len() + Self::ADDITIONAL_COLUMNS).clamp(Self::ADDITIONAL_COLUMNS, 64);
+            let table_id = format!("InputRollV2_c{}", total_cols);
+            let mut pending_edit: Option<usize> = None;
+
             if let Some(table_token) = info.frame.begin_table_with_sizing(
-                "Input",
-                self.keys.len() + Self::ADDITIONAL_COLUMNS, // Frame + Keys + WT + RNG + Mouse
+                &table_id,
+                total_cols,
                 TableFlags::ROW_BG
-                    | TableFlags::REORDERABLE
                     | TableFlags::BORDERS
                     | TableFlags::NO_PAD_OUTER_X
                     | TableFlags::NO_PAD_INNER_X
-                    | TableFlags::SCROLL_Y,
+                    | TableFlags::SCROLL_Y
+                    | TableFlags::NO_SAVED_SETTINGS,
                 table_size,
                 0.0,
             ) {
                 let mut row_color_stack = RowColorStack::new(info.frame);
 
-                info.frame.table_setup_column_with(TableColumnSetup::with_flags("Frame", TableColumnFlags::NO_REORDER));
+                info.frame.table_setup_column_with(TableColumnSetup::with_flags(
+                    "Frame",
+                    TableColumnFlags::NO_REORDER,
+                ));
                 for key in self.keys.iter() {
-                    if let Ok(button) = Button::try_from(*key) {
-                        info.frame.table_setup_column_with(TableColumnSetup::with_flags_and_init_width_or_weight(
-                            button.to_string(),
-                            TableColumnFlags::WIDTH_FIXED,
-                            INPUT_TABLE_WIDTH,
-                        ));
-                    }
+                    let col_label = Button::try_from(*key)
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|_| format!("VK{:02X}", key));
+                    info.frame.table_setup_column_with(TableColumnSetup::with_flags_and_init_width_or_weight(
+                        col_label,
+                        TableColumnFlags::WIDTH_FIXED,
+                        INPUT_TABLE_WIDTH,
+                    ));
                 }
                 info.frame.table_setup_column_with(TableColumnSetup::with_flags_and_init_width_or_weight(
                     "WT",
@@ -407,20 +472,26 @@ impl Window for InputEditWindow {
 
                 if self.scroll_to_current_frame {
                     self.scroll_to_current_frame = false;
-                    info.frame.set_scroll_y(
-                        info.config.current_frame as f32 * TOTAL_INPUT_TABLE_HEIGHT - TOTAL_INPUT_TABLE_HEIGHT * 2.0,
-                    );
+                    let scroll_target =
+                        (info.config.current_frame as f32 * TOTAL_INPUT_TABLE_HEIGHT - TOTAL_INPUT_TABLE_HEIGHT * 2.0)
+                            .max(0.0);
+                    info.frame.set_scroll_y(scroll_target);
                 }
 
                 self.scroll_y = info.frame.scroll_y();
 
-                self.draw_input_rows(info, &mut row_color_stack);
-                self.check_selection(info);
+                pending_edit = self.draw_input_rows(info, &mut row_color_stack);
 
                 row_color_stack.end();
                 table_token.end();
             }
             cell_padding_style_var.end();
+
+            // Perform all replay/column mutations strictly AFTER ending the ImGui table!
+            if let Some(min_f) = pending_edit {
+                self.notify_replay_edited(info, min_f, None);
+            }
+            self.check_selection(info);
         });
         self.is_open = is_open;
 
@@ -454,8 +525,10 @@ impl Window for InputEditWindow {
                     .min(info.replay.frame_count().saturating_sub(1));
 
                 if info.replay.frame_count() > 0 && start <= end {
-                    for frame_index in start..(end + 1) {
-                        info.replay.get_frame_mut(frame_index).unwrap().new_seed = new_seed.clone();
+                    for frame_index in start..=end {
+                        if let Some(fr) = info.replay.get_frame_mut(frame_index) {
+                            fr.new_seed = new_seed.clone();
+                        }
                     }
                     self.notify_replay_edited(info, start, None);
                 }
@@ -493,9 +566,11 @@ impl InputEditWindow {
             keys: Vec::new(),
             pinned_keys: Vec::new(),
             states: Vec::new(),
+            wt_deltas: Vec::new(),
             last_frame: 0,
             last_replay_len: 0,
-            last_replay_hash: 0,
+            last_replay_rev: 0,
+            last_room_fps: 50,
             scroll_y: 0.0,
             hovered_text: None,
             scroll_to_current_frame: false,
@@ -503,6 +578,9 @@ impl InputEditWindow {
             setting_mouse_pos_for_frame: None,
             setting_mouse_pos_end_frame: None,
             single_frame_mouse: false,
+
+            auto_sync_past_edits: true,
+            dirty_from_frame: None,
 
             is_selecting: MouseSelection::None,
             selection_column: None,
@@ -525,11 +603,17 @@ impl InputEditWindow {
     }
 
     /// Adds a virtual-key column (`vk`) so it remains visible even when no frames currently toggle it.
-    pub fn add_pinned_key(&mut self, vk: u8, replay: &mut Replay) {
-        if !self.pinned_keys.contains(&vk) {
+    pub fn add_pinned_key(&mut self, vk: u8, replay: &mut Replay, room_fps: u32) {
+        if !self.pinned_keys.contains(&vk) && self.pinned_keys.len() < MAX_KEY_COLUMNS {
             self.pinned_keys.push(vk);
         }
-        self.update_keys(replay);
+        self.update_keys(replay, room_fps);
+    }
+
+    /// Prunes pinned columns that have zero press/release events across the entire replay.
+    pub fn clean_unused_pinned_keys(&mut self, replay: &mut Replay, room_fps: u32) {
+        self.pinned_keys.clear();
+        self.update_keys(replay, room_fps);
     }
 
     fn notify_replay_edited(
@@ -538,10 +622,12 @@ impl InputEditWindow {
         min_edited_frame: usize,
         target_frame_override: Option<usize>,
     ) {
-        self.update_keys(info.replay);
-        let len = info.replay.frame_count();
-        self.last_replay_len = len;
-        self.last_replay_hash = info.replay.prefix_hash(len);
+        let room_fps = info.game.room.speed.max(1);
+        *info.replay_edit_rev = info.replay_edit_rev.wrapping_add(1);
+        self.update_keys(info.replay, room_fps);
+        self.last_replay_len = info.replay.frame_count();
+        self.last_replay_rev = *info.replay_edit_rev;
+        self.last_room_fps = room_fps;
 
         info.tas_assist.invalidate_preview();
         info.record_trajectory.truncate(min_edited_frame + 1);
@@ -550,17 +636,28 @@ impl InputEditWindow {
         info.config.rerecords += 1;
         info.config.save();
 
-        if min_edited_frame < info.config.current_frame || target_frame_override.is_some() {
+        if let Some(target_override) = target_frame_override {
             info.record_history.truncate_after(min_edited_frame);
-            let target = target_frame_override
-                .unwrap_or(info.config.current_frame)
-                .min(info.replay.frame_count());
-            *info.frame_stepper_req = FrameStepperRequest::SeekTo(target);
+            self.dirty_from_frame = None;
+            *info.frame_stepper_req = FrameStepperRequest::SeekTo(target_override.min(info.replay.frame_count()));
+        } else if min_edited_frame < info.config.current_frame {
+            if self.auto_sync_past_edits {
+                info.record_history.truncate_after(min_edited_frame);
+                self.dirty_from_frame = None;
+                let target = info.config.current_frame.min(info.replay.frame_count());
+                *info.frame_stepper_req = FrameStepperRequest::SeekTo(target);
+            } else {
+                self.dirty_from_frame = Some(match self.dirty_from_frame {
+                    Some(prev) => prev.min(min_edited_frame),
+                    None => min_edited_frame,
+                });
+            }
         }
     }
 
     fn draw_add_key_popup(&mut self, info: &mut EmulatorContext) {
         let lang = info.client_settings.language;
+        let room_fps = info.game.room.speed.max(1);
         info.frame.popup("##ie_add_key_popup", || {
             info.frame.text_colored(
                 [0.68, 0.88, 1.0, 1.0],
@@ -583,11 +680,11 @@ impl InputEditWindow {
                     RamenKey::F2,
                 ] {
                     let vk = input::ramen2vk(rkey);
-                    if !self.pinned_keys.contains(&vk) {
+                    if !self.pinned_keys.contains(&vk) && self.pinned_keys.len() < MAX_KEY_COLUMNS {
                         self.pinned_keys.push(vk);
                     }
                 }
-                self.update_keys(info.replay);
+                self.update_keys(info.replay, room_fps);
                 info.frame.close_current_popup();
             }
 
@@ -604,12 +701,21 @@ impl InputEditWindow {
                     None
                 };
                 if info.frame.button_with_size(&format!("{}##ie_ak_{}", label, idx), [60.0, 22.0]) {
-                    self.add_pinned_key(vk, info.replay);
+                    self.add_pinned_key(vk, info.replay, room_fps);
                     info.frame.close_current_popup();
                 }
                 if let Some(t) = tok {
                     t.end();
                 }
+            }
+
+            info.frame.separator();
+            if info.frame.button_with_size(
+                &format!("{}###ie_clean_cols", tr(lang, "Clean Unused Columns", "Убрать пустые столбцы")),
+                [260.0, 20.0],
+            ) {
+                self.clean_unused_pinned_keys(info.replay, room_fps);
+                info.frame.close_current_popup();
             }
         });
     }
@@ -704,18 +810,21 @@ impl InputEditWindow {
 
     fn apply_wt_edit(&mut self, info: &mut EmulatorContext, start: usize, end: usize, delta_ms: u64, input_action: u8) {
         let total = info.replay.frame_count();
-        if total == 0 {
+        if total == 0 || start >= total {
             return;
         }
         let s = start.min(total - 1);
         let e = end.min(total - 1);
+        if s > e {
+            return;
+        }
         let room_fps = info.game.room.speed.max(1);
 
         if input_action == 2 {
             let jump_vk = input::ramen2vk(GameKeySlot::Jump.target_ramen_key());
-            self.add_pinned_key(jump_vk, info.replay);
+            self.add_pinned_key(jump_vk, info.replay, room_fps);
         } else {
-            self.update_keys(info.replay);
+            self.update_keys(info.replay, room_fps);
         }
 
         for frame_idx in s..=e {
@@ -723,7 +832,9 @@ impl InputEditWindow {
             match input_action {
                 1 => {
                     for key_idx in 0..self.keys.len() {
-                        let cur = self.states[frame_idx][key_idx];
+                        let Some(&cur) = self.states.get(frame_idx).and_then(|r| r.get(key_idx)) else {
+                            continue;
+                        };
                         let target = if cur.starts_with_press() {
                             KeyState::HeldWillRelease
                         } else {
@@ -737,13 +848,14 @@ impl InputEditWindow {
                 2 => {
                     let jump_vk = input::ramen2vk(GameKeySlot::Jump.target_ramen_key());
                     if let Some(key_idx) = self.keys.iter().position(|&k| k == jump_vk) {
-                        let cur = self.states[frame_idx][key_idx];
-                        let target = if cur.starts_with_press() {
-                            KeyState::HeldWillRelease
-                        } else {
-                            KeyState::NeutralWillCactus
-                        };
-                        self.update_replay_keystate(frame_idx, key_idx, target, info.replay);
+                        if let Some(&cur) = self.states.get(frame_idx).and_then(|r| r.get(key_idx)) {
+                            let target = if cur.starts_with_press() {
+                                KeyState::HeldWillRelease
+                            } else {
+                                KeyState::NeutralWillCactus
+                            };
+                            self.update_replay_keystate(frame_idx, key_idx, target, info.replay);
+                        }
                     }
                 },
                 _ => {},
@@ -799,22 +911,30 @@ impl InputEditWindow {
         let end = usize::max(self.selection_start_index, self.selection_end_index).min(total - 1);
 
         if let Some(key_index) = self.context_menu_indices.1 {
+            if key_index >= self.keys.len() {
+                self.is_selecting = MouseSelection::None;
+                self.context_menu = false;
+                return false;
+            }
             if self.selection_start_index == self.selection_end_index {
                 if !self.context_menu_keystate.menu_localized(info.frame, lang) {
                     let frame_index = self.context_menu_indices.0.min(total - 1);
-                    let mut target = self.states[frame_index][key_index];
-                    target.reset_to_state(self.context_menu_keystate);
-                    self.update_replay_keystate(frame_index, key_index, target, info.replay);
-
+                    if let Some(&cur_ks) = self.states.get(frame_index).and_then(|r| r.get(key_index)) {
+                        let mut target = cur_ks;
+                        target.reset_to_state(self.context_menu_keystate);
+                        self.update_replay_keystate(frame_index, key_index, target, info.replay);
+                        self.notify_replay_edited(info, frame_index, None);
+                    }
                     self.is_selecting = MouseSelection::None;
                     self.context_menu = false;
-                    self.notify_replay_edited(info, frame_index, None);
                 }
             } else if let Some(chosen_state) = self.any_button_menu(info.frame, lang) {
                 for frame_index in start..=end {
-                    let mut target = self.states[frame_index][key_index];
-                    target.reset_to_state(chosen_state);
-                    self.update_replay_keystate(frame_index, key_index, target, info.replay);
+                    if let Some(&cur_ks) = self.states.get(frame_index).and_then(|r| r.get(key_index)) {
+                        let mut target = cur_ks;
+                        target.reset_to_state(chosen_state);
+                        self.update_replay_keystate(frame_index, key_index, target, info.replay);
+                    }
                 }
 
                 self.is_selecting = MouseSelection::None;
@@ -830,7 +950,7 @@ impl InputEditWindow {
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Set Window Trick...", "Задать Window Trick...")) {
                 self.wt_edit_range = Some((start, end));
-                if let Some(cur_ms) = frame_window_trick_delta_ms(info.replay, start, room_fps) {
+                if let Some(cur_ms) = self.wt_deltas.get(start).copied().flatten() {
                     self.wt_edit_delta_ms = cur_ms.min(MAX_WINDOW_TRICK_MS as u64) as i32;
                 }
                 self.wt_edit_input_action = 0;
@@ -842,17 +962,19 @@ impl InputEditWindow {
             } else if frame.menu_item(tr(lang, "Clear Key Actions on Frame(s)", "Очистить действия клавиш")) {
                 for frame_index in start..=end {
                     for key_index in 0..self.keys.len() {
-                        let mut target = self.states[frame_index][key_index];
-                        target.reset_to_state(KeyState::Neutral);
-                        if target != self.states[frame_index][key_index] {
-                            self.update_replay_keystate(frame_index, key_index, target, info.replay);
+                        if let Some(&cur_ks) = self.states.get(frame_index).and_then(|r| r.get(key_index)) {
+                            let mut target = cur_ks;
+                            target.reset_to_state(KeyState::Neutral);
+                            if target != cur_ks {
+                                self.update_replay_keystate(frame_index, key_index, target, info.replay);
+                            }
                         }
                     }
                 }
                 self.notify_replay_edited(info, start, None);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 1 frame before", "Добавить 1 кадр до")) {
-                self.add_frames(info.replay, start, 1);
+                self.add_frames(info.replay, start, 1, room_fps);
                 let new_cur = if info.config.current_frame > start {
                     Some(info.config.current_frame + 1)
                 } else {
@@ -861,7 +983,7 @@ impl InputEditWindow {
                 self.notify_replay_edited(info, start, new_cur);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 10 frames before", "Добавить 10 кадров до")) {
-                self.add_frames(info.replay, start, 10);
+                self.add_frames(info.replay, start, 10, room_fps);
                 let new_cur = if info.config.current_frame > start {
                     Some(info.config.current_frame + 10)
                 } else {
@@ -870,7 +992,7 @@ impl InputEditWindow {
                 self.notify_replay_edited(info, start, new_cur);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 50 frames before", "Добавить 50 кадров до")) {
-                self.add_frames(info.replay, start, 50);
+                self.add_frames(info.replay, start, 50, room_fps);
                 let new_cur = if info.config.current_frame > start {
                     Some(info.config.current_frame + 50)
                 } else {
@@ -880,22 +1002,22 @@ impl InputEditWindow {
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 1 frame after", "Добавить 1 кадр после")) {
                 let insert_at = end + 1;
-                self.add_frames(info.replay, insert_at, 1);
+                self.add_frames(info.replay, insert_at, 1, room_fps);
                 self.notify_replay_edited(info, insert_at, None);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 10 frames after", "Добавить 10 кадров после")) {
                 let insert_at = end + 1;
-                self.add_frames(info.replay, insert_at, 10);
+                self.add_frames(info.replay, insert_at, 10, room_fps);
                 self.notify_replay_edited(info, insert_at, None);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Add 50 frames after", "Добавить 50 кадров после")) {
                 let insert_at = end + 1;
-                self.add_frames(info.replay, insert_at, 50);
+                self.add_frames(info.replay, insert_at, 50, room_fps);
                 self.notify_replay_edited(info, insert_at, None);
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Delete frame(s)", "Удалить кадр(ы)")) {
                 let cur = info.config.current_frame;
-                self.delete_frames(info.replay, start, end);
+                self.delete_frames(info.replay, start, end, room_fps);
                 let target_override = if cur > start {
                     let deleted_before = (end.min(cur - 1) - start) + 1;
                     Some(cur.saturating_sub(deleted_before).min(info.replay.frame_count()))
@@ -957,13 +1079,15 @@ impl InputEditWindow {
         new_keystate: KeyState,
         replay: &mut Replay,
     ) {
-        let old_keystate = &self.states[frame_index][key_index];
+        let Some(&old_keystate) = self.states.get(frame_index).and_then(|row| row.get(key_index)) else {
+            return;
+        };
         let old_press = old_keystate.ends_in_press();
         let new_press = new_keystate.ends_in_press();
 
         if old_press != new_press {
-            if let Some(next_keystates) = self.states.get_mut(frame_index + 1) {
-                if let Some(new_state) = match next_keystates[key_index] {
+            if let Some(&next_state) = self.states.get(frame_index + 1).and_then(|row| row.get(key_index)) {
+                if let Some(adj_state) = match next_state {
                     KeyState::Held | KeyState::HeldWillDouble | KeyState::HeldDoubleEveryFrame => {
                         if new_press {
                             None
@@ -1015,7 +1139,7 @@ impl InputEditWindow {
                         }
                     },
                 } {
-                    self.update_replay(frame_index + 1, key_index, replay, new_state);
+                    self.update_replay(frame_index + 1, key_index, replay, adj_state);
                 }
             }
         }
@@ -1023,8 +1147,27 @@ impl InputEditWindow {
         self.update_replay(frame_index, key_index, replay, new_keystate);
     }
 
-    fn update_keys(&mut self, replay: &mut Replay) {
+    fn update_keys(&mut self, replay: &mut Replay, room_fps: u32) {
         self.is_selecting = MouseSelection::None;
+
+        // Discover keys from replay and auto-pin them (up to MAX_KEY_COLUMNS = 60, leaving total columns <= 64)
+        for i in 0..replay.frame_count() {
+            if self.pinned_keys.len() >= MAX_KEY_COLUMNS {
+                break;
+            }
+            if let Some(frame) = replay.get_frame(i) {
+                for input in &frame.inputs {
+                    if let Input::KeyPress(btn) | Input::KeyRelease(btn) = input {
+                        if !self.pinned_keys.contains(btn) {
+                            self.pinned_keys.push(*btn);
+                            if self.pinned_keys.len() >= MAX_KEY_COLUMNS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         self.keys.clear();
         for &vk in &self.pinned_keys {
@@ -1032,27 +1175,15 @@ impl InputEditWindow {
                 self.keys.push(vk);
             }
         }
-        for i in 0..replay.frame_count() {
-            if let Some(frame) = replay.get_frame(i) {
-                for input in &frame.inputs {
-                    match input {
-                        Input::KeyPress(btn) | Input::KeyRelease(btn) => {
-                            if !self.keys.contains(btn) {
-                                self.keys.push(*btn);
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            }
-        }
         self.keys.sort_unstable();
+        self.keys.truncate(MAX_KEY_COLUMNS);
 
+        let total = replay.frame_count();
         self.states.clear();
-        self.states.reserve(replay.frame_count() + 1);
+        self.states.reserve(total + 1);
         self.states.push(vec![KeyState::Neutral; self.keys.len()]);
 
-        for i in 0..replay.frame_count() {
+        for i in 0..total {
             if let Some(frame) = replay.get_frame(i) {
                 for input in &frame.inputs {
                     match input {
@@ -1083,22 +1214,29 @@ impl InputEditWindow {
                 }
             }
         }
+
+        self.wt_deltas = compute_all_wt_deltas(replay, room_fps);
     }
 
-    fn draw_input_rows(&mut self, info: &mut EmulatorContext, row_color_stack: &mut RowColorStack) {
+    fn draw_input_rows(&mut self, info: &mut EmulatorContext, row_color_stack: &mut RowColorStack) -> Option<usize> {
+        let total = info.replay.frame_count();
+        if total == 0 {
+            return None;
+        }
         let set_mouse_bind_pressed = info.keybind_pressed(Binding::SetMouse);
         let lang = info.client_settings.language;
         let room_fps = info.game.room.speed.max(1);
         let mouse_pos = info.frame.mouse_pos();
 
-        let visible_height = info.frame.window_size()[1] - INPUT_TABLE_YPOS;
-        let float_count = info.replay.frame_count() as f32;
+        let visible_height = (info.frame.window_size()[1] - INPUT_TABLE_YPOS).max(0.0);
+        let float_count = total as f32;
 
         let clipped_above = (f32::max(self.scroll_y - TABLE_CLIPPING, 0.0) / TOTAL_INPUT_TABLE_HEIGHT).floor();
         let clipped_below =
             (f32::min(self.scroll_y + visible_height + TABLE_CLIPPING, float_count * TOTAL_INPUT_TABLE_HEIGHT)
                 / TOTAL_INPUT_TABLE_HEIGHT)
-                .floor();
+                .floor()
+                .max(clipped_above);
 
         if clipped_above > 0.0 {
             info.frame
@@ -1107,8 +1245,8 @@ impl InputEditWindow {
 
         let mut pending_edit: Option<usize> = None;
 
-        let start_index = clipped_above as usize;
-        let end_index = (clipped_below as usize).min(info.replay.frame_count());
+        let start_index = (clipped_above as usize).min(total);
+        let end_index = (clipped_below as usize).min(total);
         for i in start_index..end_index {
             info.frame.table_next_row_with_height(TableRowFlags::empty(), TOTAL_INPUT_TABLE_HEIGHT);
 
@@ -1126,24 +1264,24 @@ impl InputEditWindow {
                 row_color_stack.set_table_color(TableColor::DEFAULT);
             }
 
-            // Column 0: Frame number (with [WT] badge + double-click to seek)
+            // Column 0: Frame number (O(1) cached [WT] badge + double-click to seek)
             info.frame.table_set_column_index(0);
-            let wt_ms_opt = frame_window_trick_delta_ms(info.replay, i, room_fps);
+            let wt_ms_opt = self.wt_deltas.get(i).copied().flatten();
             if wt_ms_opt.is_some() {
                 info.frame.text_colored([1.0, 0.80, 0.28, 1.0], format!("{} [WT]", i));
             } else {
                 info.frame.text(i.to_string());
             }
-            if info.frame.is_item_hovered() {
-                if info.frame.is_mouse_double_clicked(imgui::MouseButton::Left) {
-                    *info.frame_stepper_req = FrameStepperRequest::SeekTo(i);
-                }
+            if info.frame.is_item_hovered() && info.frame.is_mouse_double_clicked(imgui::MouseButton::Left) {
+                *info.frame_stepper_req = FrameStepperRequest::SeekTo(i);
             }
 
             let mut any_button_hovered = false;
             for j in 0..self.keys.len() {
                 info.frame.table_set_column_index(j + Self::ADDITIONAL_COLUMNS_INFRONT);
-                let keystate = &self.states[i][j];
+                let Some(keystate) = self.states.get(i).and_then(|row| row.get(j)) else {
+                    continue;
+                };
                 info.frame
                     .invisible_button(format!("##k_{}_{}", i, j), [INPUT_TABLE_WIDTH, TOTAL_INPUT_TABLE_HEIGHT]);
 
@@ -1213,8 +1351,7 @@ impl InputEditWindow {
             if let Some(t) = wt_tok {
                 t.end();
             }
-            let wt_hovered = info.frame.is_item_hovered();
-            if wt_hovered {
+            if info.frame.is_item_hovered() {
                 any_button_hovered = true;
                 if info.frame.is_mouse_clicked(imgui::MouseButton::Left) {
                     self.wt_edit_range = Some((i, i));
@@ -1244,8 +1381,7 @@ impl InputEditWindow {
             };
 
             info.frame.button_with_size(&rng_text, [INPUT_TABLE_RNG_WIDTH, INPUT_TABLE_HEIGHT]);
-            let rng_hovered = info.frame.is_item_hovered();
-            if rng_hovered {
+            if info.frame.is_item_hovered() {
                 any_button_hovered = true;
                 if let Some(current_frame) = info.replay.get_frame_mut(i) {
                     if info.frame.is_mouse_clicked(imgui::MouseButton::Left) {
@@ -1277,35 +1413,36 @@ impl InputEditWindow {
             // Mouse Column
             info.frame
                 .table_set_column_index(self.keys.len() + Self::ADDITIONAL_COLUMNS_INFRONT + 2);
-            let current_frame = info.replay.get_frame(i).unwrap();
-            let prev_frame = if i == 0 { None } else { info.replay.get_frame(i - 1) };
-            let mouse_text = if self.single_frame_mouse || prev_frame.is_none() {
-                format!("{}, {}##mse_{}", current_frame.mouse_x, current_frame.mouse_y, i)
-            } else if prev_frame.unwrap().mouse_x == current_frame.mouse_x
-                && prev_frame.unwrap().mouse_y == current_frame.mouse_y
-            {
-                format!("-##mse_{}", i)
-            } else {
-                format!("{}, {}##mse_{}", current_frame.mouse_x, current_frame.mouse_y, i)
-            };
+            if let Some(current_frame) = info.replay.get_frame(i) {
+                let prev_frame = if i == 0 { None } else { info.replay.get_frame(i - 1) };
+                let mouse_text = if self.single_frame_mouse || prev_frame.is_none() {
+                    format!("{}, {}##mse_{}", current_frame.mouse_x, current_frame.mouse_y, i)
+                } else if prev_frame.unwrap().mouse_x == current_frame.mouse_x
+                    && prev_frame.unwrap().mouse_y == current_frame.mouse_y
+                {
+                    format!("-##mse_{}", i)
+                } else {
+                    format!("{}, {}##mse_{}", current_frame.mouse_x, current_frame.mouse_y, i)
+                };
 
-            info.frame
-                .button_with_size(&mouse_text, [INPUT_TABLE_MOUSE_WIDTH, INPUT_TABLE_HEIGHT]);
-            let mouse_hovered = info.frame.is_item_hovered();
-            if mouse_hovered {
-                any_button_hovered = true;
-            }
+                info.frame
+                    .button_with_size(&mouse_text, [INPUT_TABLE_MOUSE_WIDTH, INPUT_TABLE_HEIGHT]);
+                let mouse_hovered = info.frame.is_item_hovered();
+                if mouse_hovered {
+                    any_button_hovered = true;
+                }
 
-            if (info.frame.is_mouse_clicked(imgui::MouseButton::Left) && mouse_hovered)
-                || (i == info.config.current_frame && set_mouse_bind_pressed)
-            {
-                *info.setting_mouse_pos = true;
-                *info.new_mouse_pos = Some((current_frame.mouse_x, current_frame.mouse_y));
-                self.setting_mouse_pos_for_frame = Some(i);
-            } else if info.frame.is_mouse_clicked(imgui::MouseButton::Middle) && mouse_hovered {
-                let (px, py) = prev_frame.map(|f| (f.mouse_x, f.mouse_y)).unwrap_or((0, 0));
-                self.update_mouse_position_for_frame(i, None, px, py, info.replay);
-                pending_edit = Some(pending_edit.map_or(i, |m| m.min(i)));
+                if (info.frame.is_mouse_clicked(imgui::MouseButton::Left) && mouse_hovered)
+                    || (i == info.config.current_frame && set_mouse_bind_pressed)
+                {
+                    *info.setting_mouse_pos = true;
+                    *info.new_mouse_pos = Some((current_frame.mouse_x, current_frame.mouse_y));
+                    self.setting_mouse_pos_for_frame = Some(i);
+                } else if info.frame.is_mouse_clicked(imgui::MouseButton::Middle) && mouse_hovered {
+                    let (px, py) = prev_frame.map(|f| (f.mouse_x, f.mouse_y)).unwrap_or((0, 0));
+                    self.update_mouse_position_for_frame(i, None, px, py, info.replay);
+                    pending_edit = Some(pending_edit.map_or(i, |m| m.min(i)));
+                }
             }
 
             if info.frame.is_mouse_clicked(imgui::MouseButton::Right)
@@ -1329,9 +1466,7 @@ impl InputEditWindow {
             );
         }
 
-        if let Some(min_f) = pending_edit {
-            self.notify_replay_edited(info, min_f, None);
-        }
+        pending_edit
     }
 
     fn check_selection(&mut self, info: &mut EmulatorContext) {
@@ -1341,11 +1476,18 @@ impl InputEditWindow {
                     if let Some(key_index) = self.selection_column {
                         let start = usize::min(self.selection_start_index, self.selection_end_index);
                         let end = usize::max(self.selection_start_index, self.selection_end_index);
-                        if start < self.states.len() && end < self.states.len() && key_index < self.keys.len() {
-                            for frame_index in start..=end {
-                                let mut target_state = self.states[frame_index][key_index];
-                                target_state.click();
-                                self.update_replay_keystate(frame_index, key_index, target_state, info.replay);
+                        if start < self.states.len()
+                            && end < self.states.len()
+                            && start < info.replay.frame_count()
+                            && key_index < self.keys.len()
+                        {
+                            let clamped_end = end.min(info.replay.frame_count() - 1);
+                            for frame_index in start..=clamped_end {
+                                if let Some(&cur_ks) = self.states.get(frame_index).and_then(|r| r.get(key_index)) {
+                                    let mut target_state = cur_ks;
+                                    target_state.click();
+                                    self.update_replay_keystate(frame_index, key_index, target_state, info.replay);
+                                }
                             }
                             self.notify_replay_edited(info, start, None);
                         }
@@ -1360,10 +1502,8 @@ impl InputEditWindow {
                         self.context_menu = true;
                         self.context_menu_indices = (self.selection_start_index, self.selection_column);
                         if let Some(index) = self.selection_column {
-                            if self.selection_start_index < self.states.len()
-                                && index < self.states[self.selection_start_index].len()
-                            {
-                                self.context_menu_keystate = self.states[self.selection_start_index][index];
+                            if let Some(&ks) = self.states.get(self.selection_start_index).and_then(|r| r.get(index)) {
+                                self.context_menu_keystate = ks;
                             }
                         }
                     }
@@ -1378,64 +1518,84 @@ impl InputEditWindow {
         }
     }
 
-    fn add_frames(&mut self, replay: &mut Replay, index: usize, count: usize) {
+    fn add_frames(&mut self, replay: &mut Replay, index: usize, count: usize, room_fps: u32) {
         if count != 0 {
             let clamped = index.min(replay.frame_count());
             for _ in 0..count {
                 replay.insert_new_frame(clamped);
             }
-            self.update_keys(replay);
+            self.update_keys(replay, room_fps);
         }
     }
 
-    fn delete_frames(&mut self, replay: &mut Replay, start: usize, end: usize) {
-        assert!(start <= end, "delete_frames: start must be less or equal to end");
+    fn delete_frames(&mut self, replay: &mut Replay, start: usize, end: usize, room_fps: u32) {
+        let total = replay.frame_count();
+        if total == 0 || start >= total || start > end {
+            return;
+        }
+        let end = end.min(total - 1);
 
-        if replay.frame_count() == 0 || end + 1 >= replay.frame_count() {
+        if end + 1 >= total {
             replay.truncate_frames(start);
         } else {
             for _ in start..=end {
                 replay.delete_frame(start);
-                self.states.remove(start);
+                if start < self.states.len() {
+                    self.states.remove(start);
+                }
             }
 
-            // update all key states for the first non-deleted frame to match the previous frame.
             for key in 0..self.keys.len() {
                 let start_pressed = if start == 0 {
                     false
                 } else {
-                    self.states[start - 1][key].ends_in_press()
+                    self.states
+                        .get(start - 1)
+                        .and_then(|r| r.get(key))
+                        .map(|s| s.ends_in_press())
+                        .unwrap_or(false)
                 };
 
-                let state = self.update_keystate_front(start, key, start_pressed).clone();
-                self.update_replay(start, key, replay, state);
+                if let Some(state) = self.update_keystate_front(start, key, start_pressed).copied() {
+                    self.update_replay(start, key, replay, state);
+                }
             }
         }
 
-        self.update_keys(replay);
+        self.update_keys(replay, room_fps);
     }
 
     fn update_replay(&mut self, frame_index: usize, key_index: usize, replay: &mut Replay, target_state: KeyState) {
+        if key_index >= self.keys.len() {
+            return;
+        }
         if let Some(replay_frame) = replay.get_frame_mut(frame_index) {
+            let target_vk = self.keys[key_index];
             let mut new_inputs: Vec<Input> = replay_frame
                 .inputs
                 .iter()
                 .filter(|input| match input {
-                    Input::KeyPress(key) | Input::KeyRelease(key) => *key != self.keys[key_index],
+                    Input::KeyPress(key) | Input::KeyRelease(key) => *key != target_vk,
                     _ => true,
                 })
                 .cloned()
                 .collect();
 
-            target_state.push_key_inputs(self.keys[key_index], &mut new_inputs);
+            target_state.push_key_inputs(target_vk, &mut new_inputs);
             replay_frame.inputs = new_inputs;
 
-            self.states[frame_index][key_index] = target_state;
+            if let Some(row) = self.states.get_mut(frame_index) {
+                if let Some(slot) = row.get_mut(key_index) {
+                    *slot = target_state;
+                }
+            }
         }
     }
 
     fn update_keystate(&mut self, frame_index: usize, key_index: usize, pressed: bool) {
-        let state = &mut self.states[frame_index][key_index];
+        let Some(state) = self.states.get_mut(frame_index).and_then(|row| row.get_mut(key_index)) else {
+            return;
+        };
 
         macro_rules! invalid {
             () => {{
@@ -1501,8 +1661,8 @@ impl InputEditWindow {
         };
     }
 
-    fn update_keystate_front(&mut self, frame_index: usize, key_index: usize, start_pressed: bool) -> &KeyState {
-        let state = &mut self.states[frame_index][key_index];
+    fn update_keystate_front(&mut self, frame_index: usize, key_index: usize, start_pressed: bool) -> Option<&KeyState> {
+        let state = self.states.get_mut(frame_index)?.get_mut(key_index)?;
 
         if state.starts_with_press() != start_pressed {
             *state = match state {
@@ -1521,7 +1681,7 @@ impl InputEditWindow {
             }
         }
 
-        state
+        Some(state)
     }
 }
 
@@ -1544,12 +1704,10 @@ mod tests {
         assert_eq!(frame_window_trick_delta_ms(&replay, 6, fps), Some(2000));
         assert_eq!(frame_window_trick_delta_ms(&replay, 3, fps), None);
 
-        // Increase frame 2 jump to 5000 ms -> frame 6 shifts accordingly and STILL keeps +2000 ms relative jump!
         assert!(set_frame_window_trick_delta_ms(&mut replay, 2, 5000, fps));
         assert_eq!(frame_window_trick_delta_ms(&replay, 2, fps), Some(5000));
         assert_eq!(frame_window_trick_delta_ms(&replay, 6, fps), Some(2000));
 
-        // Clear frame 2 (0 ms) -> frame 2 becomes None, frame 6 still keeps +2000 ms
         assert!(set_frame_window_trick_delta_ms(&mut replay, 2, 0, fps));
         assert_eq!(frame_window_trick_delta_ms(&replay, 2, fps), None);
         assert_eq!(frame_window_trick_delta_ms(&replay, 6, fps), Some(2000));
@@ -1566,11 +1724,10 @@ mod tests {
         }
         let mut editor = InputEditWindow::new();
         let shift_vk = input::ramen2vk(RamenKey::LeftShift);
-        editor.add_pinned_key(shift_vk, &mut replay);
+        editor.add_pinned_key(shift_vk, &mut replay, 50);
         assert_eq!(editor.keys, vec![shift_vk]);
         assert_eq!(editor.states.len(), 5);
 
-        // Press on frame 0 -> release on frame 2 -> cactus-release on frame 3
         editor.update_replay_keystate(0, 0, KeyState::NeutralWillPress, &mut replay);
         assert!(replay.get_frame(0).unwrap().inputs.contains(&Input::KeyPress(shift_vk)));
         assert!(replay.get_frame(1).unwrap().inputs.contains(&Input::KeyRelease(shift_vk)));
@@ -1582,8 +1739,7 @@ mod tests {
         editor.update_replay_keystate(3, 0, KeyState::NeutralWillCactus, &mut replay);
         assert!(replay.get_frame(3).unwrap().inputs.contains(&Input::KeyRelease(shift_vk)));
 
-        // Re-parse replay from scratch and verify pinned key persists cleanly
-        editor.update_keys(&mut replay);
+        editor.update_keys(&mut replay, 50);
         assert_eq!(editor.states[0][0], KeyState::NeutralWillPress);
         assert_eq!(editor.states[1][0], KeyState::Held);
         assert_eq!(editor.states[2][0], KeyState::HeldWillRelease);
@@ -1598,20 +1754,77 @@ mod tests {
         }
         let z_vk = input::ramen2vk(RamenKey::Z);
         let mut editor = InputEditWindow::new();
-        editor.add_pinned_key(z_vk, &mut replay);
+        editor.add_pinned_key(z_vk, &mut replay, 50);
         editor.update_replay_keystate(1, 0, KeyState::NeutralWillPress, &mut replay);
         editor.update_replay_keystate(2, 0, KeyState::HeldWillRelease, &mut replay);
 
-        // Insert 2 frames after frame 1 (at index 2)
-        editor.add_frames(&mut replay, 2, 2);
+        editor.add_frames(&mut replay, 2, 2, 50);
         assert_eq!(replay.frame_count(), 6);
         assert!(replay.get_frame(1).unwrap().inputs.contains(&Input::KeyPress(z_vk)));
         assert!(replay.get_frame(4).unwrap().inputs.contains(&Input::KeyRelease(z_vk)));
 
-        // Delete frames 2..=3 -> returns to original 4 frames with continuity intact
-        editor.delete_frames(&mut replay, 2, 3);
+        editor.delete_frames(&mut replay, 2, 3, 50);
         assert_eq!(replay.frame_count(), 4);
         assert_eq!(editor.states[1][0], KeyState::NeutralWillPress);
         assert_eq!(editor.states[2][0], KeyState::HeldWillRelease);
+    }
+
+    #[test]
+    fn input_editor_columns_never_vanish_and_cap_at_imgui_limit() {
+        let mut replay = Replay::new(0, 1);
+        for _ in 0..3 {
+            replay.new_frame();
+        }
+        let shift_vk = input::ramen2vk(RamenKey::LeftShift);
+        replay.get_frame_mut(0).unwrap().inputs.push(Input::KeyPress(shift_vk));
+        replay.get_frame_mut(0).unwrap().inputs.push(Input::KeyRelease(shift_vk));
+
+        let mut editor = InputEditWindow::new();
+        editor.update_keys(&mut replay, 50);
+        assert_eq!(editor.keys, vec![shift_vk]);
+
+        // Clearing the only press on `shift_vk` must keep the column pinned so ImGui doesn't drop it mid-edit!
+        editor.update_replay_keystate(0, 0, KeyState::Neutral, &mut replay);
+        editor.update_keys(&mut replay, 50);
+        assert!(replay.get_frame(0).unwrap().inputs.is_empty());
+        assert_eq!(editor.keys, vec![shift_vk]);
+
+        // Explicitly pruning empty columns removes it
+        editor.clean_unused_pinned_keys(&mut replay, 50);
+        assert!(editor.keys.is_empty());
+
+        // Adding > 60 keys caps safely at MAX_KEY_COLUMNS = 60 (total table columns <= 64)
+        for vk in 1..=100u8 {
+            editor.add_pinned_key(vk, &mut replay, 50);
+        }
+        assert_eq!(editor.keys.len(), MAX_KEY_COLUMNS);
+        assert!(editor.keys.len() + InputEditWindow::ADDITIONAL_COLUMNS <= 64);
+    }
+
+    #[test]
+    fn input_editor_cached_wt_deltas_match_exact_estimation() {
+        let mut replay = Replay::new(5_000_000_000, 7);
+        for _ in 0..8 {
+            replay.new_frame();
+        }
+        let fps = 50;
+        assert!(set_frame_window_trick_delta_ms(&mut replay, 1, 1200, fps));
+        assert!(set_frame_window_trick_delta_ms(&mut replay, 5, 3400, fps));
+
+        let cached = compute_all_wt_deltas(&replay, fps);
+        assert_eq!(cached.len(), 8);
+        for i in 0..8 {
+            assert_eq!(cached[i], frame_window_trick_delta_ms(&replay, i, fps));
+        }
+    }
+
+    #[test]
+    fn input_editor_oob_edits_do_not_panic() {
+        let mut replay = Replay::new(0, 1);
+        let mut editor = InputEditWindow::new();
+        editor.update_keys(&mut replay, 50);
+        editor.update_replay_keystate(99, 99, KeyState::NeutralWillPress, &mut replay);
+        editor.delete_frames(&mut replay, 5, 10, 50);
+        assert!(!set_frame_window_trick_delta_ms(&mut replay, 0, 1000, 50));
     }
 }

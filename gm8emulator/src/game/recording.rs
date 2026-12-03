@@ -116,6 +116,13 @@ struct RecordTrajectoryScanner {
     snapshot: Rc<SimSnapshot>,
 }
 
+struct PendingRecordSeek {
+    target_frame: usize,
+    next_frame: usize,
+    game_state_active: bool,
+    edit_rev: u64,
+}
+
 // How long the grid takes to switch between colors, in miliseconds.
 const GRID_CHANGE_TIME: u32 = 500;
 
@@ -262,6 +269,8 @@ struct UIState<'g> {
     savestate_meta: savestate_window::SaveStateMetaStore,
     frame_stepper_req: FrameStepperRequest,
     stepped_this_frame: bool,
+    replay_edit_rev: u64,
+    pending_seek: Option<PendingRecordSeek>,
     window_focused: bool,
     window_minimized: bool,
     last_mouse_pos: Option<[f32; 2]>,
@@ -1351,6 +1360,8 @@ impl Game {
             savestate_meta,
             frame_stepper_req: FrameStepperRequest::None,
             stepped_this_frame: false,
+            replay_edit_rev: 1,
+            pending_seek: None,
             window_focused: true,
             window_minimized: false,
             last_mouse_pos: None,
@@ -1610,6 +1621,7 @@ impl UIState<'_> {
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
+        self.pending_seek = None;
         self.window_trick.hotkey_hold_start = None;
         self.window_trick.hold_start = None;
         match target {
@@ -1680,6 +1692,7 @@ impl UIState<'_> {
                         false,
                     );
                     self.game.renderer.set_state(&self.ui_renderer_state);
+                    self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
                 }
                 self.game.render_filter = ScreenVisualFilter::default();
                 self.active_tab = WorkspaceTab::Replay;
@@ -1719,6 +1732,7 @@ impl UIState<'_> {
                         false,
                     );
                     self.game.renderer.set_state(&self.ui_renderer_state);
+                    self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
                 } else if !self.record_initialized && self.replay_player.has_loaded_replay {
                     if self.replay_player.current_frame < self.replay_player.active_replay.frame_count() {
                         self.confirm_continue_tas_open = true;
@@ -1754,6 +1768,7 @@ impl UIState<'_> {
                     );
                     self.game_renderer_state = self.game.renderer.state();
                     self.game.renderer.set_state(&self.ui_renderer_state);
+                    self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
                     self.config.current_frame = 0;
                     self.clean_state = true;
                     let mut save_replay = self.replay.clone();
@@ -1821,6 +1836,7 @@ impl UIState<'_> {
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
         self.frame_stepper_req = FrameStepperRequest::None;
+        self.pending_seek = None;
         self.window_trick.hotkey_hold_start = None;
         self.window_trick.hold_start = None;
         self.game.render_filter = self.record_settings.to_visual_filter();
@@ -1865,6 +1881,8 @@ impl UIState<'_> {
         self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         self.record_trajectory_scanner = None;
         self.record_trajectory_scan_failed_hash = None;
+        self.pending_seek = None;
+        self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
         let _ = self.replay.to_file(&self.project_path.join("backup.gmtas"));
 
         self.game.renderer.resize_framebuffer(
@@ -2567,6 +2585,8 @@ impl UIState<'_> {
                         savestate_meta: &mut self.savestate_meta,
                         frame_stepper_req: &mut self.frame_stepper_req,
                         stepped_this_frame: &mut self.stepped_this_frame,
+                        replay_edit_rev: &mut self.replay_edit_rev,
+                        pending_seek_progress: self.pending_seek.as_ref().map(|s| (s.next_frame, s.target_frame)),
 
                         _clear_context_menu: self.clear_context_menu,
                         _request_context_menu: false,
@@ -2629,6 +2649,9 @@ impl UIState<'_> {
                 self.tas_assist.draw_window(&mut assist_ctx);
             }
 
+            if self.stepped_this_frame {
+                self.pending_seek = None;
+            }
             match std::mem::replace(&mut self.frame_stepper_req, FrameStepperRequest::None) {
                 FrameStepperRequest::Backward => self.step_record_backward(),
                 FrameStepperRequest::Forward => self.step_record_forward(),
@@ -2640,6 +2663,10 @@ impl UIState<'_> {
                     }
                 },
                 FrameStepperRequest::None => {},
+            }
+            if !self.stepped_this_frame && self.pending_seek.is_some() {
+                let esc = frame.is_key_pressed(imgui::Key::Escape);
+                self.tick_pending_record_seek(esc);
             }
 
             if !self.stepped_this_frame {
@@ -3086,6 +3113,8 @@ impl UIState<'_> {
         self.game.stored_events.clear();
 
         if let Err(e) = init_res {
+            self.game.renderer.set_suppress_draws(false);
+            self.game.renderer.set_state(&self.ui_renderer_state);
             self.err_string = Some(format!("Game crashed during frame seek: {}", e));
             self.game_running = false;
             return false;
@@ -3270,6 +3299,7 @@ impl UIState<'_> {
     }
 
     fn seek_record_frame_with_max_checkpoint(&mut self, target_frame: usize, max_checkpoint_frame: usize) {
+        self.pending_seek = None;
         let target = target_frame.min(self.replay.frame_count());
         let cap = max_checkpoint_frame.min(target);
         self.stepped_this_frame = true;
@@ -3328,7 +3358,7 @@ impl UIState<'_> {
             SeekStart::Full(0)
         };
 
-        let (start_frame, mut game_state_active) = match seek_start {
+        let (start_frame, game_state_active) = match seek_start {
             SeekStart::Sim(f) => (f, true),
             SeekStart::Full(f) => (f, false),
         };
@@ -3343,57 +3373,114 @@ impl UIState<'_> {
             }
             self.game.renderer.set_suppress_draws(false);
             self.game.renderer.set_state(&self.ui_renderer_state);
-        } else if start_frame < target {
-            let prev_sup_audio = self.game.audio.set_suppress_output(true);
-            let mut batch_open = false;
+            self.config.current_frame = target;
+            self.clean_state = true;
+            self.sync_input_states_from_game();
+            self.refresh_instance_reports();
+            self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
+            return;
+        }
 
-            for f in start_frame..target {
-                let Some(frame_data) = self.replay.get_frame(f).cloned() else {
-                    break;
-                };
-                let next_f = f + 1;
-                let is_last = next_f == target;
-                let can_suppress = !is_last && self.game.room.show_colour && self.game.auto_draw;
+        self.pending_seek = Some(PendingRecordSeek {
+            target_frame: target,
+            next_frame: start_frame,
+            game_state_active,
+            edit_rev: self.replay_edit_rev,
+        });
+        self.tick_pending_record_seek(false);
+    }
 
-                if !can_suppress && !batch_open {
-                    let draw_stored_prev =
-                        !game_state_active || !self.game.room.show_colour || !self.game.auto_draw;
-                    prepare_replay_draw_frame(
+    fn tick_pending_record_seek(&mut self, cancel_requested: bool) {
+        let Some(mut seek) = self.pending_seek.take() else {
+            return;
+        };
+        if seek.edit_rev != self.replay_edit_rev || !self.startup_successful {
+            return;
+        }
+        if seek.target_frame > self.replay.frame_count() {
+            seek.target_frame = self.replay.frame_count();
+        }
+        if cancel_requested || seek.next_frame >= seek.target_frame {
+            self.game.renderer.set_suppress_draws(false);
+            self.game.renderer.set_state(&self.ui_renderer_state);
+            self.config.current_frame = seek.next_frame.min(self.replay.frame_count());
+            self.clean_state = true;
+            self.sync_input_states_from_game();
+            self.refresh_instance_reports();
+            self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
+            return;
+        }
+
+        self.stepped_this_frame = true;
+        self.tas_assist.invalidate_preview();
+
+        let prev_sup_audio = self.game.audio.set_suppress_output(true);
+        let mut game_state_active = seek.game_state_active;
+        let mut batch_open = false;
+        let t0 = Instant::now();
+        let time_budget = Duration::from_millis(12);
+        let allow_yield = seek.target_frame.saturating_sub(seek.next_frame) > 40;
+        let mut stepped = 0usize;
+        let mut crashed = false;
+
+        while seek.next_frame < seek.target_frame {
+            if allow_yield && stepped > 0 && t0.elapsed() >= time_budget {
+                break;
+            }
+            let f = seek.next_frame;
+            let Some(frame_data) = self.replay.get_frame(f).cloned() else {
+                seek.target_frame = f;
+                break;
+            };
+            let next_f = f + 1;
+            let is_last = next_f >= seek.target_frame;
+            let is_yield_edge = allow_yield && !is_last && stepped > 0 && t0.elapsed() >= Duration::from_millis(11);
+            let can_suppress = !is_last && !is_yield_edge && self.game.room.show_colour && self.game.auto_draw;
+
+            if !can_suppress && !batch_open {
+                let draw_stored_prev = !game_state_active || !self.game.room.show_colour || !self.game.auto_draw;
+                prepare_replay_draw_frame(
+                    self.game,
+                    if game_state_active { None } else { Some(&self.game_renderer_state) },
+                    draw_stored_prev,
+                );
+                game_state_active = true;
+                batch_open = true;
+            } else if can_suppress && !game_state_active {
+                self.game.renderer.set_state(&self.game_renderer_state);
+                game_state_active = true;
+            }
+
+            if let Some(err) = step_replay_frame_in_batch(self.game, &frame_data, can_suppress) {
+                if batch_open {
+                    end_replay_batch(
                         self.game,
-                        if game_state_active { None } else { Some(&self.game_renderer_state) },
-                        draw_stored_prev,
+                        &mut self.game_renderer_state,
+                        &self.ui_renderer_state,
+                        self.config.ui_width,
+                        self.config.ui_height,
                     );
-                    game_state_active = true;
-                    batch_open = true;
-                } else if can_suppress && !game_state_active {
-                    self.game.renderer.set_state(&self.game_renderer_state);
-                    game_state_active = true;
+                    batch_open = false;
+                    game_state_active = false;
+                } else {
+                    self.game.renderer.set_suppress_draws(false);
+                    self.game.renderer.set_state(&self.ui_renderer_state);
+                    self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
+                    game_state_active = false;
                 }
+                self.err_string = Some(err);
+                self.game_running = false;
+                crashed = true;
+                break;
+            }
 
-                if let Some(err) = step_replay_frame_in_batch(self.game, &frame_data, can_suppress) {
-                    if batch_open {
-                        end_replay_batch(
-                            self.game,
-                            &mut self.game_renderer_state,
-                            &self.ui_renderer_state,
-                            self.config.ui_width,
-                            self.config.ui_height,
-                        );
-                        batch_open = false;
-                        game_state_active = false;
-                    } else {
-                        self.game.renderer.set_suppress_draws(false);
-                        self.game.renderer.set_state(&self.ui_renderer_state);
-                        game_state_active = false;
-                    }
-                    self.err_string = Some(err);
-                    self.game_running = false;
-                    break;
-                }
+            seek.next_frame = next_f;
+            stepped += 1;
 
-                if self.record_trajectory.len() <= next_f {
-                    self.record_trajectory.resize(next_f + 1, None);
-                }
+            if self.record_trajectory.len() <= next_f {
+                self.record_trajectory.resize(next_f + 1, None);
+            }
+            if is_last || self.record_settings.show_trajectory_in_record {
                 if let Some((room_id, x, y)) = find_primary_player_position_cfg(
                     self.game,
                     &mut self.object_classifier,
@@ -3414,10 +3501,13 @@ impl UIState<'_> {
                     });
                     self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
                 }
+            }
 
-                let needs_full_ckpt = (!self.game.room.show_colour || !self.game.auto_draw) && next_f % 16 == 0;
-
-                if is_last && batch_open {
+            let near_end = seek.target_frame.saturating_sub(next_f) <= 24;
+            let needs_full_ckpt =
+                (!self.game.room.show_colour || !self.game.auto_draw) && (next_f % 60 == 0 || is_last);
+            if needs_full_ckpt {
+                if batch_open {
                     end_replay_batch(
                         self.game,
                         &mut self.game_renderer_state,
@@ -3427,43 +3517,38 @@ impl UIState<'_> {
                     );
                     batch_open = false;
                     game_state_active = false;
-                } else if needs_full_ckpt {
-                    if batch_open {
-                        end_replay_batch(
-                            self.game,
-                            &mut self.game_renderer_state,
-                            &self.ui_renderer_state,
-                            self.config.ui_width,
-                            self.config.ui_height,
-                        );
-                        batch_open = false;
-                        game_state_active = false;
-                    }
-                    let p_hash = self.replay.prefix_hash(next_f);
-                    let ren_state = self.game_renderer_state.clone();
-                    self.record_history.record_full_checkpoint(next_f, p_hash, || {
-                        let mut rep = self.replay.clone();
-                        rep.truncate_frames(next_f);
-                        SaveState::from(self.game, rep, ren_state, true)
-                    });
                 }
-
-                // Store lightweight checkpoints globally (sparse/medium) and near the target.
-                if self.game.room.show_colour && self.game.auto_draw {
-                    let store_sim = next_f + 40 >= target || next_f % 16 == 0;
-                    if store_sim && self.record_history.will_record_sim_checkpoint(next_f) {
-                        let p_hash = self.replay.prefix_hash(next_f);
-                        let ren_state = if is_last || !game_state_active {
-                            self.game_renderer_state.clone()
-                        } else {
-                            self.game.renderer.state()
-                        };
-                        self.record_history.record_sim_checkpoint(next_f, p_hash, || {
-                            SimSnapshot::capture(self.game, ren_state)
-                        });
-                    }
-                }
+                let p_hash = self.replay.prefix_hash(next_f);
+                let ren_state = self.game_renderer_state.clone();
+                self.record_history.record_full_checkpoint(next_f, p_hash, || {
+                    let mut rep = self.replay.clone();
+                    rep.truncate_frames(next_f);
+                    SaveState::from(self.game, rep, ren_state, true)
+                });
             }
+
+            if self.game.room.show_colour
+                && self.game.auto_draw
+                && (near_end || next_f % 120 == 0)
+                && self.record_history.will_record_sim_checkpoint(next_f)
+            {
+                let p_hash = self.replay.prefix_hash(next_f);
+                let ren_state = if is_last || !game_state_active {
+                    self.game_renderer_state.clone()
+                } else {
+                    self.game.renderer.state()
+                };
+                self.record_history.record_sim_checkpoint(next_f, p_hash, || {
+                    SimSnapshot::capture(self.game, ren_state)
+                });
+            }
+
+            if is_last || is_yield_edge {
+                break;
+            }
+        }
+
+        if !crashed {
             if batch_open {
                 end_replay_batch(
                     self.game,
@@ -3473,16 +3558,26 @@ impl UIState<'_> {
                     self.config.ui_height,
                 );
             } else if game_state_active {
+                self.game_renderer_state = self.game.renderer.state();
                 self.game.renderer.set_suppress_draws(false);
                 self.game.renderer.set_state(&self.ui_renderer_state);
             }
-            self.game.audio.set_suppress_output(prev_sup_audio);
         }
+        self.game.audio.set_suppress_output(prev_sup_audio);
 
-        self.config.current_frame = target;
-        self.clean_state = true;
-        self.sync_input_states_from_game();
-        self.refresh_instance_reports();
+        if crashed || seek.next_frame >= seek.target_frame {
+            self.config.current_frame = seek.next_frame.min(self.replay.frame_count());
+            self.clean_state = !crashed;
+            self.sync_input_states_from_game();
+            self.refresh_instance_reports();
+            self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
+        } else {
+            // Preserve live current frame counter during incremental seek, keep game_state_active=false because renderer_state is saved
+            self.config.current_frame = seek.next_frame;
+            self.clean_state = true;
+            seek.game_state_active = false;
+            self.pending_seek = Some(seek);
+        }
     }
 
     fn seek_record_frame(&mut self, target_frame: usize) {
@@ -3498,6 +3593,7 @@ impl UIState<'_> {
     }
 
     fn step_record_forward(&mut self) {
+        self.pending_seek = None;
         if !self.game_running || self.err_string.is_some() {
             return;
         }
