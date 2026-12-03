@@ -370,6 +370,7 @@ pub trait RendererTrait {
     fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]);
 
     fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String>;
+    fn set_sprite_origin(&mut self, atlas_ref: AtlasRef, origin_x: i32, origin_y: i32);
     fn create_surface(&mut self, w: i32, h: i32, has_zbuffer: bool) -> Result<AtlasRef, String>;
     fn set_target(&mut self, atlas_ref: AtlasRef);
     fn reset_target(&mut self);
@@ -426,9 +427,14 @@ pub trait RendererTrait {
         tile_end_x: Option<f64>,
         tile_end_y: Option<f64>,
     ) {
+        if !xscale.is_finite() || !yscale.is_finite() || xscale == 0.0 || yscale == 0.0 {
+            return;
+        }
         let (width, height) = match self.get_rect(texture) {
-            Some(rect) => (f64::from(rect.w) * xscale, f64::from(rect.h) * yscale),
-            None => return,
+            Some(rect) if rect.w > 0 && rect.h > 0 => {
+                ((f64::from(rect.w) * xscale).abs(), (f64::from(rect.h) * yscale).abs())
+            },
+            _ => return,
         };
 
         if tile_end_x.is_some() {
@@ -971,6 +977,10 @@ impl Renderer {
 
     pub fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String> {
         self.0.create_sprite_colour(width, height, col)
+    }
+
+    pub fn set_sprite_origin(&mut self, atlas_ref: AtlasRef, origin_x: i32, origin_y: i32) {
+        self.0.set_sprite_origin(atlas_ref, origin_x, origin_y)
     }
 
     pub fn create_surface(&mut self, w: i32, h: i32, has_zbuffer: bool) -> Result<AtlasRef, String> {

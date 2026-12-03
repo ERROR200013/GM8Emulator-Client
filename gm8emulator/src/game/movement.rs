@@ -154,6 +154,7 @@ impl Game {
         if collider(self, handle).is_some() {
             instance.x.set(instance.xprevious.get());
             instance.y.set(instance.yprevious.get());
+            instance.bbox_is_stale.set(true);
         }
 
         let old_x = instance.x.get();
@@ -204,6 +205,7 @@ impl Game {
         if collider(self, handle).is_some() {
             instance.x.set(instance.xprevious.get());
             instance.y.set(instance.yprevious.get());
+            instance.bbox_is_stale.set(true);
             bounce = true;
         }
 

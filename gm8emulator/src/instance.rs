@@ -160,7 +160,7 @@ impl Instance {
             image_blend: Cell::new(blend),
             image_alpha: Cell::new(alpha),
             image_angle: Cell::new(angle),
-            mask_index: Cell::new(object.map(|x| x.mask_index).unwrap_or(0)),
+            mask_index: Cell::new(object.map(|x| x.mask_index).unwrap_or(-1)),
             last_collision_mask: Cell::new(object.map(|x| x.mask_index).filter(|&m| m >= 0).unwrap_or(-1)),
             parents: object.map(|x| x.parents.clone()).unwrap_or_default(),
             xprevious: Cell::new(x),

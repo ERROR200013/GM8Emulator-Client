@@ -53,6 +53,9 @@ const MAX_EXACT_GRID_CACHE: usize = 4096;
 struct ExactGridKey {
     sprite_idx: i32,
     coll_idx: usize,
+    sprite_revision: u64,
+    origin_x: i32,
+    origin_y: i32,
     xscale_bits: u64,
     yscale_bits: u64,
     angle_bits: u64,
@@ -180,7 +183,7 @@ impl TrajectoryRenderCache {
 }
 
 pub struct ColliderMeshCache {
-    meshes: HashMap<(i32, usize), ColliderMesh>,
+    meshes: HashMap<(i32, usize, u64), ColliderMesh>,
     exact_meshes: HashMap<ExactGridKey, ExactGridMesh>,
     pub trajectory_cache: TrajectoryRenderCache,
 }
@@ -194,10 +197,15 @@ impl ColliderMeshCache {
         }
     }
 
-    fn get_or_build(&mut self, sprite_idx: i32, coll_idx: usize, collider: &Collider) -> &ColliderMesh {
-        self.meshes
-            .entry((sprite_idx, coll_idx))
-            .or_insert_with(|| build_collider_mesh(collider))
+    fn get_or_build(&mut self, sprite_idx: i32, coll_idx: usize, sprite_revision: u64, collider: &Collider) -> &ColliderMesh {
+        let key = (sprite_idx, coll_idx, sprite_revision);
+        if !self.meshes.contains_key(&key) {
+            if self.meshes.len() >= MAX_EXACT_GRID_CACHE {
+                self.meshes.clear();
+            }
+            self.meshes.insert(key, build_collider_mesh(collider));
+        }
+        &self.meshes[&key]
     }
 
     fn get_or_build_exact(
@@ -222,6 +230,9 @@ impl ColliderMeshCache {
         let key = ExactGridKey {
             sprite_idx,
             coll_idx,
+            sprite_revision: sprite.revision,
+            origin_x: sprite.origin_x,
+            origin_y: sprite.origin_y,
             xscale_bits: norm_bits(xscale),
             yscale_bits: norm_bits(yscale),
             angle_bits: norm_bits(angle_deg),
@@ -2745,7 +2756,7 @@ fn draw_hitboxes_opts(
                                 }
                                 drew_precise = !exact.border_rects.is_empty() || !exact.interior_rects.is_empty();
                             } else {
-                                let mesh = mesh_cache.get_or_build(mask_idx, coll_idx, collider);
+                                let mesh = mesh_cache.get_or_build(mask_idx, coll_idx, sprite.revision, collider);
                                 let angle = -angle_deg.to_radians();
                                 let sin_a = angle.sin();
                                 let cos_a = angle.cos();
@@ -3128,6 +3139,7 @@ mod tests {
             bbox_right: 0,
             bbox_top: 31,
             bbox_bottom: 0,
+            revision: 0,
         };
         let inst = Instance::new_dummy(None);
         inst.bbox_is_stale.set(true);
@@ -3147,6 +3159,7 @@ mod tests {
             bbox_right: 15,
             bbox_top: 0,
             bbox_bottom: 15,
+            revision: 0,
         };
         inst.x.set(Real::from(10.0));
         inst.y.set(Real::from(20.0));
@@ -3196,6 +3209,7 @@ mod tests {
             bbox_right: right,
             bbox_top: top,
             bbox_bottom: bottom,
+            revision: 0,
         };
         (spr, coll)
     }
@@ -3358,6 +3372,7 @@ mod tests {
             bbox_right: 30,
             bbox_top: 0,
             bbox_bottom: 31,
+            revision: 0,
         };
         let inst = Instance::new_dummy(None);
         inst.x.set(Real::from(24.0));
@@ -3504,5 +3519,36 @@ mod tests {
             .collect();
         let (_lruns, _lacts, ldots) = build_trajectory_span_cache(&long_traj, 2, 0..1000, false);
         assert!(ldots.len() <= 240, "expected capped dots <= 240, got {}", ldots.len());
+    }
+
+    #[test]
+    fn collider_mesh_cache_invalidates_on_origin_and_revision_change() {
+        let (mut spr, coll) = make_solid_rect_sprite(32, 32, 0, 0, 0, 0, 15, 15);
+        spr.revision = 1;
+        let mut cache = ColliderMeshCache::new();
+        let xscale = Real::from(1.0);
+        let yscale = Real::from(1.0);
+        let angle = Real::from(0.0);
+
+        let inst = Instance::new_dummy(None);
+        let b1 = compute_gm8_bbox_i32(&inst, Some(&spr)).expect("bbox 1");
+        let mesh1 = cache
+            .get_or_build_exact(5, 0, &spr, &coll, xscale, yscale, angle, b1)
+            .interior_rects
+            .clone();
+        assert!(!mesh1.is_empty());
+
+        // Simulate sprite_set_offset(5, 8, 8)
+        spr.origin_x = 8;
+        spr.origin_y = 8;
+        spr.revision = 2;
+        let b2 = compute_gm8_bbox_i32(&inst, Some(&spr)).expect("bbox 2");
+        assert_eq!(b2, [-8, -8, 7, 7]);
+        let mesh2 = cache
+            .get_or_build_exact(5, 0, &spr, &coll, xscale, yscale, angle, b2)
+            .interior_rects
+            .clone();
+        assert_ne!(mesh1, mesh2, "cache must reflect shifted origin immediately");
+        assert_eq!(mesh2, vec![[-7, -7, 7, 7]]);
     }
 }

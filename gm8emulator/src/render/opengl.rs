@@ -1192,6 +1192,18 @@ impl RendererTrait for RendererImpl {
         unsafe { self.imp.wait_vsync() }
     }
 
+    fn set_sprite_origin(&mut self, atlas_ref: AtlasRef, origin_x: i32, origin_y: i32) {
+        if let Some(Some(rect)) = self.texture_rects.get_mut(atlas_ref.0 as usize) {
+            if rect.w > 0 && rect.h > 0 {
+                rect.origin_x = origin_x as f32 / rect.w as f32;
+                rect.origin_y = origin_y as f32 / rect.h as f32;
+            } else {
+                rect.origin_x = 0.0;
+                rect.origin_y = 0.0;
+            }
+        }
+    }
+
     fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String> {
         let atlas_ref = self.create_surface(width, height, false)?;
         if let Some(fbo_id) = self
@@ -1373,7 +1385,7 @@ impl RendererTrait for RendererImpl {
             width = src_rect.w - src_x;
         }
         if src_y + height > src_rect.h {
-            height = dest_rect.h - src_y;
+            height = src_rect.h - src_y;
         }
         if dest_x < 0 {
             src_x -= dest_x;

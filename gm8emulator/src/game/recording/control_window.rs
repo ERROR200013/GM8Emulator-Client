@@ -733,6 +733,8 @@ impl ControlWindow {
     fn run_frame(&self, game: &mut Game, renderer_state: &crate::render::RendererState) -> Option<String> {
         let (w, h) = game.renderer.stored_size();
 
+        game.renderer.set_suppress_draws(false);
+        game.renderer.reset_target();
         game.renderer.set_state(&renderer_state);
         game.renderer.resize_framebuffer(w, h, false);
         game.renderer.set_view(
@@ -747,6 +749,9 @@ impl ControlWindow {
             game.unscaled_height as _,
         );
         game.renderer.draw_stored(0, 0, w, h);
+        if let Some(surf) = game.surface_target.and_then(|id| game.surfaces.get(id)) {
+            game.renderer.set_target(surf.atlas_ref);
+        }
         if let Err(e) = match game.frame() {
             Ok(()) => match game.scene_change {
                 Some(SceneChange::Room(id)) => game.load_room(id),

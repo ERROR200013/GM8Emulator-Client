@@ -1543,17 +1543,23 @@ impl Game {
             } else {
                 image_index
             };
-            if let Some(atlas_ref) = sprite.get_atlas_ref(image_index) {
-                self.renderer.draw_sprite(
-                    atlas_ref,
-                    x.into(),
-                    y.into(),
-                    (w / sprite.width.into()).into(),
-                    (h / sprite.height.into()).into(),
-                    0.0,
-                    colour,
-                    alpha.into(),
-                );
+            if let Some(frame) = sprite.get_frame(image_index) {
+                if frame.width > 0 && frame.height > 0 {
+                    self.renderer.draw_sprite_partial(
+                        frame.atlas_ref,
+                        0.0,
+                        0.0,
+                        f64::from(frame.width),
+                        f64::from(frame.height),
+                        x.into(),
+                        y.into(),
+                        (w / Real::from(frame.width)).into(),
+                        (h / Real::from(frame.height)).into(),
+                        0.0,
+                        colour,
+                        alpha.into(),
+                    );
+                }
             }
             Ok(Default::default())
         } else {
@@ -2473,6 +2479,9 @@ impl Game {
 
     pub fn surface_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, fname) = expect_args!(args, [int, string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         if Some(surf_id) == self.surface_target {
             self.renderer.flush_queue();
         }
@@ -2491,6 +2500,9 @@ impl Game {
 
     pub fn surface_save_part(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, fname, x, y, w, h) = expect_args!(args, [int, string, int, int, int, int])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         if Some(surf_id) == self.surface_target {
             self.renderer.flush_queue();
         }
@@ -2560,6 +2572,7 @@ impl Game {
             if f64::from(scale) > 0.0 {
                 instance.image_xscale.set(scale);
                 instance.image_yscale.set(scale);
+                instance.bbox_is_stale.set(true);
             }
 
             Ok(Default::default())
@@ -2753,15 +2766,18 @@ impl Game {
             (Real::from(0.0), Real::from(0.0))
         };
 
+        let mut wrapped = false;
         if horizontal {
             let room_width = Real::from(self.room.width);
             if instance.hspeed.get() > Real::from(0.0) && instance.x.get() > room_width {
                 // Wrap x right-to-left
                 instance.x.set(instance.x.get() - (room_width + w));
+                wrapped = true;
             }
             if instance.hspeed.get() < Real::from(0.0) && instance.x.get() < Real::from(0.0) {
                 // Wrap x left-to-right
                 instance.x.set(instance.x.get() + (room_width + w));
+                wrapped = true;
             }
         }
         if vertical {
@@ -2769,11 +2785,16 @@ impl Game {
             if instance.vspeed.get() > Real::from(0.0) && instance.y.get() > room_height {
                 // Wrap y bottom-to-top
                 instance.y.set(instance.y.get() - (room_height + h));
+                wrapped = true;
             }
             if instance.vspeed.get() < Real::from(0.0) && instance.y.get() < Real::from(0.0) {
                 // Wrap y top-to-bottom
                 instance.y.set(instance.y.get() + (room_height + h));
+                wrapped = true;
             }
+        }
+        if wrapped {
+            instance.bbox_is_stale.set(true);
         }
         Ok(Default::default())
     }
@@ -2988,6 +3009,7 @@ impl Game {
         instance.image_xscale.set(xsc);
         instance.image_yscale.set(ysc);
         instance.image_angle.set(ang);
+        instance.bbox_is_stale.set(true);
         Ok(Default::default())
     }
 
@@ -4870,6 +4892,7 @@ impl Game {
                 let path_start = if forwards { path.start } else { path.end };
                 instance.x.set(path_start.x);
                 instance.y.set(path_start.y);
+                instance.bbox_is_stale.set(true);
             }
             instance.path_xstart.set(instance.x.get());
             instance.path_ystart.set(instance.y.get());
@@ -7670,6 +7693,9 @@ impl Game {
 
     pub fn external_free(&mut self, args: &[Value]) -> gml::Result<Value> {
         let dll_name = expect_args!(args, [bytes])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         let encoding = match self.gm_version {
             Version::GameMaker8_0 => self.encoding,
             Version::GameMaker8_1 => encoding_rs::UTF_8,
@@ -8331,10 +8357,15 @@ impl Game {
     }
 
     pub fn sprite_set_offset(&mut self, args: &[Value]) -> gml::Result<Value> {
-        let (sprite, x, y) = expect_args!(args, [int, int, int])?;
-        if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite) {
+        let (sprite_id, x, y) = expect_args!(args, [int, int, int])?;
+        if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
             sprite.origin_x = x;
             sprite.origin_y = y;
+            sprite.revision = asset::sprite::next_sprite_revision();
+            for frame in &sprite.frames {
+                self.renderer.set_sprite_origin(frame.atlas_ref, x, y);
+            }
+            self.invalidate_bboxes_for_sprite(sprite_id);
         }
         Ok(Default::default())
     }
@@ -8400,6 +8431,9 @@ impl Game {
         let y = y.max(0);
         let width = width.min(self.unscaled_width as i32 - x);
         let height = height.min(self.unscaled_height as i32 - y);
+        if width <= 0 || height <= 0 {
+            return Ok((-1).into());
+        }
         self.renderer.flush_queue();
         let rgba = self.renderer.get_pixels(x, y, width, height);
         let mut image = RgbaImage::from_vec(width as _, height as _, rgba.into_vec()).unwrap();
@@ -8431,6 +8465,7 @@ impl Game {
             origin_x,
             origin_y,
             per_frame_colliders: false,
+            revision: asset::sprite::next_sprite_revision(),
         })));
         Ok(sprite_id.into())
     }
@@ -8444,6 +8479,9 @@ impl Game {
             let y = y.max(0);
             let width = width.min(self.unscaled_width as i32 - x);
             let height = height.min(self.unscaled_height as i32 - y);
+            if width <= 0 || height <= 0 {
+                return Ok(Default::default());
+            }
             self.renderer.flush_queue();
             let rgba = self.renderer.get_pixels(x, y, width, height);
             let mut image = RgbaImage::from_vec(width as _, height as _, rgba.into_vec()).unwrap();
@@ -8460,10 +8498,11 @@ impl Game {
             images.push(image);
             let sprite = self.assets.sprites.get_asset_mut(sprite_id).unwrap();
             sprite.colliders = asset::sprite::make_colliders_precise(&images, 0, sprite.per_frame_colliders);
-            sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap();
-            sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap();
-            sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap();
-            sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap();
+            sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap_or(0);
+            sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap_or(0);
+            sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap_or(0);
+            sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap_or(0);
+            sprite.revision = asset::sprite::next_sprite_revision();
             // upload frame
             let image = images.pop().unwrap();
             sprite.frames.push(asset::sprite::Frame {
@@ -8480,6 +8519,7 @@ impl Game {
                     )
                     .map_err(|e| gml::Error::FunctionError("sprite_add_from_screen".into(), e.into()))?,
             });
+            self.invalidate_bboxes_for_sprite(sprite_id);
             Ok(Default::default())
         } else {
             Err(gml::Error::NonexistentAsset(asset::Type::Sprite, sprite_id))
@@ -8497,6 +8537,9 @@ impl Game {
             let y = y.max(0);
             let width = width.min(surf.width as i32 - x);
             let height = height.min(surf.height as i32 - y);
+            if width <= 0 || height <= 0 {
+                return Ok((-1).into());
+            }
             let (removeback, fill_transparent) = match self.gm_version {
                 Version::GameMaker8_0 => (transparency != 0, true),
                 Version::GameMaker8_1 => (transparency == 1, transparency != 2),
@@ -8531,6 +8574,7 @@ impl Game {
                 origin_x,
                 origin_y,
                 per_frame_colliders: false,
+                revision: asset::sprite::next_sprite_revision(),
             })));
             Ok(sprite_id.into())
         } else {
@@ -8544,6 +8588,9 @@ impl Game {
     pub fn sprite_add_from_surface(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, surf_id, x, y, width, height, removeback, smooth) =
             expect_args!(args, [int, int, int, int, int, int, bool, bool])?;
+        if self.surface_target == Some(surf_id) {
+            self.renderer.flush_queue();
+        }
         if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
             if let Some(surf) = self.surfaces.get(surf_id) {
                 // get image
@@ -8551,6 +8598,9 @@ impl Game {
                 let y = y.max(0);
                 let width = width.min(surf.width as i32 - x);
                 let height = height.min(surf.height as i32 - y);
+                if width <= 0 || height <= 0 {
+                    return Ok(Default::default());
+                }
                 let rgba = self.renderer.dump_sprite_part(surf.atlas_ref, x, y, width, height);
                 let mut image = RgbaImage::from_vec(width as _, height as _, rgba.into_vec()).unwrap();
                 asset::sprite::process_image(&mut image, removeback, smooth, true);
@@ -8567,10 +8617,11 @@ impl Game {
                 images.push(image);
                 let sprite = self.assets.sprites.get_asset_mut(sprite_id).unwrap();
                 sprite.colliders = asset::sprite::make_colliders_precise(&images, 0, sprite.per_frame_colliders);
-                sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap();
-                sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap();
-                sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap();
-                sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap();
+                sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap_or(0);
+                sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap_or(0);
+                sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap_or(0);
+                sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap_or(0);
+                sprite.revision = asset::sprite::next_sprite_revision();
                 // upload frame
                 let image = images.pop().unwrap();
                 sprite.frames.push(asset::sprite::Frame {
@@ -8587,6 +8638,7 @@ impl Game {
                         )
                         .map_err(|e| gml::Error::FunctionError("sprite_add_from_surface".into(), e.into()))?,
                 });
+                self.invalidate_bboxes_for_sprite(sprite_id);
                 Ok(Default::default())
             } else {
                 Err(gml::Error::FunctionError(
@@ -8645,6 +8697,7 @@ impl Game {
             origin_x,
             origin_y,
             per_frame_colliders: false,
+            revision: asset::sprite::next_sprite_revision(),
         })));
         Ok(sprite_id.into())
     }
@@ -8652,10 +8705,8 @@ impl Game {
     pub fn sprite_replace(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, fname, imgnumb, removeback, smooth, origin_x, origin_y) =
             expect_args!(args, [int, string, int, bool, bool, int, int])?;
-        if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
-            for frame in &sprite.frames {
-                self.renderer.delete_sprite(frame.atlas_ref);
-            }
+        if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
+            let name = sprite.name.clone();
             let imgnumb = imgnumb.max(1) as usize;
             let mut images = match file::load_animation(file::to_path(&fname).as_ref(), imgnumb) {
                 Ok(frames) => frames,
@@ -8670,6 +8721,12 @@ impl Game {
             let (width, height) = images[0].dimensions();
             // make colliders
             let colliders = asset::sprite::make_colliders_precise(&images, 0, false);
+            // delete old frames only after replacement image has loaded
+            if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
+                for frame in &sprite.frames {
+                    self.renderer.delete_sprite(frame.atlas_ref);
+                }
+            }
             // collect atlas refs
             let renderer = &mut self.renderer;
             let frames = images
@@ -8684,20 +8741,24 @@ impl Game {
                     })
                 })
                 .collect::<gml::Result<_>>()?;
-            *sprite = Box::new(asset::Sprite {
-                name: sprite.name.clone(),
-                frames,
-                bbox_left: colliders[0].bbox_left,
-                bbox_right: colliders[0].bbox_right,
-                bbox_top: colliders[0].bbox_top,
-                bbox_bottom: colliders[0].bbox_bottom,
-                colliders,
-                width,
-                height,
-                origin_x,
-                origin_y,
-                per_frame_colliders: false,
-            });
+            if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
+                *sprite = Box::new(asset::Sprite {
+                    name,
+                    frames,
+                    bbox_left: colliders[0].bbox_left,
+                    bbox_right: colliders[0].bbox_right,
+                    bbox_top: colliders[0].bbox_top,
+                    bbox_bottom: colliders[0].bbox_bottom,
+                    colliders,
+                    width,
+                    height,
+                    origin_x,
+                    origin_y,
+                    per_frame_colliders: false,
+                    revision: asset::sprite::next_sprite_revision(),
+                });
+            }
+            self.invalidate_bboxes_for_sprite(sprite_id);
             Ok(Default::default())
         } else {
             Err(gml::Error::FunctionError("sprite_replace".into(), "Trying to replace non-existing sprite.".into()))
@@ -8724,6 +8785,7 @@ impl Game {
             return Err(gml::Error::FunctionError("sprite_delete".into(), "Trying to delete non-existing sprite".into()))
         }
         self.assets.sprites[sprite_id as usize] = None;
+        self.invalidate_bboxes_for_sprite(sprite_id);
         Ok(Default::default())
     }
 
@@ -8768,7 +8830,9 @@ impl Game {
                     bbox_right: src.bbox_right,
                     bbox_top: src.bbox_top,
                     bbox_bottom: src.bbox_bottom,
+                    revision: asset::sprite::next_sprite_revision(),
                 }));
+                self.invalidate_bboxes_for_sprite(dst_id);
                 Ok(Default::default())
             } else {
                 Err(gml::Error::FunctionError("sprite_assign".into(), "Destination sprite has an invalid index".into()))
@@ -8785,6 +8849,9 @@ impl Game {
 
     pub fn sprite_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, subimg, fname) = expect_args!(args, [int, int, string])?;
+        if self.speculative_sim {
+            return Ok(Default::default());
+        }
         if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
             let image_index = subimg % sprite.frames.len() as i32;
             if let Some(frame) = sprite.get_frame(image_index) {
@@ -8810,8 +8877,12 @@ impl Game {
         let (sprite_id, sepmasks, bboxmode, bbleft, bbtop, bbright, bbbottom, kind, tolerance) =
             expect_args!(args, [int, bool, int, int, int, int, int, int, int])?;
         let tolerance = tolerance.clamp(0, 255) as u8;
-        let sepmasks = sepmasks;
         if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
+            if sprite.frames.is_empty() || sprite.width == 0 || sprite.height == 0 {
+                return Ok(Default::default());
+            }
+            let max_x = (sprite.width - 1) as i32;
+            let max_y = (sprite.height - 1) as i32;
             // formulate requested bounding box
             let bbox = match bboxmode {
                 0 => None, // automatic
@@ -8824,10 +8895,10 @@ impl Game {
                 }),
                 _ => Some(asset::sprite::BoundingBox {
                     // user defined
-                    left: bbleft.max(0) as u32,
-                    right: (bbright as u32).min(sprite.width),
-                    top: bbtop.max(0) as u32,
-                    bottom: (bbbottom as u32).min(sprite.height),
+                    left: bbleft.clamp(0, max_x) as u32,
+                    right: bbright.clamp(0, max_x) as u32,
+                    top: bbtop.clamp(0, max_y) as u32,
+                    bottom: bbbottom.clamp(0, max_y) as u32,
                 }),
             };
 
@@ -8849,6 +8920,7 @@ impl Game {
                     _ => None,
                 }),
             };
+            sprite.per_frame_colliders = sepmasks;
 
             // set bbox variables manually if needed (even if using precise collision)
             if let Some(bbox) = bbox {
@@ -8859,10 +8931,12 @@ impl Game {
                     c.bbox_bottom = bbox.bottom;
                 }
             }
-            sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap();
-            sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap();
-            sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap();
-            sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap();
+            sprite.bbox_left = sprite.colliders.iter().map(|c| c.bbox_left).min().unwrap_or(0);
+            sprite.bbox_top = sprite.colliders.iter().map(|c| c.bbox_top).min().unwrap_or(0);
+            sprite.bbox_right = sprite.colliders.iter().map(|c| c.bbox_right).max().unwrap_or(0);
+            sprite.bbox_bottom = sprite.colliders.iter().map(|c| c.bbox_bottom).max().unwrap_or(0);
+            sprite.revision = asset::sprite::next_sprite_revision();
+            self.invalidate_bboxes_for_sprite(sprite_id);
         }
         Ok(Default::default())
     }
@@ -9938,8 +10012,8 @@ impl Game {
     }
 
     pub fn object_set_solid(&mut self, args: &[Value]) -> gml::Result<Value> {
-        let (object_id, visible) = expect_args!(args, [int, bool])?;
-        self.assets.objects.get_asset_mut(object_id).map(|o| o.visible = visible);
+        let (object_id, solid) = expect_args!(args, [int, bool])?;
+        self.assets.objects.get_asset_mut(object_id).map(|o| o.solid = solid);
         Ok(Default::default())
     }
 

@@ -210,7 +210,7 @@ impl SaveState {
     }
 
     /// Loads this SaveState into the given Game struct, returning the Replay and RendererState it contained.
-    pub fn load_into(self, game: &mut Game) -> (Replay, RendererState) {
+    pub fn load_into(mut self, game: &mut Game) -> (Replay, RendererState) {
         game.renderer.upload_dynamic_textures(&self.textures);
 
         game.renderer.set_stored(self.screenshot, self.zbuffer, self.window_width, self.window_height);
@@ -228,10 +228,15 @@ impl SaveState {
 
         game.surface_fix = self.surface_fix;
 
+        for sprite in self.assets.sprites.iter_mut().flatten() {
+            sprite.revision = crate::asset::sprite::next_sprite_revision();
+        }
+
         game.compiler = Shared::new(self.compiler);
         game.rand = self.rand;
         game.input = self.input;
         game.assets = Shared::new(self.assets);
+        game.sync_sprite_origins_to_renderer();
         game.event_holders = Shared::new(self.event_holders);
         game.custom_draw_objects = Shared::new(self.custom_draw_objects);
         game.background_colour = self.background_colour;
@@ -618,6 +623,7 @@ impl SimSnapshot {
         game.rand = self.rand.clone();
         game.input = self.input.clone();
         game.assets = self.assets.clone();
+        game.sync_sprite_origins_to_renderer();
         game.event_holders = self.event_holders.clone();
         game.custom_draw_objects = self.custom_draw_objects.clone();
         game.background_colour = self.background_colour;

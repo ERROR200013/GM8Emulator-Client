@@ -1,6 +1,13 @@
 use crate::{gml, math::Real, render::atlas::AtlasRef, util};
 use image::{Pixel, RgbaImage};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SPRITE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_sprite_revision() -> u64 {
+    NEXT_SPRITE_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Sprite {
@@ -16,6 +23,8 @@ pub struct Sprite {
     pub bbox_right: u32,
     pub bbox_top: u32,
     pub bbox_bottom: u32,
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -223,42 +232,48 @@ pub fn make_colliders_shaped(
     bbox_iterator
         .map(|bbox| {
             let mut data = vec![false; (width * height) as usize].into_boxed_slice();
-            match shape {
-                None => (),
-                Some(ColliderShape::Rectangle) => {
-                    for y in bbox.top..bbox.bottom + 1 {
-                        for x in bbox.left..bbox.right + 1 {
-                            data[(y * width + x) as usize] = true;
+            if bbox.left <= bbox.right && bbox.top <= bbox.bottom {
+                match shape {
+                    None => (),
+                    Some(ColliderShape::Rectangle) => {
+                        for y in bbox.top..=bbox.bottom {
+                            for x in bbox.left..=bbox.right {
+                                data[(y * width + x) as usize] = true;
+                            }
                         }
-                    }
-                },
-                Some(ColliderShape::Ellipse) => {
-                    let xcenter = f64::from(bbox.right - bbox.left) / 2.0;
-                    let xrad = xcenter - f64::from(bbox.left) + 0.5; // GM8 adds 0.5, no idea why
-                    let ycenter = f64::from(bbox.bottom - bbox.top) / 2.0;
-                    let yrad = xcenter - f64::from(bbox.top) + 0.5;
-                    for y in bbox.top..bbox.bottom + 1 {
-                        for x in bbox.left..bbox.right + 1 {
-                            let x_scaled: f64 = (f64::from(x) - xcenter) / xrad;
-                            let y_scaled: f64 = (f64::from(y) - ycenter) / yrad;
-                            data[(y * width + x) as usize] = x_scaled * x_scaled + y_scaled * y_scaled < 1.0;
+                    },
+                    Some(ColliderShape::Ellipse) => {
+                        let xcenter = f64::from(bbox.right + bbox.left) / 2.0;
+                        let xrad = xcenter - f64::from(bbox.left) + 0.5; // GM8 adds 0.5, no idea why
+                        let ycenter = f64::from(bbox.bottom + bbox.top) / 2.0;
+                        let yrad = ycenter - f64::from(bbox.top) + 0.5;
+                        if xrad > 0.0 && yrad > 0.0 {
+                            for y in bbox.top..=bbox.bottom {
+                                for x in bbox.left..=bbox.right {
+                                    let x_scaled: f64 = (f64::from(x) - xcenter) / xrad;
+                                    let y_scaled: f64 = (f64::from(y) - ycenter) / yrad;
+                                    data[(y * width + x) as usize] = x_scaled * x_scaled + y_scaled * y_scaled < 1.0;
+                                }
+                            }
                         }
-                    }
-                },
-                Some(ColliderShape::Diamond) => {
-                    let xcenter = f64::from(bbox.right - bbox.left) / 2.0;
-                    let xrad = xcenter - f64::from(bbox.left) + 0.5;
-                    let ycenter = f64::from(bbox.bottom - bbox.top) / 2.0;
-                    let yrad = xcenter - f64::from(bbox.top) + 0.5;
-                    for y in bbox.top..bbox.bottom + 1 {
-                        for x in bbox.left..bbox.right + 1 {
-                            let x_scaled: f64 = (f64::from(x) - xcenter) / xrad;
-                            let y_scaled: f64 = (f64::from(y) - ycenter) / yrad;
-                            // the IDE uses <= here (only for diamonds)
-                            data[(y * width + x) as usize] = x_scaled.abs() + y_scaled.abs() < 1.0;
+                    },
+                    Some(ColliderShape::Diamond) => {
+                        let xcenter = f64::from(bbox.right + bbox.left) / 2.0;
+                        let xrad = xcenter - f64::from(bbox.left) + 0.5;
+                        let ycenter = f64::from(bbox.bottom + bbox.top) / 2.0;
+                        let yrad = ycenter - f64::from(bbox.top) + 0.5;
+                        if xrad > 0.0 && yrad > 0.0 {
+                            for y in bbox.top..=bbox.bottom {
+                                for x in bbox.left..=bbox.right {
+                                    let x_scaled: f64 = (f64::from(x) - xcenter) / xrad;
+                                    let y_scaled: f64 = (f64::from(y) - ycenter) / yrad;
+                                    // the IDE uses <= here (only for diamonds)
+                                    data[(y * width + x) as usize] = x_scaled.abs() + y_scaled.abs() < 1.0;
+                                }
+                            }
                         }
-                    }
-                },
+                    },
+                }
             }
             Collider {
                 width,
@@ -315,6 +330,9 @@ impl Sprite {
 impl Collider {
     // collision_point but it checks the collider's precise hitbox only, no AABB
     pub fn check_collision_point_precise(&self, x: i32, y: i32, inst_x: i32, inst_y: i32, origin_x: i32, origin_y: i32, xscale: Real, yscale: Real, angle_sin: f64, angle_cos: f64) -> bool {
+        if xscale == Real::from(0.0) || yscale == Real::from(0.0) {
+            return false;
+        }
         let mut x = Real::from(x - inst_x);
         let mut y = Real::from(y - inst_y);
         util::rotate_around_center(x.as_mut_ref(), y.as_mut_ref(), angle_sin, angle_cos);
@@ -325,5 +343,124 @@ impl Collider {
             && x <= self.bbox_right as i32
             && y <= self.bbox_bottom as i32
             && self.data.get((y as usize * self.width as usize) + x as usize).copied().unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_make_colliders_shaped_ellipse_and_diamond_offset_bbox() {
+        let img = RgbaImage::new(32, 32);
+        let bbox = BoundingBox { left: 4, top: 6, right: 20, bottom: 14 };
+
+        let ellipse = make_colliders_shaped(
+            std::slice::from_ref(&img),
+            0,
+            false,
+            Some(bbox),
+            Some(ColliderShape::Ellipse),
+        );
+        assert_eq!(ellipse.len(), 1);
+        let ec = &ellipse[0];
+        // Center is (12, 10)
+        assert!(ec.data[(10 * 32 + 12) as usize], "ellipse center (12,10) must be solid");
+        // Far edges inside midlines must be solid, corners outside ellipse must be clear
+        assert!(ec.data[(10 * 32 + 4) as usize], "ellipse left midline (4,10) must be solid");
+        assert!(ec.data[(10 * 32 + 20) as usize], "ellipse right midline (20,10) must be solid");
+        assert!(ec.data[(6 * 32 + 12) as usize], "ellipse top midline (12,6) must be solid");
+        assert!(ec.data[(14 * 32 + 12) as usize], "ellipse bottom midline (12,14) must be solid");
+        assert!(!ec.data[(6 * 32 + 4) as usize], "ellipse corner (4,6) must be empty");
+        assert!(!ec.data[(14 * 32 + 20) as usize], "ellipse corner (20,14) must be empty");
+
+        let diamond = make_colliders_shaped(
+            std::slice::from_ref(&img),
+            0,
+            false,
+            Some(bbox),
+            Some(ColliderShape::Diamond),
+        );
+        assert_eq!(diamond.len(), 1);
+        let dc = &diamond[0];
+        assert!(dc.data[(10 * 32 + 12) as usize], "diamond center (12,10) must be solid");
+        assert!(dc.data[(10 * 32 + 4) as usize], "diamond left vertex (4,10) must be solid");
+        assert!(dc.data[(10 * 32 + 20) as usize], "diamond right vertex (20,10) must be solid");
+        assert!(dc.data[(6 * 32 + 12) as usize], "diamond top vertex (12,6) must be solid");
+        assert!(dc.data[(14 * 32 + 12) as usize], "diamond bottom vertex (12,14) must be solid");
+        assert!(!dc.data[(6 * 32 + 4) as usize], "diamond corner (4,6) must be empty");
+        assert!(!dc.data[(14 * 32 + 20) as usize], "diamond corner (20,14) must be empty");
+    }
+
+    #[test]
+    fn test_check_collision_point_precise_zero_scale_and_rotation() {
+        let mut data = vec![false; 32 * 32];
+        for y in 8..24usize {
+            for x in 14..18usize {
+                data[y * 32 + x] = true;
+            }
+        }
+        let coll = Collider {
+            width: 32,
+            height: 32,
+            bbox_left: 14,
+            bbox_right: 17,
+            bbox_top: 8,
+            bbox_bottom: 23,
+            data: data.into_boxed_slice(),
+        };
+
+        // Zero scale must safely return false without panicking or NaN indexing
+        assert!(!coll.check_collision_point_precise(
+            100,
+            100,
+            100,
+            100,
+            16,
+            16,
+            Real::from(0.0),
+            Real::from(1.0),
+            0.0,
+            1.0
+        ));
+        assert!(!coll.check_collision_point_precise(
+            100,
+            100,
+            100,
+            100,
+            16,
+            16,
+            Real::from(1.0),
+            Real::from(0.0),
+            0.0,
+            1.0
+        ));
+
+        // Vertical bar around x=14..18 rotated 90 degrees around origin=(16,16) becomes horizontal
+        let angle = std::f64::consts::FRAC_PI_2;
+        assert!(coll.check_collision_point_precise(
+            106,
+            100,
+            100,
+            100,
+            16,
+            16,
+            Real::from(1.0),
+            Real::from(1.0),
+            angle.sin(),
+            angle.cos()
+        ));
+        assert!(!coll.check_collision_point_precise(
+            100,
+            106,
+            100,
+            100,
+            16,
+            16,
+            Real::from(1.0),
+            Real::from(1.0),
+            angle.sin(),
+            angle.cos()
+        ));
     }
 }

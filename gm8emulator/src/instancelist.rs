@@ -376,6 +376,15 @@ impl InstanceList {
         }
     }
 
+    pub fn mark_bboxes_stale_for_sprite(&self, sprite_id: i32) {
+        for &idx in &self.draw_order {
+            let inst = self.get(idx);
+            if inst.sprite_index.get() == sprite_id || inst.mask_index.get() == sprite_id {
+                inst.bbox_is_stale.set(true);
+            }
+        }
+    }
+
     pub fn obj_count_hint(&mut self, n: usize) {
         self.object_id_map.reserve((n as isize - self.object_id_map.len() as isize).max(0) as usize);
     }

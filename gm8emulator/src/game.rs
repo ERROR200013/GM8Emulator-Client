@@ -1187,6 +1187,7 @@ impl Game {
                         bbox_right,
                         bbox_top,
                         bbox_bottom,
+                        revision: asset::sprite::next_sprite_revision(),
                     }))
                 })
                 .transpose()
@@ -2389,6 +2390,47 @@ impl Game {
         }
     }
 
+    /// Synchronizes all sprite frame origins from `self.assets.sprites` into the renderer atlas metadata.
+    pub fn sync_sprite_origins_to_renderer(&mut self) {
+        for sprite in self.assets.sprites.iter().flatten() {
+            for frame in &sprite.frames {
+                self.renderer.set_sprite_origin(frame.atlas_ref, sprite.origin_x, sprite.origin_y);
+            }
+        }
+    }
+
+    /// Marks instance bounding boxes stale for every instance referencing `sprite_id`.
+    pub fn invalidate_bboxes_for_sprite(&mut self, sprite_id: i32) {
+        self.room.instance_list.mark_bboxes_stale_for_sprite(sprite_id);
+        let has_stored_match = self.stored_rooms.iter().any(|r| {
+            let mut match_found = false;
+            let mut it = r.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&r.instance_list) {
+                let inst = r.instance_list.get(h);
+                if inst.sprite_index.get() == sprite_id || inst.mask_index.get() == sprite_id {
+                    match_found = true;
+                    break;
+                }
+            }
+            if !match_found {
+                let mut it = r.instance_list.iter_inactive();
+                while let Some(h) = it.next(&r.instance_list) {
+                    let inst = r.instance_list.get(h);
+                    if inst.sprite_index.get() == sprite_id || inst.mask_index.get() == sprite_id {
+                        match_found = true;
+                        break;
+                    }
+                }
+            }
+            match_found
+        });
+        if has_stored_match {
+            for r in self.stored_rooms.iter_mut() {
+                r.instance_list.mark_bboxes_stale_for_sprite(sprite_id);
+            }
+        }
+    }
+
     pub fn call_external(&mut self, id: i32, context: &mut Context, args: &[gml::Value]) -> gml::Result<gml::Value> {
         use external::dll;
         if let Some(external) = self.externals.get_external(id) {
@@ -2412,10 +2454,22 @@ impl Game {
                 external::Call::Dummy(x) => Ok(x.clone()),
                 &external::Call::Emulated(func) => func.invoke(self, context, args),
                 external::Call::Native(_) => {
+                    if self.speculative_sim {
+                        return match external.signature.type_return {
+                            dll::ValueType::Real => Ok(gml::Value::Real(0.0.into())),
+                            dll::ValueType::Str => Ok(gml::Value::Str("".into())),
+                        };
+                    }
                     let args = convert_args();
                     Ok(self.externals.call_native(id as _, &args).into())
                 },
                 external::Call::Ipc(_) => {
+                    if self.speculative_sim {
+                        return match external.signature.type_return {
+                            dll::ValueType::Real => Ok(gml::Value::Real(0.0.into())),
+                            dll::ValueType::Str => Ok(gml::Value::Str("".into())),
+                        };
+                    }
                     let args = convert_args();
                     Ok(self.externals.call_ipc(id as _, &args).into())
                 },
@@ -3202,9 +3256,13 @@ impl Game {
         if !precise {
             true
         } else if let Some(sprite) = sprite {
+            if sprite.colliders.is_empty() {
+                return false;
+            }
             // Get collider
             let collider = match if sprite.per_frame_colliders {
-                sprite.colliders.get(inst.image_index.get().floor().into_inner() as usize % sprite.colliders.len())
+                let idx = inst.image_index.get().floor().to_i32().rem_euclid(sprite.colliders.len() as i32) as usize;
+                sprite.colliders.get(idx)
             } else {
                 sprite.colliders.first()
             } {
@@ -3261,9 +3319,16 @@ impl Game {
 
         // Can't collide if no sprite or no associated collider
         if let Some(sprite) = sprite {
+            if sprite.colliders.is_empty()
+                || inst.image_xscale.get() == Real::from(0.0)
+                || inst.image_yscale.get() == Real::from(0.0)
+            {
+                return false;
+            }
             // Get collider
             let collider = match if sprite.per_frame_colliders {
-                sprite.colliders.get(inst.image_index.get().floor().into_inner() as usize % sprite.colliders.len())
+                let idx = inst.image_index.get().floor().to_i32().rem_euclid(sprite.colliders.len() as i32) as usize;
+                sprite.colliders.get(idx)
             } else {
                 sprite.colliders.first()
             } {
@@ -3373,9 +3438,13 @@ impl Game {
         if !precise {
             return true;
         } else if let Some(sprite) = sprite {
+            if sprite.colliders.is_empty() {
+                return false;
+            }
             // Get collider
             let collider = match if sprite.per_frame_colliders {
-                sprite.colliders.get(inst.image_index.get().floor().into_inner() as usize % sprite.colliders.len())
+                let idx = inst.image_index.get().floor().to_i32().rem_euclid(sprite.colliders.len() as i32) as usize;
+                sprite.colliders.get(idx)
             } else {
                 sprite.colliders.first()
             } {
@@ -3480,9 +3549,16 @@ impl Game {
 
         // Can't collide if no sprite or no associated collider
         if let Some(sprite) = sprite {
+            if sprite.colliders.is_empty()
+                || inst.image_xscale.get() == Real::from(0.0)
+                || inst.image_yscale.get() == Real::from(0.0)
+            {
+                return false;
+            }
             // Get collider
             let collider = match if sprite.per_frame_colliders {
-                sprite.colliders.get(inst.image_index.get().floor().into_inner() as usize % sprite.colliders.len())
+                let idx = inst.image_index.get().floor().to_i32().rem_euclid(sprite.colliders.len() as i32) as usize;
+                sprite.colliders.get(idx)
             } else {
                 sprite.colliders.first()
             } {
