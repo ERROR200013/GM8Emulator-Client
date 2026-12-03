@@ -362,7 +362,7 @@ pub fn run_launcher(
     let mut bg_colour = launcher_bg_colour(&client_settings);
     let options = RendererOptions {
         size: (ui_width as u32, ui_height as u32),
-        vsync: true,
+        vsync: client_settings.effective_vsync(),
         interpolate_pixels: true,
         normalize_normals: false,
         zbuf_24: false,
@@ -531,7 +531,7 @@ pub fn run_launcher(
         let (pause_render, min_sleep) = client_settings.ui_frame_pacing(window_focused, window_minimized, false, 80);
         if pause_render {
             crate::gml::datetime::sleep_relaxed(min_sleep);
-            context.io_mut().delta_time = frame_start.elapsed().as_secs_f32().clamp(1.0 / 1000.0, 0.1);
+            context.io_mut().delta_time = frame_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
             continue 'launcher;
         }
 
@@ -1394,6 +1394,9 @@ pub fn run_launcher(
                                     if events.discord_changed {
                                         rpc_dirty = true;
                                     }
+                                    if events.fps_changed {
+                                        renderer.set_vsync(client_settings.effective_vsync());
+                                    }
                                 });
                         });
                     });
@@ -1438,7 +1441,7 @@ pub fn run_launcher(
         if elapsed < target_dur {
             crate::gml::datetime::sleep_relaxed(target_dur - elapsed);
         }
-        context.io_mut().delta_time = frame_start.elapsed().as_secs_f32().clamp(1.0 / 1000.0, 0.1);
+        context.io_mut().delta_time = frame_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
 
         if pending_request.is_some() {
             break 'launcher;

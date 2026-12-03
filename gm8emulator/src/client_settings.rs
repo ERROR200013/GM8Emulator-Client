@@ -416,6 +416,8 @@ pub struct ClientSettings {
     pub saved_themes: BTreeMap<String, ThemePalette>,
     pub visual_colors: VisualColors,
     pub window_open: bool,
+    pub vsync: bool,
+    pub unlimited_fps: bool,
     pub ui_fps_limit: u32,
     pub power_saving_idle: bool,
     pub low_end_mode: bool,
@@ -432,6 +434,8 @@ impl ClientSettings {
             saved_themes: BTreeMap::new(),
             visual_colors: VisualColors::default(),
             window_open: false,
+            vsync: true,
+            unlimited_fps: false,
             ui_fps_limit: 60,
             power_saving_idle: true,
             low_end_mode: false,
@@ -486,13 +490,25 @@ impl ClientSettings {
                 s.visual_colors = vc;
             }
             if let Some(sec) = ini.section(Some("performance")) {
+                if let Some(v) = sec.get("vsync") {
+                    s.vsync = parse_bool(v);
+                }
+                if let Some(v) = sec.get("unlimited_fps") {
+                    s.unlimited_fps = parse_bool(v);
+                }
                 if let Some(v) = sec.get("ui_fps_limit").and_then(|x| x.trim().parse::<u32>().ok()) {
                     s.ui_fps_limit = match v {
-                        0 | 30 | 60 | 120 => v,
+                        0 | 30 | 60 | 120 | 144 | 240 | 360 => v,
                         1..=44 => 30,
                         45..=89 => 60,
-                        _ => 120,
+                        90..=131 => 120,
+                        132..=191 => 144,
+                        192..=299 => 240,
+                        _ => 360,
                     };
+                }
+                if !s.vsync && !s.unlimited_fps && s.ui_fps_limit == 0 {
+                    s.ui_fps_limit = 60;
                 }
                 if let Some(v) = sec.get("power_saving_idle") {
                     s.power_saving_idle = parse_bool(v);
@@ -614,6 +630,8 @@ impl ClientSettings {
             .set("btn_cactus", fmt_rgb(self.visual_colors.btn_cactus));
 
         ini.with_section(Some("performance"))
+            .set("vsync", b(self.vsync))
+            .set("unlimited_fps", b(self.unlimited_fps))
             .set("ui_fps_limit", self.ui_fps_limit.to_string())
             .set("power_saving_idle", b(self.power_saving_idle))
             .set("low_end_mode", b(self.low_end_mode));
@@ -661,6 +679,11 @@ impl ClientSettings {
         style.anti_aliased_fill = !self.low_end_mode;
     }
 
+    #[inline]
+    pub fn effective_vsync(&self) -> bool {
+        !self.unlimited_fps && self.vsync
+    }
+
     /// Computes `(pause_render, target_frame_duration)` for UI loops.
     /// Active windows (`window_focused && !window_minimized`) never enter power-saving mode.
     /// Power saving engages only when minimized or unfocused (unless `busy` or disabled).
@@ -671,10 +694,16 @@ impl ClientSettings {
         busy: bool,
         unfocused_ms: u64,
     ) -> (bool, std::time::Duration) {
-        let user_limit = if self.ui_fps_limit > 0 {
-            std::time::Duration::from_nanos(1_000_000_000 / u64::from(self.ui_fps_limit))
-        } else {
+        let user_limit = if self.unlimited_fps {
             std::time::Duration::ZERO
+        } else if self.ui_fps_limit == 0 {
+            if self.vsync {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_nanos(1_000_000_000 / 60)
+            }
+        } else {
+            std::time::Duration::from_nanos(1_000_000_000 / u64::from(self.ui_fps_limit))
         };
         if !busy && self.power_saving_idle {
             if window_minimized {
@@ -692,6 +721,7 @@ impl ClientSettings {
 pub struct ClientSettingsUiEvents {
     pub theme_changed: bool,
     pub discord_changed: bool,
+    pub fps_changed: bool,
 }
 
 pub struct ClientSettingsUiState {
@@ -714,6 +744,7 @@ impl ClientSettingsUiState {
         let mut settings_changed = false;
         let mut theme_changed = false;
         let mut discord_changed = false;
+        let mut fps_changed = false;
 
         // 1. Language
         if CollapsingHeader::new(format!("{}###cs_hdr_lang", tr(lang, "Language", "Язык")))
@@ -789,31 +820,106 @@ impl ClientSettingsUiState {
                 ));
             }
 
-            let fps_label = match settings.ui_fps_limit {
-                30 => tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)"),
-                60 => tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)"),
-                120 => "120 FPS",
-                _ => tr(lang, "VSync / Uncapped", "VSync / Без лимита"),
-            };
-            ui.set_next_item_width(180.0);
-            if let Some(_cb) = ui.begin_combo(
-                format!("{}##cs_ui_fps", tr(lang, "UI Frame Rate Limit", "Лимит FPS интерфейса")),
-                fps_label,
+            ui.text_disabled(format!(
+                "{}: {:.0}",
+                tr(lang, "Current UI FPS", "Текущий FPS интерфейса"),
+                ui.io().framerate
+            ));
+
+            if ui.checkbox(
+                format!(
+                    "{}##cs_vsync",
+                    tr(lang, "VSync (Vertical Sync)", "VSync (Вертикальная синхронизация)")
+                ),
+                &mut settings.vsync,
             ) {
-                let choices = [
-                    (30u32, tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)")),
-                    (60u32, tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)")),
-                    (120u32, "120 FPS"),
-                    (0u32, tr(lang, "VSync / Uncapped", "VSync / Без лимита")),
-                ];
-                for (val, label) in choices {
-                    if ui
-                        .selectable_config(format!("{}###cs_fps_{}", label, val))
-                        .selected(settings.ui_fps_limit == val)
-                        .build()
-                    {
-                        settings.ui_fps_limit = val;
-                        settings_changed = true;
+                if !settings.vsync && !settings.unlimited_fps && settings.ui_fps_limit == 0 {
+                    settings.ui_fps_limit = 60;
+                }
+                settings_changed = true;
+                fps_changed = true;
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(tr(
+                    lang,
+                    "Synchronizes UI frame presentation with your monitor refresh rate. Bypassed when Unlimited FPS is enabled.",
+                    "Синхронизирует кадры интерфейса с частотой обновления монитора. Отключается при включённом Unlimited FPS.",
+                ));
+            }
+
+            if ui.checkbox(
+                format!(
+                    "{}##cs_unlimited_fps",
+                    tr(lang, "Unlimited FPS (Uncapped)", "Unlimited FPS (Без лимита)")
+                ),
+                &mut settings.unlimited_fps,
+            ) {
+                settings_changed = true;
+                fps_changed = true;
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(tr(
+                    lang,
+                    "Removes all UI frame rate limits and bypasses VSync completely (swap interval 0, no frame sleep).",
+                    "Полностью снимает ограничения FPS и не привязан к VSync (отключает swap interval и задержку кадра).",
+                ));
+            }
+            if settings.unlimited_fps && settings.vsync {
+                ui.same_line();
+                ui.text_disabled(tr(
+                    lang,
+                    "(Unlimited bypasses VSync)",
+                    "(Unlimited отключает ограничение VSync)",
+                ));
+            }
+
+            let fps_label = if settings.unlimited_fps {
+                tr(lang, "Unlimited", "Без лимита").to_owned()
+            } else {
+                match settings.ui_fps_limit {
+                    0 if settings.vsync => tr(lang, "Auto (Monitor VSync)", "Авто (по VSync монитора)").to_owned(),
+                    0 | 60 => tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)").to_owned(),
+                    30 => tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)").to_owned(),
+                    v => format!("{} FPS", v),
+                }
+            };
+            {
+                let _disabled = ui.begin_disabled(settings.unlimited_fps);
+                ui.set_next_item_width(210.0);
+                if let Some(_cb) = ui.begin_combo(
+                    format!("{}##cs_ui_fps", tr(lang, "FPS Limit", "Лимит FPS")),
+                    &fps_label,
+                ) {
+                    if settings.vsync {
+                        let auto_lbl = tr(lang, "Auto (Monitor VSync)", "Авто (по VSync монитора)");
+                        if ui
+                            .selectable_config(format!("{}###cs_fps_0", auto_lbl))
+                            .selected(settings.ui_fps_limit == 0)
+                            .build()
+                        {
+                            settings.ui_fps_limit = 0;
+                            settings_changed = true;
+                            fps_changed = true;
+                        }
+                    }
+                    let presets: [(u32, &str); 6] = [
+                        (30, tr(lang, "30 FPS (Eco)", "30 FPS (Эконом)")),
+                        (60, tr(lang, "60 FPS (Default)", "60 FPS (По умолч.)")),
+                        (120, "120 FPS"),
+                        (144, "144 FPS"),
+                        (240, "240 FPS"),
+                        (360, "360 FPS"),
+                    ];
+                    for (val, label) in presets {
+                        if ui
+                            .selectable_config(format!("{}###cs_fps_{}", label, val))
+                            .selected(settings.ui_fps_limit == val)
+                            .build()
+                        {
+                            settings.ui_fps_limit = val;
+                            settings_changed = true;
+                            fps_changed = true;
+                        }
                     }
                 }
             }
@@ -1210,6 +1316,7 @@ impl ClientSettingsUiState {
         ClientSettingsUiEvents {
             theme_changed,
             discord_changed,
+            fps_changed,
         }
     }
 
@@ -1384,7 +1491,9 @@ mod tests {
         cfg.visual_colors.hitbox_trigger = [0.1, 0.9, 0.7];
         cfg.visual_colors.traj_past = [0.4, 0.5, 0.6];
         cfg.visual_colors.traj_bullet = [0.9, 0.3, 0.2];
-        cfg.ui_fps_limit = 30;
+        cfg.vsync = false;
+        cfg.unlimited_fps = true;
+        cfg.ui_fps_limit = 144;
         cfg.power_saving_idle = false;
         cfg.low_end_mode = true;
         cfg.discord_rpc.enabled = true;
@@ -1404,7 +1513,9 @@ mod tests {
         assert!((loaded.visual_colors.hitbox_trigger[1] - 0.9).abs() < 0.02);
         assert!((loaded.visual_colors.traj_past[2] - 0.6).abs() < 0.02);
         assert!((loaded.visual_colors.traj_bullet[0] - 0.9).abs() < 0.02);
-        assert_eq!(loaded.ui_fps_limit, 30);
+        assert!(!loaded.vsync);
+        assert!(loaded.unlimited_fps);
+        assert_eq!(loaded.ui_fps_limit, 144);
         assert!(!loaded.power_saving_idle);
         assert!(loaded.low_end_mode);
         assert!(loaded.discord_rpc.enabled);
@@ -1415,6 +1526,63 @@ mod tests {
         assert_eq!(loaded.discord_rpc.watching_replay_details, "Просмотр {title}");
         assert_eq!(loaded.discord_rpc.recording_replay_details, "Рендер {title}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fps_vsync_and_unlimited_are_independent_and_unlimited_bypasses_vsync() {
+        let mut cfg = ClientSettings::default_with_path(PathBuf::from("client_settings.ini"));
+        assert!(cfg.vsync);
+        assert!(!cfg.unlimited_fps);
+        assert_eq!(cfg.ui_fps_limit, 60);
+        assert!(cfg.effective_vsync());
+
+        // 1. VSync ON + Auto (0) => swap_interval active, zero software sleep
+        cfg.ui_fps_limit = 0;
+        assert!(cfg.effective_vsync());
+        assert_eq!(cfg.ui_frame_pacing(true, false, false, 66), (false, std::time::Duration::ZERO));
+
+        // 2. VSync ON + 144 FPS => both VSync and 144 Hz cap
+        cfg.ui_fps_limit = 144;
+        assert!(cfg.effective_vsync());
+        assert_eq!(
+            cfg.ui_frame_pacing(true, false, false, 66),
+            (false, std::time::Duration::from_nanos(1_000_000_000 / 144))
+        );
+
+        // 3. VSync OFF + 120 FPS => VSync disabled, 120 Hz cap active
+        cfg.vsync = false;
+        cfg.ui_fps_limit = 120;
+        assert!(!cfg.effective_vsync());
+        assert_eq!(
+            cfg.ui_frame_pacing(true, false, false, 66),
+            (false, std::time::Duration::from_nanos(1_000_000_000 / 120))
+        );
+
+        // 4. Unlimited ON with VSync ON and ui_fps_limit=30 => Unlimited removes all caps and bypasses VSync!
+        cfg.vsync = true;
+        cfg.unlimited_fps = true;
+        cfg.ui_fps_limit = 30;
+        assert!(!cfg.effective_vsync());
+        assert_eq!(cfg.ui_frame_pacing(true, false, false, 66), (false, std::time::Duration::ZERO));
+
+        // 5. Unlimited ON with VSync OFF => VSync still off, zero sleep
+        cfg.vsync = false;
+        cfg.unlimited_fps = true;
+        cfg.ui_fps_limit = 60;
+        assert!(!cfg.effective_vsync());
+        assert_eq!(cfg.ui_frame_pacing(true, false, false, 66), (false, std::time::Duration::ZERO));
+
+        // 6. Legacy client_settings.ini without vsync/unlimited_fps loads cleanly with defaults
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_legacy_fps_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("client_settings.ini"), "[performance]\nui_fps_limit=0\n").unwrap();
+        let legacy = ClientSettings::load_or_default(&dir);
+        assert!(legacy.vsync);
+        assert!(!legacy.unlimited_fps);
+        assert_eq!(legacy.ui_fps_limit, 0);
+        assert!(legacy.effective_vsync());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

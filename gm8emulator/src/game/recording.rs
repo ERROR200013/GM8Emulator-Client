@@ -851,7 +851,7 @@ impl Game {
             pixel_interpolation: true,
             texture_repeat: false,
             texture_rects: self.renderer.get_texture_rects(),
-            vsync: true,
+            vsync: client_settings.effective_vsync(),
             ambient_colour: self.renderer.get_ambient_colour(),
             using_3d: false,
             depth: self.renderer.get_depth(),
@@ -868,6 +868,7 @@ impl Game {
             primitive_3d: self.renderer.get_primitive_3d(),
             zbuf_trashed: self.renderer.get_zbuf_trashed(),
         };
+        self.renderer.set_vsync(ui_renderer_state.vsync);
 
         // Capture pristine pre-init state AFTER uploading the 2 UI sprites (font & grid)
         let pre_init_state = SaveState::from(
@@ -1538,7 +1539,7 @@ impl UIState<'_> {
                 self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy, 66);
             if pause_render {
                 crate::gml::datetime::sleep_relaxed(min_sleep);
-                context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1.0 / 1000.0, 0.1);
+                context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
                 continue 'gui;
             }
 
@@ -1579,8 +1580,7 @@ impl UIState<'_> {
                 crate::gml::datetime::sleep_relaxed(target_dur - elapsed);
             }
 
-            context.io_mut().delta_time =
-                (time_start.elapsed().as_micros() as f32 / 1_000_000.0).clamp(1.0 / 1000.0, 0.1);
+            context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
         }
 
         self.save_config();
@@ -2409,6 +2409,10 @@ impl UIState<'_> {
         }
         if cs_events.discord_changed {
             self.rpc_dirty = true;
+        }
+        if cs_events.fps_changed {
+            self.ui_renderer_state.vsync = self.client_settings.effective_vsync();
+            self.game.renderer.set_vsync(self.ui_renderer_state.vsync);
         }
 
         if self.active_tab == WorkspaceTab::Replay {
