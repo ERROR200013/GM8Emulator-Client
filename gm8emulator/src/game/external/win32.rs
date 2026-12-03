@@ -28,6 +28,7 @@ type SIZE_T = usize;
 type WCHAR = u16;
 
 const PAGE_READWRITE: DWORD = 0x04;
+const LOAD_WITH_ALTERED_SEARCH_PATH: DWORD = 0x0000_0008;
 const MAX_PATH: usize = 260;
 
 #[link(name = "kernel32")]
@@ -35,6 +36,7 @@ extern "system" {
     fn GetLastError() -> DWORD;
 
     fn LoadLibraryW(lpFileName: *const WCHAR) -> HMODULE;
+    fn LoadLibraryExW(lpLibFileName: *const WCHAR, hFile: HANDLE, dwFlags: DWORD) -> HMODULE;
     fn GetModuleFileNameW(hModule: HMODULE, lpFilename: *mut WCHAR, nSize: DWORD) -> DWORD;
     fn GetProcAddress(hModule: HMODULE, lpProcName: *const CHAR) -> *const c_void;
     fn FreeLibrary(hModule: HMODULE) -> BOOL;
@@ -83,7 +85,14 @@ impl NativeManager {
         unsafe {
             // load dll & function
             let dll_wchar = wstrz(&signature.dll);
-            let dll_handle = LoadLibraryW(dll_wchar.as_ptr());
+            let mut dll_handle = if signature.dll.contains('\\') || signature.dll.contains('/') {
+                LoadLibraryExW(dll_wchar.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+            } else {
+                std::ptr::null_mut()
+            };
+            if dll_handle.is_null() {
+                dll_handle = LoadLibraryW(dll_wchar.as_ptr());
+            }
             if dll_handle.is_null() {
                 return Err(format!("failed to load dll '{}' (err {})", signature.dll, GetLastError()))
             }

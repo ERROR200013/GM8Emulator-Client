@@ -612,8 +612,7 @@ impl TasAssistState {
 
         game.renderer.set_state(game_renderer_state);
         let prev_suppress = game.renderer.set_suppress_draws(true);
-        let prev_audio = game.audio.output_enabled();
-        game.audio.set_output_enabled(false);
+        let prev_sup_audio = game.audio.set_suppress_output(true);
         game.speculative_sim = true;
 
         game.input.mouse_step();
@@ -663,7 +662,7 @@ impl TasAssistState {
         let _ = saved_live.restore(game);
         game.speculative_sim = false;
         game.renderer.set_suppress_draws(prev_suppress);
-        game.audio.set_output_enabled(prev_audio);
+        game.audio.set_suppress_output(prev_sup_audio);
         game.renderer.set_state(ui_renderer_state);
 
         self.preview_next_lethal = dead;
@@ -818,8 +817,7 @@ impl TasAssistState {
         };
 
         let prev_suppress = game.renderer.set_suppress_draws(true);
-        let prev_audio = game.audio.output_enabled();
-        game.audio.set_output_enabled(false);
+        let prev_sup_audio = game.audio.set_suppress_output(true);
         game.speculative_sim = true;
 
         let budget = Duration::from_micros(budget_us.max(250));
@@ -953,7 +951,7 @@ impl TasAssistState {
         let _ = saved_live.restore(game);
         game.speculative_sim = false;
         game.renderer.set_suppress_draws(prev_suppress);
-        game.audio.set_output_enabled(prev_audio);
+        game.audio.set_suppress_output(prev_sup_audio);
         game.renderer.set_state(ui_renderer_state);
 
         self.preview_next_lethal = scan.death_step == Some(1);

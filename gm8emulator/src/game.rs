@@ -981,6 +981,35 @@ impl Game {
             temp_directory.push(&*String::from_utf8_lossy(extension.folder_name.0.as_ref()));
             std::fs::create_dir_all(&temp_directory)?;
 
+            // Pass 1: Extract FileKind::Other helper files (e.g. fmodex.dll, bass.dll, ogg.dll)
+            // before any DynamicLibrary executes LoadLibrary on the main extension DLL.
+            let mut has_ext_binaries = false;
+            for file in extension.files.iter() {
+                if matches!(file.kind, FileKind::DynamicLibrary) {
+                    has_ext_binaries = true;
+                } else if matches!(file.kind, FileKind::Other) {
+                    has_ext_binaries = true;
+                    temp_directory.push(&*String::from_utf8_lossy(file.name.0.as_ref()));
+                    let mut f = File::create(&temp_directory)?;
+                    f.write_all(&file.contents)?;
+                    temp_directory.pop();
+                }
+            }
+            if has_ext_binaries {
+                let mut paths = vec![temp_directory.clone()];
+                if let Some(cur_path) = std::env::var_os("PATH") {
+                    for p in std::env::split_paths(&cur_path) {
+                        if p != temp_directory {
+                            paths.push(p);
+                        }
+                    }
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    std::env::set_var("PATH", joined);
+                }
+            }
+
+            // Pass 2: Register DLL functions and compile GML scripts in deterministic order.
             for file in extension.files.iter() {
                 match file.kind {
                     FileKind::DynamicLibrary => {
@@ -1078,14 +1107,7 @@ impl Game {
                             }
                         }
                     },
-                    FileKind::ActionLibrary => (), // Lib - don't think we need to do anything with this
-                    FileKind::Other => {
-                        // Other - just save this to disk
-                        temp_directory.push(&*String::from_utf8_lossy(file.name.0.as_ref()));
-                        let mut f = File::create(&temp_directory)?;
-                        f.write_all(&file.contents)?;
-                        temp_directory.pop();
-                    },
+                    FileKind::ActionLibrary | FileKind::Other => (),
                 }
             }
 
@@ -1100,34 +1122,23 @@ impl Game {
                     use asset::sound::FileType;
                     use gm8exe::asset::sound::SoundKind;
                     let handle = match b.data {
-                        Some(data) => match b.extension.0.as_ref() {
-                            b".mp3" => match audio.add_mp3(data, sound_id as i32) {
-                                Some(x) => FileType::Mp3(x),
-                                None => {
-                                    println!(
-                                        "WARNING: invalid mp3 data in sound '{}'",
-                                        String::from_utf8_lossy(b.name.0.as_ref())
-                                    );
-                                    FileType::None
-                                },
-                            },
-                            b".wav" => match audio.add_wav(
+                        Some(data) => {
+                            let loaded = audio.load_sound_data(
+                                b.extension.0.as_ref(),
                                 data,
                                 sound_id as i32,
                                 b.volume,
                                 b.kind == SoundKind::ThreeDimensional,
                                 b.kind == SoundKind::Multimedia,
-                            ) {
-                                Some(x) => FileType::Wav(x),
-                                None => {
-                                    println!(
-                                        "WARNING: invalid wav data in sound '{}'",
-                                        String::from_utf8_lossy(b.name.0.as_ref())
-                                    );
-                                    FileType::None
-                                },
-                            },
-                            _ => FileType::None,
+                            );
+                            if matches!(loaded, FileType::None) {
+                                println!(
+                                    "WARNING: unsupported or invalid audio data in sound '{}' (ext '{}')",
+                                    String::from_utf8_lossy(b.name.0.as_ref()),
+                                    String::from_utf8_lossy(b.extension.0.as_ref()),
+                                );
+                            }
+                            loaded
                         },
                         None => FileType::None,
                     };
@@ -2730,13 +2741,17 @@ impl Game {
         }
     }
 
+    pub fn sync_audio_to_mixer(&mut self) {
+        let now = self.clock.as_nanos();
+        self.audio.sync_active_sounds_to_mixer(&self.assets.sounds, now);
+    }
+
     fn capture_recording_frame(&mut self, current_frame_time: &mut u32, game_speed: u32) {
         if self.video_recorder.is_some() {
+            let speed = game_speed.max(1);
             while *current_frame_time < 50 {
-                if self.scene_change.is_none() {
-                    self.write_video_frame_pixels();
-                }
-                *current_frame_time += game_speed;
+                self.write_video_frame_pixels();
+                *current_frame_time += speed;
                 self.audio.capture_audio();
             }
 
@@ -2807,6 +2822,7 @@ impl Game {
                     frame_count = rep.frame_count();
                     clean_state = state.clean_state;
                     self.renderer.set_state(&ren);
+                    self.sync_audio_to_mixer();
                 },
                 Err(e) => {
                     return Err(format!("Error loading savestate file: {:?}", e).into());

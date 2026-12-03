@@ -3144,8 +3144,7 @@ impl UIState<'_> {
         let saved_live = SimSnapshot::capture(self.game, self.game_renderer_state.clone());
         let _ = scanner.snapshot.restore(self.game);
         let prev_sup = self.game.renderer.set_suppress_draws(true);
-        let prev_audio = self.game.audio.output_enabled();
-        self.game.audio.set_output_enabled(false);
+        let prev_sup_audio = self.game.audio.set_suppress_output(true);
         self.game.speculative_sim = true;
 
         let budget = Duration::from_micros(if self.client_settings.low_end_mode { 2000 } else { 4500 });
@@ -3214,7 +3213,7 @@ impl UIState<'_> {
         self.game_renderer_state = restored_ren;
         self.game.speculative_sim = false;
         self.game.renderer.set_suppress_draws(prev_sup);
-        self.game.audio.set_output_enabled(prev_audio);
+        self.game.audio.set_suppress_output(prev_sup_audio);
         self.game.renderer.set_state(&self.ui_renderer_state);
     }
 
@@ -3293,8 +3292,7 @@ impl UIState<'_> {
             self.game.renderer.set_suppress_draws(false);
             self.game.renderer.set_state(&self.ui_renderer_state);
         } else if start_frame < target {
-            let prev_audio = self.game.audio.output_enabled();
-            self.game.audio.set_output_enabled(false);
+            let prev_sup_audio = self.game.audio.set_suppress_output(true);
             let mut batch_open = false;
 
             for f in start_frame..target {
@@ -3426,7 +3424,7 @@ impl UIState<'_> {
                 self.game.renderer.set_suppress_draws(false);
                 self.game.renderer.set_state(&self.ui_renderer_state);
             }
-            self.game.audio.set_output_enabled(prev_audio);
+            self.game.audio.set_suppress_output(prev_sup_audio);
         }
 
         self.config.current_frame = target;

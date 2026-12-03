@@ -8,12 +8,22 @@ use udon::source::{ChannelCount, Sample, SampleRate, Source};
 
 const INIT_CAPACITY: usize = 16;
 
+struct FadeState {
+    id: i32,
+    params: Arc<SoundParams>,
+    start_vol: f32,
+    target_vol: f32,
+    elapsed_frames: u64,
+    total_frames: u64,
+}
+
 /// An audio mixer compatible with udon and based on udon's built-in Mixer type, but designed specifically for GM8.
 pub struct Mixer {
     channels: ChannelCount,
     sample_rate: SampleRate,
     sources: Vec<(Box<dyn Source + Send + 'static>, Arc<SoundParams>, i32)>,
-    exclusive_source: Option<(Box<dyn Source + Send + 'static>, i32)>,
+    exclusive_source: Option<(Box<dyn Source + Send + 'static>, Arc<SoundParams>, i32)>,
+    fades: Vec<FadeState>,
     global_volume: Arc<AtomicU32>,
     input_buffer: Vec<Sample>,
     receiver: Receiver<Command>,
@@ -21,7 +31,8 @@ pub struct Mixer {
 
 enum Command {
     Add { source: Box<dyn Source + Send + 'static>, params: Arc<SoundParams>, id: i32 },
-    AddExclusive { source: Box<dyn Source + Send + 'static>, id: i32 },
+    AddExclusive { source: Box<dyn Source + Send + 'static>, params: Arc<SoundParams>, id: i32 },
+    Fade { id: i32, params: Arc<SoundParams>, target_vol: f32, duration_frames: u64 },
     Stop(i32),
     StopAll,
 }
@@ -47,6 +58,7 @@ impl Mixer {
                 sample_rate,
                 sources: Vec::with_capacity(INIT_CAPACITY),
                 exclusive_source: None,
+                fades: Vec::new(),
                 global_volume,
                 input_buffer: Vec::new(),
                 receiver,
@@ -62,10 +74,29 @@ impl Source for Mixer {
         while let Ok(cmd) = self.receiver.try_recv() {
             match cmd {
                 Command::Add { source, params, id } => self.sources.push((source, params, id)),
-                Command::AddExclusive { source, id } => self.exclusive_source = Some((source, id)),
+                Command::AddExclusive { source, params, id } => {
+                    self.exclusive_source = Some((source, params, id));
+                },
+                Command::Fade { id, params, target_vol, duration_frames } => {
+                    self.fades.retain(|f| f.id != id);
+                    if duration_frames == 0 {
+                        params.volume.store(target_vol.to_bits(), Ordering::Release);
+                    } else {
+                        let start_vol = f32::from_bits(params.volume.load(Ordering::Acquire));
+                        self.fades.push(FadeState {
+                            id,
+                            params,
+                            start_vol,
+                            target_vol,
+                            elapsed_frames: 0,
+                            total_frames: duration_frames,
+                        });
+                    }
+                },
                 Command::Stop(id) => {
                     self.sources.retain(|(_, _, x)| *x != id);
-                    if let Some((_, x)) = &self.exclusive_source {
+                    self.fades.retain(|f| f.id != id);
+                    if let Some((_, _, x)) = &self.exclusive_source {
                         if *x == id {
                             self.exclusive_source = None;
                         }
@@ -73,24 +104,46 @@ impl Source for Mixer {
                 },
                 Command::StopAll => {
                     self.sources.clear();
+                    self.fades.clear();
                     self.exclusive_source = None;
                 },
             }
         }
 
-        if let Some((source, _)) = &mut self.exclusive_source {
+        let block_frames = (buffer.len() / usize::from(self.channels.get()).max(1)) as u64;
+        if !self.fades.is_empty() && block_frames > 0 {
+            self.fades.retain_mut(|fade| {
+                fade.elapsed_frames = fade.elapsed_frames.saturating_add(block_frames);
+                if fade.elapsed_frames >= fade.total_frames {
+                    fade.params.volume.store(fade.target_vol.to_bits(), Ordering::Release);
+                    false
+                } else {
+                    let t = fade.elapsed_frames as f32 / fade.total_frames as f32;
+                    let vol = fade.start_vol + (fade.target_vol - fade.start_vol) * t;
+                    fade.params.volume.store(vol.to_bits(), Ordering::Release);
+                    true
+                }
+            });
+        }
+
+        let global_volume = f32::from_bits(self.global_volume.load(Ordering::Acquire));
+
+        if let Some((source, params, _)) = &mut self.exclusive_source {
+            let ex_vol = f32::from_bits(params.volume.load(Ordering::Acquire)) * global_volume;
             let count = source.write_samples(buffer);
+            for s in &mut buffer[..count] {
+                *s *= ex_vol;
+            }
             if buffer.len() != count {
-                buffer[count..].iter_mut().for_each(|x| *x = 0.0);
+                buffer[count..].fill(0.0);
                 self.exclusive_source = None;
             }
         } else {
-            buffer.iter_mut().for_each(|x| *x = 0.0);
+            buffer.fill(0.0);
         }
 
         let input_buffer = &mut self.input_buffer;
         input_buffer.resize_with(buffer.len(), Default::default);
-        let global_volume = f32::from_bits(self.global_volume.load(Ordering::Acquire));
 
         RetainMut::retain_mut(&mut self.sources, |(source, params, _)| {
             let volume = f32::from_bits(params.volume.load(Ordering::Acquire));
@@ -115,7 +168,9 @@ impl Source for Mixer {
     }
 
     fn reset(&mut self) {
-        self.sources.clear()
+        self.sources.clear();
+        self.exclusive_source = None;
+        self.fades.clear();
     }
 }
 
@@ -127,9 +182,19 @@ impl MixerHandle {
     }
 
     /// Adds an exclusive sound
-    pub fn add_exclusive(&self, source: impl Source + Send + 'static, id: i32) -> Result<(), Error> {
-        let command = Command::AddExclusive { source: Box::new(source), id };
+    pub fn add_exclusive(
+        &self,
+        source: impl Source + Send + 'static,
+        params: Arc<SoundParams>,
+        id: i32,
+    ) -> Result<(), Error> {
+        let command = Command::AddExclusive { source: Box::new(source), params, id };
         self.0.send(command).map_err(|_| Error::SendError)
+    }
+
+    /// Starts or replaces a smooth volume fade for the given sound id
+    pub fn fade(&self, id: i32, params: Arc<SoundParams>, target_vol: f32, duration_frames: u64) -> Result<(), Error> {
+        self.0.send(Command::Fade { id, params, target_vol, duration_frames }).map_err(|_| Error::SendError)
     }
 
     /// Stops all sounds with a certain ID

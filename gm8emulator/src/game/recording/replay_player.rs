@@ -392,6 +392,10 @@ impl ReplayPlayerState {
         }
 
         self.playing = auto_play && total > 0;
+        if self.playing && self.audio_enabled {
+            game.audio.set_output_enabled(true);
+            game.sync_audio_to_mixer();
+        }
         self.last_tick = Instant::now();
         self.last_step_instant = Instant::now();
         self.measured_fps = settings.effective_playback_fps(game.room.speed);
@@ -659,6 +663,9 @@ impl ReplayPlayerState {
             game.renderer.set_state(ui_renderer_state);
             self.record_trajectory_point(target, game, classifier, settings);
             game.audio.set_output_enabled(prev_audio);
+            if prev_audio && self.playing && self.audio_enabled {
+                game.sync_audio_to_mixer();
+            }
             return;
         }
 
@@ -737,6 +744,9 @@ impl ReplayPlayerState {
             game.renderer.set_state(ui_renderer_state);
         }
         game.audio.set_output_enabled(prev_audio);
+        if prev_audio && self.playing && self.audio_enabled {
+            game.sync_audio_to_mixer();
+        }
     }
 
     fn advance_one_playback_frame(
@@ -845,8 +855,7 @@ impl ReplayPlayerState {
         let saved_user = SimSnapshot::capture(game, renderer_state.clone());
         let _ = scan.cursor.restore(game);
         let prev_sup = game.renderer.set_suppress_draws(true);
-        let prev_audio = game.audio.output_enabled();
-        game.audio.set_output_enabled(false);
+        let prev_sup_audio = game.audio.set_suppress_output(true);
         game.speculative_sim = true;
 
         let budget_start = Instant::now();
@@ -883,7 +892,7 @@ impl ReplayPlayerState {
         *renderer_state = restored_ren;
         game.speculative_sim = false;
         game.renderer.set_suppress_draws(prev_sup);
-        game.audio.set_output_enabled(prev_audio);
+        game.audio.set_suppress_output(prev_sup_audio);
         game.renderer.set_state(ui_renderer_state);
     }
 
@@ -966,7 +975,12 @@ impl ReplayPlayerState {
                 }
                 self.playing = !self.playing;
                 self.last_step_instant = Instant::now();
-                game.audio.set_output_enabled(self.audio_enabled && self.playing);
+                let should_play_audio = self.audio_enabled && self.playing;
+                let was_enabled = game.audio.output_enabled();
+                game.audio.set_output_enabled(should_play_audio);
+                if should_play_audio && !was_enabled {
+                    game.sync_audio_to_mixer();
+                }
             } else if frame.is_key_pressed(imgui::Key::LeftArrow) || frame.is_key_pressed(imgui::Key::Comma) {
                 self.playing = false;
                 game.audio.set_output_enabled(false);
@@ -1174,7 +1188,12 @@ impl ReplayPlayerState {
                     }
                     self.playing = !self.playing;
                     self.last_step_instant = Instant::now();
-                    game.audio.set_output_enabled(self.audio_enabled && self.playing);
+                    let should_play_audio = self.audio_enabled && self.playing;
+                    let was_enabled = game.audio.output_enabled();
+                    game.audio.set_output_enabled(should_play_audio);
+                    if should_play_audio && !was_enabled {
+                        game.sync_audio_to_mixer();
+                    }
                 }
                 if let Some(t) = play_tok {
                     t.end();
@@ -1204,7 +1223,12 @@ impl ReplayPlayerState {
                 frame.checkbox(format!("{}##rp_loop", tr(lang, "Loop", "Повтор")), &mut self.loop_playback);
                 frame.same_line();
                 if frame.checkbox(format!("{}##rp_audio", tr(lang, "Audio", "Звук")), &mut self.audio_enabled) {
-                    game.audio.set_output_enabled(self.audio_enabled && self.playing);
+                    let should_play_audio = self.audio_enabled && self.playing;
+                    let was_enabled = game.audio.output_enabled();
+                    game.audio.set_output_enabled(should_play_audio);
+                    if should_play_audio && !was_enabled {
+                        game.sync_audio_to_mixer();
+                    }
                 }
                 frame.same_line();
                 if frame.small_button(format!("{}###btn_rp_rescan", tr(lang, "Re-scan Path", "Обновить путь")))

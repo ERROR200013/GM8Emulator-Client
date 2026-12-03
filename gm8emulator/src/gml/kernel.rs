@@ -9286,17 +9286,15 @@ impl Game {
             Err(_) => return Ok((-1).into()),
         };
         let sound_id = self.assets.sounds.len() as i32;
-        let handle = match path_buf.extension().and_then(std::ffi::OsStr::to_str) {
-            Some("mp3") => match self.audio.add_mp3(data, sound_id as i32) {
-                Some(x) => asset::sound::FileType::Mp3(x),
-                None => return Ok((-1).into()),
-            },
-            Some("wav") => match self.audio.add_wav(data, sound_id as i32, 1.0, kind == 2, kind >= 3) {
-                Some(x) => asset::sound::FileType::Wav(x),
-                None => return Ok((-1).into()),
-            },
-            _ => return Ok((-1).into()),
-        };
+        let ext_bytes = path_buf
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::as_bytes)
+            .unwrap_or(b"");
+        let handle = self.audio.load_sound_data(ext_bytes, data, sound_id, 1.0, kind == 2, kind >= 3);
+        if matches!(handle, asset::sound::FileType::None) {
+            return Ok((-1).into());
+        }
         self.assets.sounds.push(Some(Box::new(asset::Sound {
             name: format!("__newsound{}", sound_id).into(),
             handle,
@@ -9319,17 +9317,16 @@ impl Game {
                     Ok(b) => b.into_boxed_slice(),
                     Err(_) => return Ok(0.into()),
                 };
-                sound.handle = match path_buf.extension().and_then(std::ffi::OsStr::to_str) {
-                    Some("mp3") => match self.audio.add_mp3(data, sound_id as i32) {
-                        Some(x) => asset::sound::FileType::Mp3(x),
-                        None => return Ok(0.into()),
-                    },
-                    Some("wav") => match self.audio.add_wav(data, sound_id as i32, 1.0, kind == 2, kind >= 3) {
-                        Some(x) => asset::sound::FileType::Wav(x),
-                        None => return Ok(0.into()),
-                    },
-                    _ => return Ok(0.into()),
-                };
+                let ext_bytes = path_buf
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .map(str::as_bytes)
+                    .unwrap_or(b"");
+                let handle = self.audio.load_sound_data(ext_bytes, data, sound_id, 1.0, kind == 2, kind >= 3);
+                if matches!(handle, asset::sound::FileType::None) {
+                    return Ok(0.into());
+                }
+                sound.handle = handle;
                 Ok(1.into())
             } else {
                 // This appears to be a GM8 bug, I could never get it to actually load the new sound if
@@ -12619,9 +12616,10 @@ impl Game {
         let sound_id = expect_args!(args, [int])?;
         if let Some(sound) = self.assets.sounds.get_asset(sound_id) {
             use asset::sound::FileType;
+            let nanos = self.clock.as_nanos();
             match &sound.handle {
-                FileType::Mp3(handle) => self.audio.loop_mp3(handle),
-                FileType::Wav(handle) => self.audio.loop_wav(handle),
+                FileType::Mp3(handle) => self.audio.loop_mp3(handle, nanos),
+                FileType::Wav(handle) => self.audio.loop_wav(handle, nanos),
                 FileType::None => (),
             }
             Ok(Default::default())
@@ -12654,7 +12652,7 @@ impl Game {
             use asset::sound::FileType;
             match &sound.handle {
                 FileType::Wav(handle) => handle.set_volume(volume.into()),
-                FileType::Mp3(_) => (),
+                FileType::Mp3(handle) => handle.set_volume(volume.into()),
                 FileType::None => (),
             }
             Ok(Default::default())
@@ -12663,14 +12661,27 @@ impl Game {
         }
     }
 
-    pub fn sound_fade(&mut self, _args: &[Value]) -> gml::Result<Value> {
-        // Expected arg count: 3
-        unimplemented!("Called unimplemented kernel function sound_fade")
+    pub fn sound_fade(&mut self, args: &[Value]) -> gml::Result<Value> {
+        let (sound_id, volume, time_ms) = expect_args!(args, [int, real, real])?;
+        if let Some(sound) = self.assets.sounds.get_asset(sound_id) {
+            use asset::sound::FileType;
+            let params = match &sound.handle {
+                FileType::Wav(handle) => Some(handle.params().clone()),
+                FileType::Mp3(handle) => Some(handle.params().clone()),
+                FileType::None => None,
+            };
+            if let Some(params) = params {
+                self.audio.fade_sound(sound_id, &params, volume.into(), time_ms.into());
+            }
+            Ok(Default::default())
+        } else {
+            Err(gml::Error::NonexistentAsset(asset::Type::Sound, sound_id))
+        }
     }
 
     pub fn sound_pan(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 2
-        unimplemented!("Called unimplemented kernel function sound_pan")
+        Ok(Default::default())
     }
 
     pub fn sound_background_tempo(&mut self, _args: &[Value]) -> gml::Result<Value> {
@@ -12687,67 +12698,67 @@ impl Game {
 
     pub fn sound_set_search_directory(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 1
-        unimplemented!("Called unimplemented kernel function sound_set_search_directory")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_set(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 2
-        unimplemented!("Called unimplemented kernel function sound_effect_set")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_chorus(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 8
-        unimplemented!("Called unimplemented kernel function sound_effect_chorus")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_compressor(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 7
-        unimplemented!("Called unimplemented kernel function sound_effect_compressor")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_echo(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 6
-        unimplemented!("Called unimplemented kernel function sound_effect_echo")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_flanger(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 8
-        unimplemented!("Called unimplemented kernel function sound_effect_flanger")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_gargle(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 3
-        unimplemented!("Called unimplemented kernel function sound_effect_gargle")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_equalizer(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 4
-        unimplemented!("Called unimplemented kernel function sound_effect_equalizer")
+        Ok(Default::default())
     }
 
     pub fn sound_effect_reverb(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 5
-        unimplemented!("Called unimplemented kernel function sound_effect_reverb")
+        Ok(Default::default())
     }
 
     pub fn sound_3d_set_sound_position(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 4
-        unimplemented!("Called unimplemented kernel function sound_3d_set_sound_position")
+        Ok(Default::default())
     }
 
     pub fn sound_3d_set_sound_velocity(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 4
-        unimplemented!("Called unimplemented kernel function sound_3d_set_sound_velocity")
+        Ok(Default::default())
     }
 
     pub fn sound_3d_set_sound_distance(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 3
-        unimplemented!("Called unimplemented kernel function sound_3d_set_sound_distance")
+        Ok(Default::default())
     }
 
     pub fn sound_3d_set_sound_cone(&mut self, _args: &[Value]) -> gml::Result<Value> {
         // Expected arg count: 7
-        unimplemented!("Called unimplemented kernel function sound_3d_set_sound_cone")
+        Ok(Default::default())
     }
 
     pub fn cd_init(&self, _args: &[Value]) -> gml::Result<Value> {
