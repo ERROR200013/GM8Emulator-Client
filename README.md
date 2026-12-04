@@ -1,110 +1,96 @@
 # OpenGMK Client
 
-**OpenGMK Client** (`GM8Emulator-Client`) is an extended TAS client and emulator for **GameMaker 8 / 8.1** games (including IWBTG fangames and avoidance/precision games), built on top of [OpenGMK](https://github.com/OpenGMK/OpenGMK).
+**OpenGMK Client** (`GM8Emulator-Client`) is a custom fork of [OpenGMK](https://github.com/OpenGMK/OpenGMK) built specifically for making **GameMaker 8 / 8.1** TASes (especially *I Wanna* fangames and avoidance bosses), watching replays, and dumping clean video without fighting the emulator.
 
 ---
 
-## 1. Project Goal
+## Goal & Why This Exists
 
-To make creating **TAS (Tool-Assisted Speedruns)**, playing back replays, and rendering high-quality GameMaker 8 videos as reliable, convenient, and accurate as possible — without emulator softlocks, physics/rendering desyncs, broken audio, or external launcher workarounds.
+Anyone who has TASed GM8 fangames knows the usual pain points: visual glitches, physics breaking mid-run, broken music or missing sound effects in replays, external `wow64` process headaches, and clunky frame editing.
 
----
-
-## 2. Project Concept
-
-Instead of a barebones frame-stepping runner, OpenGMK Client brings everything together into a single standalone application:
-- **Accurate deterministic GM8 emulation** (physics, collisions, timelines, alarms, surfaces, draw depth sorting, GML runtime);
-- **Visual analysis and planning tools** (hitboxes, player & bullet trajectory prediction, magnifier, pixel ruler, TAS Assist / Solver);
-- **Full-featured timeline and trick editing** (Input Editor with past/future frame editing, Window Trick with dedicated hotkeys, custom macros);
-- **Production-ready playback & export pipeline** (reliable music and SFX in replays and `.mp4` / `.mkv` exports, customizable themes, EN/RU UI, and Discord Rich Presence).
-
-At the same time, it maintains **100% compatibility** with existing `.gmtas`, `save*.bin`, `project.cfg`, and client configuration files.
+The goal of this project is simple — give TASers a single reliable tool where the game behaves properly, audio actually works, and all the tools you need for routing and fine-tuning are built right in.
 
 ---
 
-## 3. Implemented Features & Fixes
+## Project Concept
 
-### Standalone Launch & Usability
-- **Embedded `gm8emulator-wow64` bridge**: `gm8emulator.exe` no longer depends on a separate external `gm8emulator-wow64` process to launch and run normally.
-- **Separate FPS system**: independent **VSync** and **Unlimited FPS** toggles in Client Settings (applied live in both Launcher and TAS Studio).
-- **Bilingual UI (EN / RU)**, custom color themes, and **Discord Rich Presence** (live mode, project name, frame count, room, and savestate info).
+Instead of keeping OpenGMK as a barebones frame-stepper, OpenGMK Client wraps accurate GM8 emulation into an all-in-one studio:
+- **Fix the game itself first** — accurate rendering, collisions, alarms, timelines, and GML behavior so runs don't desync or softlock.
+- **Give clear visual feedback** — hitboxes, player arc preview, bullet prediction, pixel ruler, and magnifier right on top of the game.
+- **Make editing painless** — edit past or future frames in Input Editor, trigger Window Tricks with hotkeys, and reuse macros instead of clicking the same keys every frame.
+- **Keep compatibility intact** — `.gmtas`, `save*.bin`, and `project.cfg` stay 100% compatible.
 
-### TAS & Editing Tools
+---
+
+## What's Been Added & Fixed
+
+### Standalone Launch & QoL
+- **No external `gm8emulator-wow64` needed**: the `wow64` bridge is embedded directly into `gm8emulator.exe`.
+- **Separate VSync & Unlimited FPS**: toggle VSync or uncap FPS independently in Client Settings without restarting.
+- **Bilingual UI (English / Russian)**, custom themes, savestate slot names/notes, and **Discord Rich Presence**.
+
+### TAS Tools
 - **Window Trick**:
-  - dedicated tool window with quick presets (`+50 ms` … `+1 min`), exact `delta_ms` input, and a live hold button (simulating dragging the GM8 window title bar);
-  - keyboard/focus modes (`Time Jump Only`, `Release All / WM_KILLFOCUS`, `Cactus-Release Jump`, `Cactus-Release on Custom Key`);
-  - **6 configurable hotkeys** (`Ctrl+W`, `Alt+W`, `Ctrl+Alt+W`, `F6` hold-to-freeze, `Alt+R`, `Alt+Backspace`);
-  - automatic audio/music resync (including FMOD/SuperSound) on forward jumps `> 100 ms`, plus `Future Preview` integration.
-- **Upgraded Input Editor**:
-  - edit **past, current, and future** frames (key actions, `WT`, `RNG`, `Mouse`, insert/delete frames);
-  - add any key column on the fly (`+ Key` / `Add Standard IWBTG Keys`);
-  - dedicated **`WT`** column with amber badges and an inline editor popup;
-  - **non-blocking time-budgeted re-simulation** (`12 ms` per UI frame), `O(N)` cached `WT` deltas, and an `Auto-Sync` toggle (cancellable anytime with `Esc`);
-  - fixed Dear ImGui table assertion crashes when columns change or ranges are edited.
-- **TAS Assist / Solver, Visual Overlays & Macros**:
-  - hitbox overlays (player, hazards, solids, triggers), invisible colliders, and visual triggers;
-  - player arc preview and bullet trajectory prediction (`ExactSim` & `Kinematic`), **Auto-Stop Before Death**, pixel magnifier, and ruler;
-  - macro builder & presets (jumps, `Cactus-Release`, `Quick Restart + Wait 5f`, etc.), plus savestate titles and notes.
+  - Dedicated panel with `delta_ms` presets (`+50 ms` to `+1 min`), custom millisecond input, and a live hold button that mimics dragging the GM8 window title bar.
+  - Focus/keyboard side-effects (`Time Jump Only`, `Release All / WM_KILLFOCUS`, `Cactus-Release` on Jump or any custom key).
+  - **6 rebindable hotkeys** (`Ctrl+W`, `Alt+W`, `Ctrl+Alt+W`, `F6` hold, `Alt+R`, `Alt+Backspace`).
+  - Automatic music/FMOD resync on forward jumps over `100 ms`, plus Future Preview support.
+- **Input Editor Overhaul**:
+  - Edit **any frame** (past, current, or future) — keys, `WT`, `RNG`, `Mouse`, insert/delete frames, or double-click a frame number to jump straight to it.
+  - `+ Key` menu (including a one-click *Add Standard IWBTG Keys* button) and a dedicated **`WT`** column.
+  - Time-budgeted background re-simulation (`12 ms` per UI frame, cancellable with `Esc`) plus an `Auto-Sync` toggle so editing past frames doesn't freeze the app.
+  - Fixed ImGui table crashes when columns change or ranges are edited.
+- **TAS Assist, Overlays & Macros**:
+  - Hitboxes (player, hazards, solids, triggers), invisible colliders, and visual triggers.
+  - Player trajectory preview, bullet prediction (`ExactSim` & `Kinematic`), **Auto-Stop Before Death**, pixel magnifier, and ruler.
+  - Custom macro builder & presets (including `Cactus-Release` and `Quick Restart + Wait 5f`).
 
-### GM8 Engine & Audio Fixes
-- **Gameplay Accuracy & Softlock Prevention**:
-  - fixed draw depth sorting, `create_sprite_colour` FBO, `persistent` rooms, paths, collisions, `bbox` updates, `sprite_index` / `mask_index` sync, and speculative simulation isolation;
-  - fixed alarms, timelines, `continue` in `do..until` loops, `instance_change`, `InstanceList` deactivation, `position_empty`, keyboard string handling, and `ds_grid` bugs.
-- **Audio, Music & Video Export**:
-  - fixed replay SFX & BGM playback (new `LinearResampler`, `SkipSource`, WAV compatibility, mixer fades, and `sync_active_sounds_to_mixer`);
-  - added built-in emulation for external audio DLLs (**`GMFMODSimple`**, **`SuperSound`**, **`Caster`**) and FFmpeg fallback decoding for `.ogg` and other formats;
-  - resolved A/V desync during `.mp4` / `.mkv` video dumping.
+### Engine & Audio Fixes
+- **GM8 Accuracy**: fixed draw depth sorting, `create_sprite_colour` FBOs, persistent rooms, paths, collisions, `bbox` / `sprite_index` / `mask_index` sync, alarms, timelines, `do..until` `continue`, `instance_change`, `InstanceList` deactivation, `position_empty`, keyboard string handling, and `ds_grid`.
+- **Audio & Video Dump**:
+  - Fixed missing music and dropped SFX in replays (replaced resampler with `LinearResampler`, added `SkipSource`, WAV compat, mixer fades, and `sync_active_sounds_to_mixer`).
+  - Built-in emulation for **`GMFMODSimple`**, **`SuperSound`**, and **`Caster`**, plus FFmpeg fallback for `.ogg` and other formats.
+  - Fixed A/V desync when exporting `.mp4` / `.mkv` videos.
 
 ---
 
-## 4. Development Stage
+## Development Stage
 
-The project is in **active development (Beta / Working Production Client)**:
-- core TAS recording, frame-by-frame analysis, Window Trick, replay playback, and video rendering are fully functional and covered by unit tests;
-- ongoing work focuses on edge-case GML compatibility, rare external DLLs, and performance optimizations for heavy fangames.
+**Active development (working beta / daily driver).**  
+All core features — TAS recording, Window Trick, Input Editor, replay playback, and video dumping — work out of the box and are backed by unit tests. Ongoing updates mostly target edge-case GML compatibility and performance in heavy fangames.
 
 ---
 
-## 5. How OpenGMK Client Differs from Original OpenGMK
+## OpenGMK Client vs. Original OpenGMK
 
-| Feature | Original OpenGMK | OpenGMK Client |
+| | Original OpenGMK | OpenGMK Client |
 |---|---|---|
-| Standalone launch without external `wow64` | Requires external `gm8emulator-wow64` | Embedded into a single `gm8emulator.exe` |
-| Player & bullet trajectory prediction | No | Yes (`ExactSim` / `Kinematic`, `Future Preview`) |
-| Hitboxes, colliders, triggers, magnifier | Minimal / No | Full customizable overlay suite |
-| Window Trick + dedicated hotkeys | Raw `.gmtas` field only | Full UI, `F6` hold, presets, 6 hotkeys, audio resync |
-| Input Editor | Future frames only | Past/current/future frames + `WT` column + `+ Key` + non-blocking sync |
-| Replay & video music/SFX | Broken looping BGM, `.ogg`, FMOD issues | Mixer resync + `GMFMODSimple` / `SuperSound` / `Caster` emulation |
-| FPS system | Coupled cap / VSync | Separate `VSync` and `Unlimited FPS` controls |
-| Macros, EN/RU UI, Discord RPC | No | Built-in |
+| **Launch** | Needs external `gm8emulator-wow64` | Single standalone `gm8emulator.exe` |
+| **Visuals & Prediction** | No overlays or prediction | Hitboxes, colliders, player & bullet prediction, magnifier |
+| **Window Trick** | Raw `.gmtas` field only | Full UI, `F6` hold, 6 hotkeys, audio resync |
+| **Input Editor** | Future frames only | Past/current/future frames, `WT` column, `+ Key`, non-blocking sync |
+| **Audio / Video** | Looping BGM, `.ogg`, and FMOD often break | Fixed mixer resync + `GMFMODSimple` / `SuperSound` / `Caster` emulation |
+| **FPS Control** | Coupled cap / VSync | Independent `VSync` and `Unlimited FPS` |
+| **Extras** | — | Macros, EN/RU UI, themes, Discord Rich Presence |
 
 ---
 
-## 6. Build Instructions
+## Building from Source
 
-### Prerequisites
-- **OS**: Windows 10 / 11 (x64)
-- **Rust**: current `stable` toolchain (note: `rust-toolchain.toml` historically pins `1.77`, while the current `Cargo.lock` requires up-to-date `stable`)
-- **Optional (for video export & `.ogg` decoding)**: `ffmpeg` available in `PATH` or next to the executable
-
-### Build Commands (PowerShell)
+You'll need **Windows 10/11 (x64)** and the **Rust `stable` toolchain** (note: `rust-toolchain.toml` still points to `1.77` from upstream, but `Cargo.lock` requires `stable`). Have `ffmpeg` in your `PATH` if you plan to export videos or decode `.ogg` audio.
 
 ```powershell
-# Clone the repository
 git clone https://github.com/ERROR200013/GM8Emulator-Client.git
 cd GM8Emulator-Client
 
-# Ensure the stable toolchain is installed
 rustup toolchain install stable
-
-# Build the release binary
 cargo +stable build --release -p gm8emulator
 
-# Copy the built executable to the root folder (optional)
+# Optional: copy the binary to the repo root
 Copy-Item -Force .\target\release\gm8emulator.exe .\gm8emulator.exe
 ```
 
-### Run Unit Tests
+To run the unit tests:
 
 ```powershell
 cargo +stable test -q -p gm8emulator window_trick
@@ -116,29 +102,10 @@ cargo +stable test -q -p gm8emulator record_settings
 
 ---
 
-## 7. User Guide
+## Quick Usage Guide
 
-1. **Launch & Game Selection**
-   - Run `gm8emulator.exe`.
-   - Select your GameMaker 8 `.exe`, choose **TAS Studio / Record** or **Replay** mode, and configure language, theme, `VSync`, or `Unlimited FPS` in **Themes & Client** (`Client Settings`).
-
-2. **Basic TAS Recording**
-   - `Space` — advance 1 frame (`Advance`).
-   - `Q` / `W` — quicksave / quickload the selected savestate slot (`save1.bin`…`save16.bin`).
-   - `X` / `C` — step backward / forward through recorded frames.
-   - `F2` (as a game key in the input keyboard) — records a full game restart (`game_restart()`) into the TAS, while `R` performs the usual save-point restart.
-
-3. **Using `Input Editor`**
-   - Open `Windows -> Open -> Input Editor`.
-   - Click **`+ Key`** to add any key columns you need (e.g., `Add Standard IWBTG Keys`).
-   - Left/right-click cells on any frame (including past frames) to edit key actions, `RNG`, and `Mouse`, or double-click a frame number to seek directly to it.
-   - Click any **`WT`** cell to add/edit/clear Window Trick on a frame or range. When batch-editing many past frames, you can disable `Auto-Sync` temporarily and click **`Sync Now`** when done.
-
-4. **Using `Window Trick`**
-   - Open the `Window Trick` window from `Control` or press **`Ctrl+W`**.
-   - Enter `delta_ms` (or use presets), or hold the drag button / **`F6`** key to measure real-time freeze duration.
-   - Use **`Alt+W`** (arm next frame), **`Ctrl+Alt+W`** (apply & advance +1), **`Alt+R`** (release all held keys), or **`Alt+Backspace`** (cancel armed jump).
-
-5. **Exporting Replays & Video**
-   - Use **`Export .gmtas...`** in `Control` or `File` to save your TAS file.
-   - Use **`File -> Export TAS Video (.mp4 / .mkv)...`** to render a video with synchronized game audio.
+1. **Start a project**: Run `gm8emulator.exe`, pick your GM8 `.exe`, and choose **TAS Studio / Record** or **Replay**. Language, themes, `VSync`, and `Unlimited FPS` live in **Themes & Client**.
+2. **Basic controls**: `Space` advances 1 frame, `Q`/`W` quicksave & quickload, `X`/`C` step backward/forward. In the input keyboard, **`F2`** sends a full `game_restart()` to the game, while **`R`** does a normal save-point restart.
+3. **Input Editor**: Open `Windows -> Open -> Input Editor`. Use **`+ Key`** to add columns, click cells on any frame to edit inputs/`RNG`/`Mouse`, double-click a frame number to seek, or click a **`WT`** cell to add/edit a Window Trick. If you're editing a lot of past frames at once, uncheck `Auto-Sync` and hit **`Sync Now`** when you're done.
+4. **Window Trick**: Press **`Ctrl+W`** (or click `Window Trick` in `Control`). Type `delta_ms`, pick a preset, or hold **`F6`** for real-time timing. **`Alt+W`** arms it, **`Ctrl+Alt+W`** applies and advances 1 frame, **`Alt+R`** releases all held keys, and **`Alt+Backspace`** cancels.
+5. **Exporting**: Save `.gmtas` from `Control` or `File -> Export .gmtas...`, or render a video via `File -> Export TAS Video (.mp4 / .mkv)...`.
