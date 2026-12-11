@@ -369,7 +369,7 @@ pub struct Game {
     pub binary_files: HandleArray<file::BinaryHandle, 32>,
     pub rand: Random,
     pub input: Input,
-    pub assets: Shared<Assets>,
+    pub assets: Assets,
     pub event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
     pub custom_draw_objects: Shared<HashSet<ID>>,
 
@@ -466,6 +466,8 @@ pub struct Game {
     pub play_type: PlayType,
     pub replay_consume_events: bool,
     pub speculative_sim: bool,
+    pub virtual_fs: bool,
+    pub vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
     pub render_filter: ScreenVisualFilter,
     pub stored_events: VecDeque<replay::Event>,
     pub frame_limiter: bool, // whether to limit FPS of gameplay by room_speed
@@ -475,6 +477,9 @@ pub struct Game {
     pub audio: audio::AudioManager,
 
     // winit windowing
+    // Must remain declared after `renderer` and before `window` so Drop runs:
+    // renderer -> _window_drop_guard (sync DestroyWindow) -> window (frees WindowState).
+    _window_drop_guard: util::WindowDropGuard,
     pub window: Window,
     pub window_border: bool,
     pub window_caption: String,
@@ -566,16 +571,16 @@ pub struct RoomState {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Assets {
-    pub backgrounds: Vec<Option<Box<asset::Background>>>,
-    pub fonts: Vec<Option<Box<Font>>>,
-    pub objects: Vec<Option<Box<Object>>>,
-    pub paths: Vec<Option<Box<Path>>>,
-    pub rooms: Vec<Option<Box<Room>>>,
-    pub scripts: Vec<Option<Box<Script>>>,
-    pub sounds: Vec<Option<Box<Sound>>>,
-    pub sprites: Vec<Option<Box<Sprite>>>,
-    pub timelines: Vec<Option<Box<Timeline>>>,
-    pub triggers: Vec<Option<Box<Trigger>>>,
+    pub backgrounds: Shared<Vec<Option<Shared<asset::Background>>>>,
+    pub fonts: Shared<Vec<Option<Shared<Font>>>>,
+    pub objects: Shared<Vec<Option<Shared<Object>>>>,
+    pub paths: Shared<Vec<Option<Shared<Path>>>>,
+    pub rooms: Shared<Vec<Option<Shared<Room>>>>,
+    pub scripts: Shared<Vec<Option<Shared<Script>>>>,
+    pub sounds: Shared<Vec<Option<Shared<Sound>>>>,
+    pub sprites: Shared<Vec<Option<Shared<Sprite>>>>,
+    pub timelines: Shared<Vec<Option<Shared<Timeline>>>>,
+    pub triggers: Shared<Vec<Option<Shared<Trigger>>>>,
 }
 
 impl From<PascalString> for gml::String {
@@ -905,6 +910,7 @@ impl Game {
         }
 
         let window = builder.build()?;
+        let window_drop_guard = util::WindowDropGuard::new(&window);
         let video_recorder = if let Some(cfg) = video_capture {
             let mut cmd = Command::new(&cfg.ffmpeg_bin);
             cmd.args(build_video_encoder_args(&cfg, width, height))
@@ -1142,7 +1148,7 @@ impl Game {
                         },
                         None => FileType::None,
                     };
-                    Box::new(Sound {
+                    Shared::new(Sound {
                         name: b.name.into(),
                         handle,
                         gml_kind: f64::from(b.kind as u8).into(),
@@ -1163,7 +1169,7 @@ impl Game {
                     let bbox_right = b.colliders.iter().map(|x| x.bbox_right).max().unwrap_or(0);
                     let bbox_top = b.colliders.iter().map(|x| x.bbox_top).min().unwrap_or(0);
                     let bbox_bottom = b.colliders.iter().map(|x| x.bbox_bottom).max().unwrap_or(0);
-                    Ok(Box::new(Sprite {
+                    Ok(Shared::new(Sprite {
                         name: b.name.into(),
                         frames: b
                             .frames
@@ -1214,7 +1220,7 @@ impl Game {
                 o.map(|b| {
                     let width = b.width;
                     let height = b.height;
-                    Ok(Box::new(asset::Background {
+                    Ok(Shared::new(asset::Background {
                         name: b.name.into(),
                         width,
                         height,
@@ -1267,7 +1273,7 @@ impl Game {
                             })
                         })
                         .collect::<Result<Box<_>, ()>>()?;
-                    Ok(Box::new(Font {
+                    Ok(Shared::new(Font {
                         name: b.name.into(),
                         sys_name: b.sys_name.into(),
                         charset,
@@ -1310,7 +1316,7 @@ impl Game {
                         end: Default::default(),
                     };
                     path.update();
-                    Box::new(path)
+                    Shared::new(path)
                 })
             })
             .collect();
@@ -1323,7 +1329,7 @@ impl Game {
                         Ok(s) => s,
                         Err(e) => return Err(format!("Compiler error in trigger {}: {}", b.name, e)),
                     };
-                    Ok(Box::new(Trigger { name: b.name.into(), condition, moment: b.moment.into() }))
+                    Ok(Shared::new(Trigger { name: b.name.into(), condition, moment: b.moment.into() }))
                 })
                 .transpose()
             })
@@ -1337,7 +1343,7 @@ impl Game {
                         Ok(s) => s,
                         Err(e) => return Err(format!("Compiler error in script {}: {}", b.name, e)),
                     };
-                    Ok(Box::new(Script { name: b.name.into(), source: b.source.into(), compiled }))
+                    Ok(Shared::new(Script { name: b.name.into(), source: b.source.into(), compiled }))
                 })
                 .transpose()
             })
@@ -1358,7 +1364,7 @@ impl Game {
                             },
                         };
                     }
-                    Ok(Box::new(Timeline { name: b.name.into(), moments: Rc::new(RefCell::new(moments)) }))
+                    Ok(Shared::new(Timeline { name: b.name.into(), moments: Rc::new(RefCell::new(moments)) }))
                 })
                 .transpose()
             })
@@ -1392,7 +1398,7 @@ impl Game {
                                 );
                             }
                         }
-                        Ok(Box::new(Object {
+                        Ok(Shared::new(Object {
                             name: b.name.into(),
                             solid: b.solid,
                             visible: b.visible,
@@ -1446,7 +1452,7 @@ impl Game {
                         .map_err(|e| format!("Compiler error in room {} creation code: {}", b.name, e));
                     let width = b.width;
                     let height = b.height;
-                    Box::new(Room {
+                    Shared::new(Room {
                         name: b.name.into(),
                         caption: b.caption.into(),
                         width,
@@ -1583,18 +1589,18 @@ impl Game {
             externals,
             surface_fix: false,
             input: Input::new(),
-            assets: Shared::new(Assets {
-                backgrounds,
-                fonts,
-                objects,
-                paths,
-                rooms,
-                scripts,
-                sprites,
-                sounds,
-                timelines,
-                triggers,
-            }),
+            assets: Assets {
+                backgrounds: Shared::new(backgrounds),
+                fonts: Shared::new(fonts),
+                objects: Shared::new(objects),
+                paths: Shared::new(paths),
+                rooms: Shared::new(rooms),
+                scripts: Shared::new(scripts),
+                sprites: Shared::new(sprites),
+                sounds: Shared::new(sounds),
+                timelines: Shared::new(timelines),
+                triggers: Shared::new(triggers),
+            },
             event_holders: Shared::new(event_holders),
             custom_draw_objects: Shared::new(custom_draw_objects),
             particles: particle::Manager::new(particle_shapes),
@@ -1684,6 +1690,7 @@ impl Game {
             keyboard_lastchar: "".to_string().into(),
             keyboard_string: "".to_string().into(),
             audio,
+            _window_drop_guard: window_drop_guard,
             window,
             window_border,
             window_icons,
@@ -1692,6 +1699,8 @@ impl Game {
             play_type,
             replay_consume_events: false,
             speculative_sim: false,
+            virtual_fs: false,
+            vfs_files: Shared::new(HashMap::new()),
             render_filter: ScreenVisualFilter::default(),
             stored_events: VecDeque::new(),
 
@@ -1748,6 +1757,58 @@ impl Game {
         Ok(game)
     }
 
+    pub(crate) fn use_vfs(&self) -> bool {
+        self.speculative_sim || self.virtual_fs
+    }
+
+    pub(crate) fn vfs_file_exists(&self, path: &str) -> bool {
+        let key = gml::file::speculative_key(path);
+        match self.vfs_files.get(&key) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => gml::file::file_exists(path),
+        }
+    }
+
+    pub(crate) fn vfs_read_file(&self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let key = gml::file::speculative_key(path);
+        match self.vfs_files.get(&key) {
+            Some(Some(bytes)) => Ok(Some(bytes.clone())),
+            Some(None) => Ok(None),
+            None => {
+                if std::path::Path::new(path).is_file() {
+                    Ok(Some(std::fs::read(path)?))
+                } else {
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    pub(crate) fn vfs_write_file(&mut self, key: PathBuf, data: Vec<u8>) {
+        self.vfs_files.insert(key, Some(data));
+    }
+
+    pub(crate) fn vfs_delete_file(&mut self, key: PathBuf) {
+        self.vfs_files.insert(key, None);
+    }
+
+    pub(crate) fn flush_vfs_to_disk(&self) {
+        for (path, entry) in self.vfs_files.iter() {
+            match entry {
+                Some(bytes) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(path, bytes);
+                },
+                None => {
+                    let _ = std::fs::remove_file(path);
+                },
+            }
+        }
+    }
+
     pub fn refresh_event_holders(&mut self) {
         // It might be better to not redo the entire holder list from scratch?
 
@@ -1770,7 +1831,7 @@ impl Game {
 
     fn fill_event_holders(
         event_holders: &mut [IndexMap<u32, Rc<RefCell<Vec<ID>>>>],
-        objects: &Vec<Option<Box<Object>>>,
+        objects: &[Option<Shared<Object>>],
     ) {
         for object in objects.iter().flatten() {
             for (holder_list, object_events) in event_holders.iter_mut().zip(object.events.iter()) {
@@ -2052,7 +2113,8 @@ impl Game {
                 .instance_list
                 .insert_dummy(Instance::new_dummy(self.assets.objects.get_asset(0).map(|x| x.as_ref())));
             let mut new_context = Context::with_single_instance(dummy_instance);
-            self.execute(&room.creation_code?, &mut new_context)?;
+            let creation_code = room.creation_code.clone()?;
+            self.execute(&creation_code, &mut new_context)?;
             self.room.instance_list.remove_dummy(dummy_instance);
         }
 
@@ -2159,19 +2221,45 @@ impl Game {
         use std::io::Read;
         self.input.keyboard_clear_all();
         self.input.mouse_clear_all();
-        let mut file = std::fs::File::open(path)
-            .map(std::io::BufReader::new)
-            .map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
-        let mut magnum = [0u8; 4];
-        file.read(&mut magnum).map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
-        if magnum != [0x1d, 0x02, 0x00, 0x00] {
-            return Err(Box::new(gml::Error::FunctionError(
-                "game_load".into(),
-                "tried to load wrong version of save file".into(),
-            )));
-        }
-        let save: GMSave = bincode::deserialize_from(file)
-            .map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
+        let save: GMSave = if self.use_vfs() {
+            let p_str = path.to_string_lossy();
+            let p = gml::file::to_path(&p_str);
+            let bytes = match self.vfs_read_file(p.as_ref()) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Err(Box::new(gml::Error::FunctionError(
+                        "game_load".into(),
+                        std::io::Error::from(std::io::ErrorKind::NotFound).to_string(),
+                    )));
+                },
+                Err(e) => return Err(Box::new(gml::Error::FunctionError("game_load".into(), e.to_string()))),
+            };
+            let mut cursor = std::io::Cursor::new(bytes);
+            let mut magnum = [0u8; 4];
+            cursor.read(&mut magnum).map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
+            if magnum != [0x1d, 0x02, 0x00, 0x00] {
+                return Err(Box::new(gml::Error::FunctionError(
+                    "game_load".into(),
+                    "tried to load wrong version of save file".into(),
+                )));
+            }
+            bincode::deserialize_from(cursor)
+                .map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?
+        } else {
+            let mut file = std::fs::File::open(path)
+                .map(std::io::BufReader::new)
+                .map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
+            let mut magnum = [0u8; 4];
+            file.read(&mut magnum).map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?;
+            if magnum != [0x1d, 0x02, 0x00, 0x00] {
+                return Err(Box::new(gml::Error::FunctionError(
+                    "game_load".into(),
+                    "tried to load wrong version of save file".into(),
+                )));
+            }
+            bincode::deserialize_from(file)
+                .map_err(|e| gml::Error::FunctionError("game_load".into(), format!("{}", e)))?
+        };
         save.into_game(self).map_err(|e| gml::Error::FunctionError("game_load".into(), e))?;
         self.scene_change = None;
         Ok(Default::default())

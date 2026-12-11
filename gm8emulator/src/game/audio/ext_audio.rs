@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{game::external::dll, gml};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -41,18 +41,25 @@ pub enum CachedExtPlayer {
     Mp3(Mp3Player),
 }
 
+const MAX_DECODED_AUDIO_ENTRIES: usize = 8;
+const MAX_DECODED_AUDIO_BYTES: usize = 192 * 1024 * 1024;
+
 pub struct CachedExtAudio {
     pub player: CachedExtPlayer,
     pub duration_ns: u128,
     pub sample_rate: u32,
     pub channels: u16,
+    pub approx_bytes: usize,
 }
 
 #[derive(Clone)]
 pub struct ExtSound {
     pub id: i32,
     pub path_key: String,
-    pub audio: Option<Arc<CachedExtAudio>>,
+    pub duration_ns: u128,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub metadata_loaded: bool,
     pub group: i32,
     pub max_volume: f32,
     pub loop_count: i32,
@@ -95,6 +102,8 @@ pub struct ExtAudioSnapshot {
 
 pub struct ExtAudioManager {
     decoded_cache: HashMap<String, Arc<CachedExtAudio>>,
+    decoded_lru: VecDeque<String>,
+    decoded_bytes: usize,
     sounds: HashMap<i32, ExtSound>,
     instances: HashMap<i32, ExtInstance>,
     ss_instances: HashMap<i32, i32>,
@@ -110,6 +119,8 @@ impl ExtAudioManager {
     pub fn new() -> Self {
         Self {
             decoded_cache: HashMap::new(),
+            decoded_lru: VecDeque::new(),
+            decoded_bytes: 0,
             sounds: HashMap::new(),
             instances: HashMap::new(),
             ss_instances: HashMap::new(),
@@ -202,7 +213,80 @@ impl ExtAudioManager {
         }
     }
 
-    fn emit_instance(&self, inst: &ExtInstance, emit_ctx: &MixerEmitCtx<'_>, skip_ns: u128) {
+    fn touch_decoded_cache(&mut self, key: &str) {
+        if let Some(pos) = self.decoded_lru.iter().position(|k| k == key) {
+            self.decoded_lru.remove(pos);
+        }
+        self.decoded_lru.push_back(key.to_owned());
+    }
+
+    fn insert_decoded_cache(&mut self, key: String, arc: Arc<CachedExtAudio>) {
+        let added_bytes = arc.approx_bytes;
+        if let Some(prev) = self.decoded_cache.insert(key.clone(), arc) {
+            self.decoded_bytes = self.decoded_bytes.saturating_sub(prev.approx_bytes);
+        }
+        self.decoded_bytes += added_bytes;
+        self.touch_decoded_cache(&key);
+
+        while self.decoded_cache.len() > MAX_DECODED_AUDIO_ENTRIES || self.decoded_bytes > MAX_DECODED_AUDIO_BYTES {
+            let Some(oldest) = self.decoded_lru.pop_front() else {
+                break;
+            };
+            if self.decoded_cache.len() <= 1 && oldest == key {
+                self.decoded_lru.push_back(oldest);
+                break;
+            }
+            if let Some(evicted) = self.decoded_cache.remove(&oldest) {
+                self.decoded_bytes = self.decoded_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+    }
+
+    fn decode_from_path(&mut self, key: &str, path: &Path) -> Option<Arc<CachedExtAudio>> {
+        if let Some(cached) = self.decoded_cache.get(key).cloned() {
+            self.touch_decoded_cache(key);
+            return Some(cached);
+        }
+        let data = std::fs::read(path).ok()?.into_boxed_slice();
+        let ext_bytes = path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::as_bytes)
+            .unwrap_or(b"");
+
+        let decoded = decode_audio_bytes_or_ffmpeg(ext_bytes, data, path)?;
+        let arc = Arc::new(decoded);
+        self.insert_decoded_cache(key.to_owned(), Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn ensure_decoded_for_sound(&mut self, sound_id: i32) -> Option<Arc<CachedExtAudio>> {
+        let path_key = self.sounds.get(&sound_id)?.path_key.clone();
+        let arc = self.decode_from_path(&path_key, Path::new(&path_key))?;
+        if let Some(s) = self.sounds.get_mut(&sound_id) {
+            s.duration_ns = arc.duration_ns;
+            s.sample_rate = arc.sample_rate;
+            s.channels = arc.channels;
+            if !s.metadata_loaded {
+                s.frequency = arc.sample_rate as f32;
+                s.metadata_loaded = true;
+            }
+        }
+        Some(arc)
+    }
+
+    fn sound_duration_ns(&mut self, sound_id: i32, allow_decode: bool) -> u128 {
+        if let Some(s) = self.sounds.get(&sound_id) {
+            if s.metadata_loaded || !allow_decode {
+                return s.duration_ns;
+            }
+        } else {
+            return 0;
+        }
+        self.ensure_decoded_for_sound(sound_id).map(|a| a.duration_ns).unwrap_or(0)
+    }
+
+    fn emit_instance(&mut self, inst: &ExtInstance, emit_ctx: &MixerEmitCtx<'_>, skip_ns: u128) {
         if !emit_ctx.should_emit {
             return;
         }
@@ -211,10 +295,10 @@ impl ExtAudioManager {
         if inst.paused || g_paused {
             return;
         }
-        let Some(sound) = self.sounds.get(&inst.sound_id) else {
+        let Some(audio) = self.ensure_decoded_for_sound(inst.sound_id) else {
             return;
         };
-        let Some(audio) = sound.audio.as_ref() else {
+        let Some(sound) = self.sounds.get(&inst.sound_id) else {
             return;
         };
 
@@ -268,27 +352,33 @@ impl ExtAudioManager {
         let mut finished = Vec::new();
         let ids: Vec<i32> = self.instances.keys().copied().collect();
         for inst_id in ids {
-            let Some(inst) = self.instances.get(&inst_id) else {
+            let Some(mut inst) = self.instances.get(&inst_id).cloned() else {
                 continue;
             };
-            let Some(sound) = self.sounds.get(&inst.sound_id) else {
+            if !self.sounds.contains_key(&inst.sound_id) {
                 finished.push(inst_id);
                 continue;
-            };
-            let dur_ns = sound.audio.as_ref().map(|a| a.duration_ns).unwrap_or(0);
+            }
+            let dur_ns = self.sound_duration_ns(inst.sound_id, true);
             let g_paused = self.group_paused.get(&inst.group).copied().unwrap_or(false);
             if inst.paused || g_paused {
                 continue;
             }
+            if !inst.looping && inst.end_time_ns == Some(inst.start_time_ns) && dur_ns > 0 {
+                inst.end_time_ns = Some(inst.start_time_ns.saturating_add(dur_ns));
+                if let Some(stored) = self.instances.get_mut(&inst_id) {
+                    stored.end_time_ns = inst.end_time_ns;
+                }
+            }
             if inst.looping {
                 let elapsed = current_time_ns.saturating_sub(inst.start_time_ns);
                 let skip_ns = if dur_ns > 0 { elapsed % dur_ns } else { 0 };
-                self.emit_instance(inst, emit_ctx, skip_ns);
+                self.emit_instance(&inst, emit_ctx, skip_ns);
             } else if let Some(end) = inst.end_time_ns {
                 if end > current_time_ns && (end - current_time_ns) > 20_000_000 {
                     let rem = end - current_time_ns;
                     let skip_ns = dur_ns.saturating_sub(rem);
-                    self.emit_instance(inst, emit_ctx, skip_ns);
+                    self.emit_instance(&inst, emit_ctx, skip_ns);
                 } else if end <= current_time_ns {
                     finished.push(inst_id);
                 }
@@ -303,41 +393,39 @@ impl ExtAudioManager {
         &mut self,
         raw_path: &str,
         search_dirs: &[&Path],
-        speculative_sim: bool,
+        defer_decode: bool,
     ) -> Option<(String, Option<Arc<CachedExtAudio>>)> {
         let resolved = resolve_audio_path(raw_path, search_dirs)?;
         let key = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        if let Some(cached) = self.decoded_cache.get(&key) {
-            return Some((key, Some(Arc::clone(cached))));
+        if let Some(cached) = self.decoded_cache.get(&key).cloned() {
+            self.touch_decoded_cache(&key);
+            return Some((key, Some(cached)));
         }
-        if speculative_sim {
+        if defer_decode {
             return Some((key, None));
         }
 
-        let data = std::fs::read(&resolved).ok()?.into_boxed_slice();
-        let ext_bytes = resolved
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .map(str::as_bytes)
-            .unwrap_or(b"");
-
-        let decoded = decode_audio_bytes_or_ffmpeg(ext_bytes, data, &resolved)?;
-        let arc = Arc::new(decoded);
-        self.decoded_cache.insert(key.clone(), Arc::clone(&arc));
+        let arc = self.decode_from_path(&key, &resolved)?;
         Some((key, Some(arc)))
     }
 
-    fn register_sound(&mut self, raw_path: &str, search_dirs: &[&Path], speculative_sim: bool) -> Option<i32> {
-        let (path_key, audio) = self.load_audio_file(raw_path, search_dirs, speculative_sim)?;
+    fn register_sound(&mut self, raw_path: &str, search_dirs: &[&Path], defer_decode: bool) -> Option<i32> {
+        let (path_key, audio) = self.load_audio_file(raw_path, search_dirs, defer_decode)?;
         let id = self.next_sound_id;
         self.next_sound_id += 1;
-        let sample_rate = audio.as_ref().map(|a| a.sample_rate as f32).unwrap_or(44100.0);
+        let (duration_ns, sample_rate, channels, metadata_loaded) = match audio.as_ref() {
+            Some(a) => (a.duration_ns, a.sample_rate, a.channels, true),
+            None => (0, 44100, 2, false),
+        };
         self.sounds.insert(
             id,
             ExtSound {
                 id,
                 path_key,
-                audio,
+                duration_ns,
+                sample_rate,
+                channels,
+                metadata_loaded,
                 group: 0,
                 max_volume: 1.0,
                 loop_count: -1,
@@ -345,7 +433,7 @@ impl ExtAudioManager {
                 loop_end: 1.0,
                 default_volume: 1.0,
                 default_pitch: 1.0,
-                frequency: sample_rate,
+                frequency: sample_rate as f32,
             },
         );
         Some(id)
@@ -366,7 +454,7 @@ impl ExtAudioManager {
         let inst_id = self.next_instance_id;
         self.next_instance_id += 1;
         let mixer_id = -(1000 + inst_id);
-        let dur_ns = sound.audio.as_ref().map(|a| a.duration_ns).unwrap_or(0);
+        let dur_ns = self.sound_duration_ns(sound_id, emit_ctx.should_emit);
         let end_time_ns = if looping || start_paused {
             None
         } else {
@@ -440,12 +528,7 @@ impl ExtAudioManager {
         if inst.paused == paused {
             return true;
         }
-        let dur_ns = self
-            .sounds
-            .get(&inst.sound_id)
-            .and_then(|s| s.audio.as_ref())
-            .map(|a| a.duration_ns)
-            .unwrap_or(0);
+        let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
 
         if paused {
             let elapsed = current_time_ns.saturating_sub(inst.start_time_ns);
@@ -621,18 +704,17 @@ impl ExtAudioManager {
                     0.0
                 }
             },
-            "fmodsoundgetlength" => self
-                .sounds
-                .get(&arg_i32(0, 0))
-                .and_then(|s| s.audio.as_ref())
-                .map(|a| a.duration_ns as f64 / 1_000_000.0)
-                .unwrap_or(0.0),
-            "fmodsoundgetnumchannels" => self
-                .sounds
-                .get(&arg_i32(0, 0))
-                .and_then(|s| s.audio.as_ref())
-                .map(|a| f64::from(a.channels))
-                .unwrap_or(0.0),
+            "fmodsoundgetlength" => {
+                let sid = arg_i32(0, 0);
+                self.sound_duration_ns(sid, emit_ctx.should_emit) as f64 / 1_000_000.0
+            },
+            "fmodsoundgetnumchannels" => {
+                let sid = arg_i32(0, 0);
+                if emit_ctx.should_emit && self.sounds.get(&sid).map(|s| !s.metadata_loaded).unwrap_or(false) {
+                    let _ = self.ensure_decoded_for_sound(sid);
+                }
+                self.sounds.get(&sid).map(|s| f64::from(s.channels)).unwrap_or(0.0)
+            },
             "fmodsoundplay" | "fmodsoundplay3d" => {
                 let sid = arg_i32(0, 0);
                 let paused = arg_f64(1, 0.0) != 0.0;
@@ -712,12 +794,7 @@ impl ExtAudioManager {
                 let iid = arg_i32(0, 0);
                 let pos = arg_f64(1, 0.0).clamp(0.0, 1.0);
                 if let Some(mut inst) = self.instances.get(&iid).cloned() {
-                    let dur_ns = self
-                        .sounds
-                        .get(&inst.sound_id)
-                        .and_then(|s| s.audio.as_ref())
-                        .map(|a| a.duration_ns)
-                        .unwrap_or(0);
+                    let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
                     let offset_ns = (pos * dur_ns as f64).round() as u128;
                     if inst.paused {
                         inst.pause_offset_ns = offset_ns;
@@ -739,13 +816,8 @@ impl ExtAudioManager {
             },
             "fmodinstancegetposition" => {
                 let iid = arg_i32(0, 0);
-                if let Some(inst) = self.instances.get(&iid) {
-                    let dur_ns = self
-                        .sounds
-                        .get(&inst.sound_id)
-                        .and_then(|s| s.audio.as_ref())
-                        .map(|a| a.duration_ns)
-                        .unwrap_or(0);
+                if let Some(inst) = self.instances.get(&iid).cloned() {
+                    let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
                     if dur_ns == 0 {
                         0.0
                     } else {
@@ -831,12 +903,7 @@ impl ExtAudioManager {
                                 let _ = emit_ctx.handle.stop(inst.mixer_id);
                             }
                         } else if !inst.paused {
-                            let dur_ns = self
-                                .sounds
-                                .get(&inst.sound_id)
-                                .and_then(|s| s.audio.as_ref())
-                                .map(|a| a.duration_ns)
-                                .unwrap_or(0);
+                            let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
                             let elapsed = current_time_ns.saturating_sub(inst.start_time_ns);
                             let skip_ns = if inst.looping && dur_ns > 0 { elapsed % dur_ns } else { elapsed };
                             self.emit_instance(&inst, emit_ctx, skip_ns);
@@ -997,12 +1064,7 @@ impl ExtAudioManager {
                 let pos_ms = arg_f64(1, 0.0).max(0.0);
                 if let Some(&iid) = self.ss_instances.get(&sid) {
                     if let Some(mut inst) = self.instances.get(&iid).cloned() {
-                        let dur_ns = self
-                            .sounds
-                            .get(&sid)
-                            .and_then(|s| s.audio.as_ref())
-                            .map(|a| a.duration_ns)
-                            .unwrap_or(0);
+                        let dur_ns = self.sound_duration_ns(sid, emit_ctx.should_emit);
                         let offset_ns = ((pos_ms * 1_000_000.0) as u128).min(dur_ns);
                         if inst.paused {
                             inst.pause_offset_ns = offset_ns;
@@ -1038,12 +1100,10 @@ impl ExtAudioManager {
                     0.0
                 }
             },
-            "ss_getsoundlength" => self
-                .sounds
-                .get(&arg_i32(0, 0))
-                .and_then(|s| s.audio.as_ref())
-                .map(|a| a.duration_ns as f64 / 1_000_000.0)
-                .unwrap_or(0.0),
+            "ss_getsoundlength" => {
+                let sid = arg_i32(0, 0);
+                self.sound_duration_ns(sid, emit_ctx.should_emit) as f64 / 1_000_000.0
+            },
             "ss_setsoundfreq" => {
                 let sid = arg_i32(0, 0);
                 if let Some(s) = self.sounds.get_mut(&sid) {
@@ -1242,6 +1302,7 @@ fn args_opt_vol(v: f64) -> Option<f32> {
 fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path: &Path) -> Option<CachedExtAudio> {
     match detect_and_normalize_audio(ext_bytes, data.clone()) {
         DetectedAudio::Wav(wav_bytes) => {
+            let approx_bytes = wav_bytes.len();
             if let Ok(wav) = WavPlayer::new(wav_bytes) {
                 let sample_rate = wav.sample_rate().get();
                 let channels = wav.channel_count().get();
@@ -1251,10 +1312,12 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
                     duration_ns,
                     sample_rate,
                     channels,
+                    approx_bytes,
                 });
             }
         },
         DetectedAudio::Mp3(mp3_bytes) => {
+            let approx_bytes = mp3_bytes.len();
             if let Ok(mp3) = Mp3Player::new(mp3_bytes) {
                 let sample_rate = mp3.sample_rate().get();
                 let channels = mp3.channel_count().get();
@@ -1264,6 +1327,7 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
                     duration_ns,
                     sample_rate,
                     channels,
+                    approx_bytes,
                 });
             }
         },
@@ -1271,6 +1335,7 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
     }
 
     // Fallback: try raw WavPlayer / Mp3Player directly, then FFmpeg (.ogg / .flac / .wma / .m4a / .opus)
+    let raw_len = data.len();
     if let Ok(wav) = WavPlayer::new(data.clone()) {
         let sample_rate = wav.sample_rate().get();
         let channels = wav.channel_count().get();
@@ -1280,6 +1345,7 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
             duration_ns,
             sample_rate,
             channels,
+            approx_bytes: raw_len,
         });
     }
     if let Ok(mp3) = Mp3Player::new(data) {
@@ -1291,10 +1357,12 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
             duration_ns,
             sample_rate,
             channels,
+            approx_bytes: raw_len,
         });
     }
 
     let transcoded = transcode_to_wav_with_ffmpeg(FfmpegAudioInput::FilePath(resolved_path))?;
+    let approx_bytes = transcoded.len();
     let wav = WavPlayer::new(transcoded).ok()?;
     let sample_rate = wav.sample_rate().get();
     let channels = wav.channel_count().get();
@@ -1304,6 +1372,7 @@ fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path
         duration_ns,
         sample_rate,
         channels,
+        approx_bytes,
     })
 }
 
@@ -1352,4 +1421,82 @@ pub fn resolve_audio_path(raw: &str, search_dirs: &[&Path]) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CachedExtAudio, CachedExtPlayer, ExtAudioManager, MixerEmitCtx, MAX_DECODED_AUDIO_ENTRIES};
+    use crate::game::audio::mixer::Mixer;
+    use std::{
+        sync::{atomic::AtomicU32, Arc},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use udon::{
+        source::{ChannelCount, SampleRate},
+        wav::WavPlayer,
+    };
+
+    fn make_dummy_wav_bytes() -> Box<[u8]> {
+        let mut out = Vec::with_capacity(44 + 8);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32 + 8).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44100u32.to_le_bytes());
+        out.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        out.into_boxed_slice()
+    }
+
+    #[test]
+    fn decoded_cache_evicts_lru_entries_and_defers_decode() {
+        let mut mgr = ExtAudioManager::new();
+        for i in 0..(MAX_DECODED_AUDIO_ENTRIES + 4) {
+            let wav = WavPlayer::new(make_dummy_wav_bytes()).unwrap();
+            let arc = Arc::new(CachedExtAudio {
+                player: CachedExtPlayer::Wav(wav),
+                duration_ns: 1_000_000,
+                sample_rate: 44100,
+                channels: 1,
+                approx_bytes: 52,
+            });
+            mgr.insert_decoded_cache(format!("track_{}.wav", i), arc);
+        }
+        assert_eq!(mgr.decoded_cache.len(), MAX_DECODED_AUDIO_ENTRIES);
+        assert!(!mgr.decoded_cache.contains_key("track_0.wav"));
+        assert!(mgr.decoded_cache.contains_key(&format!("track_{}.wav", MAX_DECODED_AUDIO_ENTRIES + 3)));
+
+        // Deferred registration should not touch decoded_cache until playback emits.
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_wav = std::env::temp_dir().join(format!("opengmk_ext_defer_{}.wav", nanos));
+        std::fs::write(&tmp_wav, make_dummy_wav_bytes()).unwrap();
+        let cache_before = mgr.decoded_cache.len();
+        let key_str = tmp_wav.to_string_lossy().to_string();
+        let sid = mgr.register_sound(&key_str, &[], true).expect("register deferred");
+        assert_eq!(mgr.decoded_cache.len(), cache_before);
+        assert!(!mgr.sounds[&sid].metadata_loaded);
+
+        let (_mixer, handle) = Mixer::new(
+            SampleRate::new(44100).unwrap(),
+            ChannelCount::new(2).unwrap(),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        let emit_ctx = MixerEmitCtx {
+            handle: &handle,
+            sample_rate: SampleRate::new(44100).unwrap(),
+            channel_count: ChannelCount::new(2).unwrap(),
+            should_emit: true,
+        };
+        let iid = mgr.start_instance(sid, true, false, None, 0, &emit_ctx);
+        assert!(iid > 0);
+        assert!(mgr.sounds[&sid].metadata_loaded);
+        assert_eq!(mgr.decoded_cache.len(), MAX_DECODED_AUDIO_ENTRIES);
+        let _ = std::fs::remove_file(&tmp_wav);
+    }
 }

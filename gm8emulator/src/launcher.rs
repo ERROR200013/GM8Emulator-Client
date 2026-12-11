@@ -6,6 +6,7 @@ use crate::{
     input,
     render::{atlas::AtlasBuilder, Renderer, RendererOptions},
     types::Colour,
+    util::WindowDropGuard,
     win_dialogs,
 };
 use imgui::{Condition, DrawCmd, StyleColor, TabBar, TabItem, WindowFlags};
@@ -359,6 +360,7 @@ pub fn run_launcher(
     }
 
     let mut window = builder.build().map_err(|e| format!("Failed to build launcher window: {:?}", e))?;
+    let window_drop_guard = WindowDropGuard::new(&window);
     let mut bg_colour = launcher_bg_colour(&client_settings);
     let options = RendererOptions {
         size: (ui_width as u32, ui_height as u32),
@@ -1450,6 +1452,7 @@ pub fn run_launcher(
 
     window.set_visible(false);
     drop(renderer);
+    drop(window_drop_guard);
     drop(window);
     drop(connection);
     Ok(pending_request)

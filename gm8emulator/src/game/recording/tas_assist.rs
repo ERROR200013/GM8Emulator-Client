@@ -83,6 +83,12 @@ pub enum StepUntilMode {
         dir_vk: Option<u8>,
         total_hold: usize,
     },
+    PlayShortcut {
+        steps: Vec<u8>,
+        next_idx: usize,
+        start_room: i32,
+        total_steps: usize,
+    },
 }
 
 impl StepUntilMode {
@@ -393,6 +399,54 @@ impl TasAssistState {
 
     pub fn is_stepping_active(&self) -> bool {
         self.step_until.is_active()
+    }
+
+    pub fn is_playing_shortcut(&self) -> bool {
+        matches!(self.step_until, StepUntilMode::PlayShortcut { .. })
+    }
+
+    pub fn shortcut_playback_progress(&self) -> Option<(usize, usize)> {
+        if let StepUntilMode::PlayShortcut {
+            next_idx,
+            total_steps,
+            ..
+        } = &self.step_until
+        {
+            Some((*next_idx, *total_steps))
+        } else {
+            None
+        }
+    }
+
+    pub fn start_play_shortcut(&mut self, steps: Vec<u8>, start_room: i32) {
+        if steps.is_empty() {
+            return;
+        }
+        let total_steps = steps.len();
+        self.step_status_msg = None;
+        self.step_until = StepUntilMode::PlayShortcut {
+            steps,
+            next_idx: 0,
+            start_room,
+            total_steps,
+        };
+    }
+
+    pub fn prepare_shortcut_frame(&mut self, keyboard_state: &mut [KeyState; 256], armed_special: &mut [bool; 256]) {
+        if let StepUntilMode::PlayShortcut {
+            steps,
+            next_idx,
+            ..
+        } = &self.step_until
+        {
+            if let Some(&mask) = steps.get(*next_idx) {
+                crate::game::recording::shortcut_finder::apply_mask_to_keyboard_state(
+                    keyboard_state,
+                    armed_special,
+                    mask,
+                );
+            }
+        }
     }
 
     pub fn get_or_inspect_player_physics(
@@ -1163,6 +1217,27 @@ impl TasAssistState {
                     ));
                 } else {
                     self.step_until = StepUntilMode::None;
+                }
+            },
+            StepUntilMode::PlayShortcut {
+                steps,
+                next_idx,
+                start_room,
+                total_steps,
+            } => {
+                *next_idx += 1;
+                let entered_new_room = game.room.id != *start_room && !has_death_or_gameover_object(game);
+                if *next_idx >= *total_steps
+                    || *next_idx >= steps.len()
+                    || (entered_new_room && *next_idx >= steps.len().saturating_sub(1))
+                {
+                    let total = *total_steps;
+                    self.step_until = StepUntilMode::None;
+                    self.step_status_msg = Some(format!(
+                        "{} ({}f)",
+                        tr(lang, "Shortcut completed", "Шорткат выполнен"),
+                        total
+                    ));
                 }
             },
         }
@@ -3171,7 +3246,7 @@ fn run_speculative_horizon(
     }
 }
 
-fn has_death_or_gameover_object(game: &Game) -> bool {
+pub(crate) fn has_death_or_gameover_object(game: &Game) -> bool {
     let mut it = game.room.instance_list.iter_by_drawing();
     while let Some(h) = it.next(&game.room.instance_list) {
         let oid = game.room.instance_list.get(h).object_index.get();

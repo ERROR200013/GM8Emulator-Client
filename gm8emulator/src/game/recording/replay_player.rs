@@ -10,11 +10,12 @@ use crate::{
     imgui_utils::*,
     input::Button,
     render::{Renderer, RendererState},
+    util::Shared,
     win_dialogs,
 };
 use imgui::{ProgressBar, StyleColor};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -57,6 +58,7 @@ pub struct ReplayPlayerState {
     pub pre_init_state: SaveState,
     pub base_savestate: SaveState,
     base_sim_snapshot: Option<Rc<SimSnapshot>>,
+    base_vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
     pub active_replay: Replay,
     pub source_name: String,
     pub source_dir: Option<PathBuf>,
@@ -64,6 +66,7 @@ pub struct ReplayPlayerState {
     pub is_project_tas: bool,
 
     pub current_frame: usize,
+    pub pending_seek: Option<usize>,
     pub playing: bool,
     pub loop_playback: bool,
     pub audio_enabled: bool,
@@ -232,12 +235,14 @@ impl ReplayPlayerState {
             pre_init_state,
             base_savestate,
             base_sim_snapshot: None,
+            base_vfs_files: Shared::new(HashMap::new()),
             active_replay: Replay::new(0, 0),
             source_name: "No replay loaded".to_owned(),
             source_dir: initial_source_dir,
             has_loaded_replay: false,
             is_project_tas: false,
             current_frame: 0,
+            pending_seek: None,
             playing: false,
             loop_playback: false,
             audio_enabled: true,
@@ -287,11 +292,13 @@ impl ReplayPlayerState {
         auto_play: bool,
     ) {
         self.playing = false;
+        self.pending_seek = None;
         self.playback_accumulator = 0.0;
         self.err_string = None;
         self.keyframes.clear();
         self.near_checkpoints.clear();
         self.base_sim_snapshot = None;
+        self.base_vfs_files = Shared::new(HashMap::new());
         self.active_replay = replay;
         self.source_name = source_name;
         self.has_loaded_replay = true;
@@ -302,6 +309,8 @@ impl ReplayPlayerState {
         self.trajectory_version = self.trajectory_version.wrapping_add(1);
 
         game.audio.set_output_enabled(false);
+        game.virtual_fs = true;
+        game.vfs_files = Shared::new(HashMap::new());
 
         let mut init_from_start_save = false;
         if let Some(start_save) = start_save_state {
@@ -362,6 +371,7 @@ impl ReplayPlayerState {
         if let Some(bin_state) = bin_savestate {
             self.keyframes.push((total, ReplayCheckpoint::Full(Rc::new(bin_state))));
         }
+        self.base_vfs_files = game.vfs_files.clone();
         let cur_sim = Rc::new(SimSnapshot::capture(game, renderer_state.clone()));
         if !init_from_start_save {
             self.base_sim_snapshot = Some(Rc::clone(&cur_sim));
@@ -387,7 +397,7 @@ impl ReplayPlayerState {
                 ui_renderer_state,
                 classifier,
                 settings,
-                Duration::from_millis(4),
+                Duration::from_millis(12),
             );
         }
 
@@ -484,13 +494,14 @@ impl ReplayPlayerState {
     }
 
     fn keyframe_interval(&self) -> usize {
-        (self.active_replay.frame_count() / 24).max(150)
+        (self.active_replay.frame_count() / 64).max(150)
     }
 
-    fn will_store_checkpoint(&self, frame_idx: usize) -> bool {
+    fn will_store_checkpoint(&self, frame_idx: usize, allow_near: bool) -> bool {
         let interval = self.keyframe_interval();
         (frame_idx > 0 && frame_idx % interval == 0 && !self.keyframes.iter().any(|(f, _)| *f == frame_idx))
-            || (frame_idx % 15 == 0
+            || (allow_near
+                && frame_idx % 15 == 0
                 && self.near_checkpoints.back().map(|(f, _)| *f != frame_idx).unwrap_or(true))
     }
 
@@ -502,15 +513,15 @@ impl ReplayPlayerState {
         }
     }
 
-    fn record_trajectory_point(
+    fn try_record_trajectory_point(
         &mut self,
         frame_idx: usize,
         game: &Game,
         classifier: &mut ObjectClassifier,
         settings: &ReplaySettings,
-    ) {
+    ) -> bool {
         if frame_idx >= self.trajectory.len() {
-            return;
+            return false;
         }
         if let Some((room_id, x, y)) = find_primary_player_position(game, classifier, settings) {
             let is_action_frame = frame_idx > 0 && self.is_action_frame(frame_idx - 1);
@@ -520,23 +531,51 @@ impl ReplayPlayerState {
                 y,
                 is_action_frame,
             });
+            return true;
+        }
+        false
+    }
+
+    fn record_trajectory_point(
+        &mut self,
+        frame_idx: usize,
+        game: &Game,
+        classifier: &mut ObjectClassifier,
+        settings: &ReplaySettings,
+    ) {
+        if self.try_record_trajectory_point(frame_idx, game, classifier, settings) {
             self.trajectory_version = self.trajectory_version.wrapping_add(1);
         }
     }
 
-    fn store_sim_checkpoint(&mut self, frame_idx: usize, game: &mut Game, renderer_state: &RendererState) {
+    fn push_keyframe(&mut self, frame_idx: usize, ckpt: ReplayCheckpoint) {
+        let out_of_order = self.keyframes.last().map(|(lf, _)| *lf > frame_idx).unwrap_or(false);
+        self.keyframes.push((frame_idx, ckpt));
+        if out_of_order {
+            self.keyframes.sort_by_key(|(f, _)| *f);
+        }
+    }
+
+    fn store_sim_checkpoint(
+        &mut self,
+        frame_idx: usize,
+        game: &mut Game,
+        renderer_state: Option<&RendererState>,
+        allow_near: bool,
+    ) {
         let interval = self.keyframe_interval();
         let need_kf =
             frame_idx > 0 && frame_idx % interval == 0 && !self.keyframes.iter().any(|(f, _)| *f == frame_idx);
-        let need_near =
-            frame_idx % 15 == 0 && self.near_checkpoints.back().map(|(f, _)| *f != frame_idx).unwrap_or(true);
+        let need_near = allow_near
+            && frame_idx % 15 == 0
+            && self.near_checkpoints.back().map(|(f, _)| *f != frame_idx).unwrap_or(true);
         if !need_kf && !need_near {
             return;
         }
-        let snap = Rc::new(SimSnapshot::capture(game, renderer_state.clone()));
+        let ren = renderer_state.cloned().unwrap_or_else(|| game.renderer.state());
+        let snap = Rc::new(SimSnapshot::capture(game, ren));
         if need_kf {
-            self.keyframes.push((frame_idx, ReplayCheckpoint::Sim(Rc::clone(&snap))));
-            self.keyframes.sort_by_key(|(f, _)| *f);
+            self.push_keyframe(frame_idx, ReplayCheckpoint::Sim(Rc::clone(&snap)));
         }
         if need_near {
             if self.near_checkpoints.len() >= 12 {
@@ -548,7 +587,7 @@ impl ReplayPlayerState {
 
     fn maybe_store_checkpoint(&mut self, frame_idx: usize, game: &mut Game, renderer_state: &RendererState) {
         if game.room.show_colour && game.auto_draw {
-            self.store_sim_checkpoint(frame_idx, game, renderer_state);
+            self.store_sim_checkpoint(frame_idx, game, Some(renderer_state), true);
             return;
         }
         let interval = self.keyframe_interval();
@@ -556,8 +595,7 @@ impl ReplayPlayerState {
             let mut rep = self.active_replay.clone();
             rep.truncate_frames(frame_idx);
             let st = Rc::new(SaveState::from(game, rep, renderer_state.clone(), true));
-            self.keyframes.push((frame_idx, ReplayCheckpoint::Full(st)));
-            self.keyframes.sort_by_key(|(f, _)| *f);
+            self.push_keyframe(frame_idx, ReplayCheckpoint::Full(st));
         }
 
         if frame_idx % 15 == 0 {
@@ -593,6 +631,14 @@ impl ReplayPlayerState {
                 best_state = Some(st.clone());
             }
         }
+        if allow_sim {
+            if let Some(ref scan) = self.scan_state {
+                if scan.next_frame <= target && scan.next_frame > best_frame {
+                    best_frame = scan.next_frame;
+                    best_state = Some(ReplayCheckpoint::Sim(Rc::clone(&scan.cursor)));
+                }
+            }
+        }
 
         if best_state.is_none() && self.current_frame > target {
             best_frame = 0;
@@ -610,6 +656,9 @@ impl ReplayPlayerState {
             let (ren, loaded_full) = match ckpt {
                 ReplayCheckpoint::Full(st) => {
                     let (_, ren) = (*st).clone().load_into(game);
+                    if best_frame == 0 {
+                        game.vfs_files = self.base_vfs_files.clone();
+                    }
                     (ren, true)
                 },
                 ReplayCheckpoint::Sim(snap) => (snap.restore(game), false),
@@ -620,6 +669,216 @@ impl ReplayPlayerState {
         } else {
             (self.current_frame, false, false)
         }
+    }
+
+    pub fn request_seek_to_frame(
+        &mut self,
+        target_frame: usize,
+        game: &mut Game,
+        renderer_state: &mut RendererState,
+        ui_renderer_state: &RendererState,
+        ui_width: u16,
+        ui_height: u16,
+        classifier: &mut ObjectClassifier,
+        settings: &ReplaySettings,
+    ) {
+        let total = self.active_replay.frame_count();
+        let target = target_frame.min(total);
+        if target == self.current_frame {
+            self.pending_seek = None;
+            self.record_trajectory_point(target, game, classifier, settings);
+            return;
+        }
+
+        let mut best_f = if self.current_frame <= target { self.current_frame } else { 0 };
+        for (f, _) in self.keyframes.iter().chain(self.near_checkpoints.iter()) {
+            if *f <= target && *f > best_f {
+                best_f = *f;
+            }
+        }
+
+        if target.saturating_sub(best_f) <= 400 {
+            self.pending_seek = None;
+            self.seek_to_frame(
+                target,
+                game,
+                renderer_state,
+                ui_renderer_state,
+                ui_width,
+                ui_height,
+                classifier,
+                settings,
+            );
+            return;
+        }
+
+        if best_f != self.current_frame {
+            self.seek_to_frame(
+                best_f,
+                game,
+                renderer_state,
+                ui_renderer_state,
+                ui_width,
+                ui_height,
+                classifier,
+                settings,
+            );
+        }
+        if self.current_frame < target {
+            self.pending_seek = Some(target);
+        } else {
+            self.pending_seek = None;
+        }
+    }
+
+    fn step_pending_seek(
+        &mut self,
+        target: usize,
+        budget: Duration,
+        game: &mut Game,
+        renderer_state: &mut RendererState,
+        ui_renderer_state: &RendererState,
+        ui_width: u16,
+        ui_height: u16,
+        classifier: &mut ObjectClassifier,
+        settings: &ReplaySettings,
+    ) {
+        let total = self.active_replay.frame_count();
+        let target = target.min(total);
+        if self.current_frame >= target {
+            self.pending_seek = None;
+            return;
+        }
+
+        let prev_audio = game.audio.output_enabled();
+        game.audio.set_output_enabled(false);
+
+        let seek_cap = target.saturating_sub(1);
+        let (mut start, mut loaded_full, mut used_sim) =
+            self.restore_checkpoint_before(seek_cap, target > 0, game, renderer_state);
+        if used_sim && (!game.room.show_colour || !game.auto_draw) {
+            self.current_frame = usize::MAX;
+            let fallback = self.restore_checkpoint_before(target, false, game, renderer_state);
+            start = fallback.0;
+            loaded_full = fallback.1;
+            used_sim = fallback.2;
+        }
+
+        if start >= target {
+            if loaded_full {
+                game.renderer
+                    .resize_framebuffer(u32::from(ui_width.max(1)), u32::from(ui_height.max(1)), false);
+            }
+            game.renderer.set_suppress_draws(false);
+            game.renderer.set_state(ui_renderer_state);
+            self.record_trajectory_point(start, game, classifier, settings);
+            self.pending_seek = None;
+            game.audio.set_output_enabled(prev_audio);
+            return;
+        }
+
+        let mut game_state_active = used_sim;
+        let mut batch_open = false;
+        let mut added_traj = false;
+        let slice_start = Instant::now();
+        let mut stepped = 0usize;
+
+        for f in start..target {
+            if self.active_replay.get_frame(f).is_none() {
+                self.pending_seek = None;
+                break;
+            }
+            let next_f = f + 1;
+            stepped += 1;
+            let slice_done =
+                next_f == target || (stepped > 0 && (stepped & 3) == 0 && slice_start.elapsed() >= budget);
+            let can_suppress = !slice_done && game.room.show_colour && game.auto_draw;
+
+            if !can_suppress && !batch_open {
+                let draw_stored_prev = !game_state_active || !game.room.show_colour || !game.auto_draw;
+                prepare_replay_draw_frame(
+                    game,
+                    if game_state_active { None } else { Some(renderer_state) },
+                    draw_stored_prev,
+                );
+                game_state_active = true;
+                batch_open = true;
+            } else if can_suppress && !game_state_active {
+                game.renderer.set_state(renderer_state);
+                game_state_active = true;
+            }
+
+            let step_err = {
+                let Some(frame_data) = self.active_replay.get_frame(f) else {
+                    self.pending_seek = None;
+                    break;
+                };
+                step_replay_frame_in_batch(game, frame_data, can_suppress)
+            };
+            if let Some(err) = step_err {
+                if batch_open {
+                    end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+                    batch_open = false;
+                    game_state_active = false;
+                } else {
+                    game.renderer.set_suppress_draws(false);
+                    game.renderer.set_state(ui_renderer_state);
+                    game_state_active = false;
+                }
+                self.err_string = Some(err);
+                self.playing = false;
+                self.pending_seek = None;
+                break;
+            }
+
+            self.current_frame = next_f;
+            if self.try_record_trajectory_point(next_f, game, classifier, settings) {
+                added_traj = true;
+            }
+
+            let allow_near = next_f + 180 >= target;
+            let needs_full_ckpt =
+                (!game.room.show_colour || !game.auto_draw) && self.will_store_checkpoint(next_f, allow_near);
+
+            if slice_done && batch_open {
+                end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+                batch_open = false;
+                game_state_active = false;
+            } else if needs_full_ckpt {
+                if batch_open {
+                    end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+                    batch_open = false;
+                    game_state_active = false;
+                }
+                self.maybe_store_checkpoint(self.current_frame, game, renderer_state);
+            }
+
+            if game.room.show_colour && game.auto_draw {
+                let ren_opt = if slice_done || !game_state_active {
+                    Some(&*renderer_state)
+                } else {
+                    None
+                };
+                self.store_sim_checkpoint(next_f, game, ren_opt, allow_near);
+            }
+
+            if slice_done {
+                break;
+            }
+        }
+        if added_traj {
+            self.trajectory_version = self.trajectory_version.wrapping_add(1);
+        }
+        if batch_open {
+            end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+        } else if game_state_active {
+            game.renderer.set_suppress_draws(false);
+            game.renderer.set_state(ui_renderer_state);
+        }
+        if self.current_frame >= target {
+            self.pending_seek = None;
+        }
+        game.audio.set_output_enabled(prev_audio);
     }
 
     pub fn seek_to_frame(
@@ -633,6 +892,7 @@ impl ReplayPlayerState {
         classifier: &mut ObjectClassifier,
         settings: &ReplaySettings,
     ) {
+        self.pending_seek = None;
         let total = self.active_replay.frame_count();
         let target = target_frame.min(total);
         if target == self.current_frame {
@@ -671,11 +931,12 @@ impl ReplayPlayerState {
 
         let mut game_state_active = used_sim;
         let mut batch_open = false;
+        let mut added_traj = false;
 
         for f in start..target {
-            let Some(frame_data) = self.active_replay.get_frame(f).cloned() else {
+            if self.active_replay.get_frame(f).is_none() {
                 break;
-            };
+            }
             let next_f = f + 1;
             let is_last = next_f == target;
             let can_suppress = !is_last && game.room.show_colour && game.auto_draw;
@@ -694,7 +955,13 @@ impl ReplayPlayerState {
                 game_state_active = true;
             }
 
-            if let Some(err) = step_replay_frame_in_batch(game, &frame_data, can_suppress) {
+            let step_err = {
+                let Some(frame_data) = self.active_replay.get_frame(f) else {
+                    break;
+                };
+                step_replay_frame_in_batch(game, frame_data, can_suppress)
+            };
+            if let Some(err) = step_err {
                 if batch_open {
                     end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
                     batch_open = false;
@@ -710,10 +977,13 @@ impl ReplayPlayerState {
             }
 
             self.current_frame = next_f;
-            self.record_trajectory_point(self.current_frame, game, classifier, settings);
+            if self.try_record_trajectory_point(self.current_frame, game, classifier, settings) {
+                added_traj = true;
+            }
 
+            let allow_near = next_f + 180 >= target;
             let needs_full_ckpt =
-                (!game.room.show_colour || !game.auto_draw) && self.will_store_checkpoint(next_f);
+                (!game.room.show_colour || !game.auto_draw) && self.will_store_checkpoint(next_f, allow_near);
 
             if is_last && batch_open {
                 end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
@@ -729,13 +999,16 @@ impl ReplayPlayerState {
             }
 
             if game.room.show_colour && game.auto_draw {
-                let ren = if is_last || !game_state_active {
-                    renderer_state.clone()
+                let ren_opt = if is_last || !game_state_active {
+                    Some(&*renderer_state)
                 } else {
-                    game.renderer.state()
+                    None
                 };
-                self.store_sim_checkpoint(next_f, game, &ren);
+                self.store_sim_checkpoint(next_f, game, ren_opt, allow_near);
             }
+        }
+        if added_traj {
+            self.trajectory_version = self.trajectory_version.wrapping_add(1);
         }
         if batch_open {
             end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
@@ -861,12 +1134,16 @@ impl ReplayPlayerState {
         let budget_start = Instant::now();
         let interval = self.keyframe_interval();
         let mut stepped = 0usize;
+        let mut added_traj = false;
 
-        while scan.next_frame < total && (stepped == 0 || budget_start.elapsed() < budget) {
-            let Some(frame_data) = self.active_replay.get_frame(scan.next_frame).cloned() else {
-                break;
+        while scan.next_frame < total && (stepped == 0 || (stepped & 3) != 0 || budget_start.elapsed() < budget) {
+            let step_err = {
+                let Some(frame_data) = self.active_replay.get_frame(scan.next_frame) else {
+                    break;
+                };
+                step_replay_frame_in_batch(game, frame_data, true)
             };
-            if let Some(err) = step_replay_frame_in_batch(game, &frame_data, true) {
+            if let Some(err) = step_err {
                 self.err_string = Some(err);
                 scan.next_frame = total;
                 break;
@@ -874,15 +1151,19 @@ impl ReplayPlayerState {
             let next_f = scan.next_frame + 1;
             scan.next_frame = next_f;
             stepped += 1;
-            self.record_trajectory_point(next_f, game, classifier, settings);
+            if self.try_record_trajectory_point(next_f, game, classifier, settings) {
+                added_traj = true;
+            }
 
             if next_f % interval == 0 && !self.keyframes.iter().any(|(f, _)| *f == next_f) {
                 let snap = Rc::new(SimSnapshot::capture(game, game.renderer.state()));
-                self.keyframes.push((next_f, ReplayCheckpoint::Sim(snap)));
-                self.keyframes.sort_by_key(|(f, _)| *f);
+                self.push_keyframe(next_f, ReplayCheckpoint::Sim(snap));
             }
         }
 
+        if added_traj {
+            self.trajectory_version = self.trajectory_version.wrapping_add(1);
+        }
         if scan.next_frame < total {
             scan.cursor = Rc::new(SimSnapshot::capture(game, game.renderer.state()));
             self.scan_state = Some(scan);
@@ -922,12 +1203,34 @@ impl ReplayPlayerState {
             }
         }
 
-        // Background trajectory scan runs smoothly in SimSnapshot time slices without flicker
-        if settings.show_trajectory && self.scan_state.is_some() && (!self.playing || !client_settings.low_end_mode) {
-            let budget = if self.playing || client_settings.low_end_mode {
-                Duration::from_micros(2000)
+        if let Some(target_seek) = self.pending_seek {
+            let seek_budget = if client_settings.low_end_mode {
+                Duration::from_millis(8)
             } else {
-                Duration::from_micros(5000)
+                Duration::from_millis(20)
+            };
+            self.step_pending_seek(
+                target_seek,
+                seek_budget,
+                game,
+                renderer_state,
+                ui_renderer_state,
+                ui_width,
+                ui_height,
+                classifier,
+                settings,
+            );
+        } else if settings.show_trajectory
+            && self.scan_state.is_some()
+            && (!self.playing || !client_settings.low_end_mode)
+        {
+            // Background trajectory scan runs smoothly in SimSnapshot time slices without flicker
+            let budget = if client_settings.low_end_mode {
+                Duration::from_millis(2)
+            } else if self.playing {
+                Duration::from_millis(6)
+            } else {
+                Duration::from_millis(16)
             };
             self.tick_background_scan(game, renderer_state, ui_renderer_state, classifier, settings, budget);
         }
@@ -970,6 +1273,7 @@ impl ReplayPlayerState {
             let shift = frame.io().key_shift;
             let step = if shift { 10 } else { 1 };
             if frame.is_key_pressed(imgui::Key::Space) {
+                self.pending_seek = None;
                 if self.current_frame >= self.active_replay.frame_count() && !self.playing {
                     self.seek_to_frame(0, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
                 }
@@ -983,23 +1287,26 @@ impl ReplayPlayerState {
                 }
             } else if frame.is_key_pressed(imgui::Key::LeftArrow) || frame.is_key_pressed(imgui::Key::Comma) {
                 self.playing = false;
+                self.pending_seek = None;
                 game.audio.set_output_enabled(false);
                 let t = self.current_frame.saturating_sub(step);
                 self.seek_to_frame(t, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
             } else if frame.is_key_pressed(imgui::Key::RightArrow) || frame.is_key_pressed(imgui::Key::Period) {
                 self.playing = false;
+                self.pending_seek = None;
                 game.audio.set_output_enabled(false);
                 let t = (self.current_frame + step).min(self.active_replay.frame_count());
                 self.seek_to_frame(t, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
             } else if frame.is_key_pressed(imgui::Key::Home) {
                 self.playing = false;
+                self.pending_seek = None;
                 game.audio.set_output_enabled(false);
                 self.seek_to_frame(0, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
             } else if frame.is_key_pressed(imgui::Key::End) {
                 self.playing = false;
                 game.audio.set_output_enabled(false);
                 let t = self.active_replay.frame_count();
-                self.seek_to_frame(t, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
+                self.request_seek_to_frame(t, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
             }
         }
 
@@ -1099,7 +1406,22 @@ impl ReplayPlayerState {
                 }
 
                 let total = self.active_replay.frame_count();
-                if let Some(ref scan) = self.scan_state {
+                if let Some(target_seek) = self.pending_seek {
+                    let frac = if target_seek > 0 {
+                        (self.current_frame as f32 / target_seek as f32).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let avail = frame.content_region_avail()[0];
+                    ProgressBar::new(frac)
+                        .size([(avail - 68.0).max(120.0), 18.0])
+                        .overlay_text(format!("{}: {}/{}", tr(lang, "Seeking", "Перемотка"), self.current_frame, target_seek))
+                        .build(frame);
+                    frame.same_line();
+                    if frame.small_button(format!("{}###btn_rp_cancel_seek", tr(lang, "Cancel", "Отмена"))) {
+                        self.pending_seek = None;
+                    }
+                } else if let Some(ref scan) = self.scan_state {
                     let frac = if total > 0 { scan.next_frame as f32 / total as f32 } else { 1.0 };
                     let avail = frame.content_region_avail()[0];
                     ProgressBar::new(frac)
@@ -1126,18 +1448,19 @@ impl ReplayPlayerState {
                 ));
 
                 // Timeline Scrubber
-                let mut scrub = self.current_frame as i32;
+                let shown_frame = self.pending_seek.unwrap_or(self.current_frame);
+                let mut scrub = shown_frame as i32;
                 let max_f = total as i32;
                 frame.set_next_item_width(-1.0);
                 if frame
                     .slider_config("##timeline_scrubber", 0, max_f.max(0))
-                    .display_format(format!("{} / {}", self.current_frame, total))
+                    .display_format(format!("{} / {}", shown_frame, total))
                     .build(&mut scrub)
                 {
                     if self.has_loaded_replay {
                         self.playing = false;
                         game.audio.set_output_enabled(false);
-                        self.seek_to_frame(
+                        self.request_seek_to_frame(
                             scrub.max(0) as usize,
                             game,
                             renderer_state,
@@ -1216,7 +1539,7 @@ impl ReplayPlayerState {
                 if frame.button_with_size(">|", [32.0, btn_h]) && self.has_loaded_replay {
                     self.playing = false;
                     game.audio.set_output_enabled(false);
-                    self.seek_to_frame(total, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
+                    self.request_seek_to_frame(total, game, renderer_state, ui_renderer_state, ui_width, ui_height, classifier, settings);
                 }
 
                 // Secondary controls row
@@ -1237,6 +1560,7 @@ impl ReplayPlayerState {
                 {
                     if let Some(base_sim) = self.base_sim_snapshot.as_ref().map(Rc::clone) {
                         self.playing = false;
+                        self.pending_seek = None;
                         game.audio.set_output_enabled(false);
                         self.trajectory = vec![None; total + 1];
                         self.trajectory_version = self.trajectory_version.wrapping_add(1);

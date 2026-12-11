@@ -21,6 +21,7 @@ use crate::{
     math::Real,
     render::{BlendType, Fog, Light, Renderer, Scaling},
     tile::Tile,
+    util::Shared,
 };
 use image::RgbaImage;
 use ramen::window::Cursor;
@@ -526,7 +527,7 @@ impl Game {
 
     pub fn screen_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let fname = expect_args!(args, [string])?;
-        if self.speculative_sim {
+        if self.speculative_sim || self.use_vfs() {
             return Ok(Default::default());
         }
         self.renderer.flush_queue();
@@ -542,7 +543,7 @@ impl Game {
 
     pub fn screen_save_part(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (fname, x, y, w, h) = expect_args!(args, [string, int, int, int, int])?;
-        if self.speculative_sim {
+        if self.speculative_sim || self.use_vfs() {
             return Ok(Default::default());
         }
         let x = x.max(0);
@@ -2489,7 +2490,7 @@ impl Game {
 
     pub fn surface_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, fname) = expect_args!(args, [int, string])?;
-        if self.speculative_sim {
+        if self.speculative_sim || self.use_vfs() {
             return Ok(Default::default());
         }
         if Some(surf_id) == self.surface_target {
@@ -2510,7 +2511,7 @@ impl Game {
 
     pub fn surface_save_part(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (surf_id, fname, x, y, w, h) = expect_args!(args, [int, string, int, int, int, int])?;
-        if self.speculative_sim {
+        if self.speculative_sim || self.use_vfs() {
             return Ok(Default::default());
         }
         if Some(surf_id) == self.surface_target {
@@ -5824,10 +5825,15 @@ impl Game {
 
     pub fn game_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let fname = expect_args!(args, [string])?;
-        if self.speculative_sim {
+        let save = GMSave::from_game(self);
+        if self.use_vfs() {
+            let mut buf = Vec::from([0x1d_u8, 0x02, 0x00, 0x00]);
+            bincode::serialize_into(&mut buf, &save)
+                .map_err(|e| gml::Error::FunctionError("game_save".into(), format!("{}", e)))?;
+            let path = file::to_path(&fname);
+            self.vfs_write_file(file::speculative_key(path.as_ref()), buf);
             return Ok(Default::default());
         }
-        let save = GMSave::from_game(self);
         let mut file = std::fs::File::create(file::to_path(&fname).as_ref())
             .map(std::io::BufWriter::new)
             .map_err(|e| gml::Error::FunctionError("game_save".into(), format!("{}", e)))?;
@@ -5951,13 +5957,29 @@ impl Game {
             1 => file::AccessMode::Write,
             2 | _ => file::AccessMode::Special,
         };
-        match self.binary_files.add_from(|| {
-            if self.speculative_sim && !matches!(mode, file::AccessMode::Read) {
-                Ok(file::BinaryHandle::open_scratch(file::to_path(&filename).as_ref(), mode)?)
-            } else {
-                Ok(file::BinaryHandle::open(file::to_path(&filename).as_ref(), mode)?)
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            let key = file::speculative_key(path.as_ref());
+            let existing = match self.vfs_read_file(path.as_ref()) {
+                Ok(ex) => ex,
+                Err(e) => return Err(gml::Error::FunctionError("file_bin_open".into(), e.to_string())),
+            };
+            let existed = existing.is_some();
+            // GM8 does not truncate an existing file on file_bin_open(..., 1); only file_bin_rewrite truncates.
+            let data = existing.unwrap_or_default();
+            if !existed {
+                self.vfs_write_file(key.clone(), Vec::new());
             }
-        }) {
+            let writable = !matches!(mode, file::AccessMode::Read) || !existed;
+            return match self
+                .binary_files
+                .add_from(|| Ok(file::BinaryHandle::open_scratch_bytes(data.clone(), Some(key.clone()), writable)))
+            {
+                Ok(i) => Ok((i + 1).into()),
+                Err(e) => Err(gml::Error::FunctionError("file_bin_open".into(), e.to_string())),
+            };
+        }
+        match self.binary_files.add_from(|| Ok(file::BinaryHandle::open(file::to_path(&filename).as_ref(), mode)?)) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_bin_open".into(), e.to_string())),
         }
@@ -5979,6 +6001,15 @@ impl Game {
             .get_mut(handle - 1)
             .map_or(Err(file::Error::InvalidFile(handle)), |f| f.flush())
             .map_err(|e| gml::Error::FunctionError("file_bin_close".into(), e.to_string()))?;
+
+        let commit = if self.use_vfs() {
+            self.binary_files.get(handle - 1).and_then(|f| f.take_scratch_commit())
+        } else {
+            None
+        };
+        if let Some((key, data)) = commit {
+            self.vfs_write_file(key, data);
+        }
 
         if self.binary_files.remove(handle - 1).is_some() {
             Ok(Default::default())
@@ -6033,6 +6064,20 @@ impl Game {
 
     pub fn file_text_open_read(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            return match self.vfs_read_file(path.as_ref()) {
+                Ok(Some(bytes)) => match self
+                    .text_files
+                    .add_from(|| Ok(file::TextHandle::open_scratch_bytes(bytes.clone(), None, false, false)))
+                {
+                    Ok(i) => Ok((i + 1).into()),
+                    Err(e) => Err(gml::Error::FunctionError("file_text_open_read".into(), e.to_string())),
+                },
+                Ok(None) => Ok((-1).into()),
+                Err(e) => Err(gml::Error::FunctionError("file_text_open_read".into(), e.to_string())),
+            };
+        }
         use std::error::Error as _; // for .source() trait method
 
         match self.text_files.add_from(|| Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Read)?)) {
@@ -6050,14 +6095,18 @@ impl Game {
 
     pub fn file_text_open_write(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
-        let speculative = self.speculative_sim;
-        match self.text_files.add_from(|| {
-            if speculative {
-                Ok(file::TextHandle::open_scratch(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)
-            } else {
-                Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)
-            }
-        }) {
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            let key = file::speculative_key(path.as_ref());
+            return match self
+                .text_files
+                .add_from(|| Ok(file::TextHandle::open_scratch_bytes(Vec::new(), Some(key.clone()), false, true)))
+            {
+                Ok(i) => Ok((i + 1).into()),
+                Err(e) => Err(gml::Error::FunctionError("file_text_open_write".into(), e.to_string())),
+            };
+        }
+        match self.text_files.add_from(|| Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Write)?)) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_text_open_write".into(), e.to_string())),
         }
@@ -6065,14 +6114,22 @@ impl Game {
 
     pub fn file_text_open_append(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
-        let speculative = self.speculative_sim;
-        match self.text_files.add_from(|| {
-            if speculative {
-                Ok(file::TextHandle::open_scratch(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)
-            } else {
-                Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)
-            }
-        }) {
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            let key = file::speculative_key(path.as_ref());
+            let data = match self.vfs_read_file(path.as_ref()) {
+                Ok(d) => d.unwrap_or_default(),
+                Err(e) => return Err(gml::Error::FunctionError("file_text_open_append".into(), e.to_string())),
+            };
+            return match self
+                .text_files
+                .add_from(|| Ok(file::TextHandle::open_scratch_bytes(data.clone(), Some(key.clone()), true, true)))
+            {
+                Ok(i) => Ok((i + 1).into()),
+                Err(e) => Err(gml::Error::FunctionError("file_text_open_append".into(), e.to_string())),
+            };
+        }
+        match self.text_files.add_from(|| Ok(file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Special)?)) {
             Ok(i) => Ok((i + 1).into()),
             Err(e) => Err(gml::Error::FunctionError("file_text_open_append".into(), e.to_string())),
         }
@@ -6087,6 +6144,15 @@ impl Game {
             .get_mut(handle - 1)
             .map_or(Err(file::Error::InvalidFile(handle)), |f| f.flush())
             .map_err(|e| gml::Error::FunctionError("file_text_close".into(), e.to_string()))?;
+
+        let commit = if self.use_vfs() {
+            self.text_files.get(handle - 1).and_then(|f| f.take_scratch_commit())
+        } else {
+            None
+        };
+        if let Some((key, data)) = commit {
+            self.vfs_write_file(key, data);
+        }
 
         // NB: Beware the short-circuit evaluation here - .remove() MUST be called!
         if self.text_files.remove(handle - 1).is_some() || (1..=c).contains(&handle) {
@@ -6171,6 +6237,24 @@ impl Game {
 
     pub fn file_open_read(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            match self.vfs_read_file(path.as_ref()) {
+                Ok(Some(bytes)) => {
+                    self.open_file.replace(file::TextHandle::open_scratch_bytes(bytes, None, false, false));
+                },
+                Ok(None) => {
+                    self.open_file.take();
+                },
+                Err(e) => {
+                    self.open_file.take();
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(gml::Error::FunctionError("file_open_read".into(), e.to_string()));
+                    }
+                },
+            }
+            return Ok(Default::default());
+        }
         match file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Read) {
             Ok(f) => {
                 self.open_file.replace(f);
@@ -6187,6 +6271,12 @@ impl Game {
 
     pub fn file_open_write(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            let key = file::speculative_key(path.as_ref());
+            self.open_file.replace(file::TextHandle::open_scratch_bytes(Vec::new(), Some(key), false, true));
+            return Ok(Default::default());
+        }
         match file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Write) {
             Ok(f) => {
                 self.open_file.replace(f);
@@ -6201,6 +6291,19 @@ impl Game {
 
     pub fn file_open_append(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            let key = file::speculative_key(path.as_ref());
+            let data = match self.vfs_read_file(path.as_ref()) {
+                Ok(d) => d.unwrap_or_default(),
+                Err(e) => {
+                    self.open_file.take();
+                    return Err(gml::Error::FunctionError("file_open_append".into(), e.to_string()));
+                },
+            };
+            self.open_file.replace(file::TextHandle::open_scratch_bytes(data, Some(key), true, true));
+            return Ok(Default::default());
+        }
         match file::TextHandle::open(file::to_path(&filename).as_ref(), file::AccessMode::Special) {
             Ok(f) => {
                 self.open_file.replace(f);
@@ -6216,9 +6319,17 @@ impl Game {
     pub fn file_close(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
         match self.open_file.take() {
-            Some(mut f) => match f.flush() {
-                Ok(()) => Ok(Default::default()),
-                Err(e) => Err(gml::Error::FunctionError("file_close".into(), e.to_string())),
+            Some(mut f) => {
+                if self.use_vfs() {
+                    if let Some((key, data)) = f.take_scratch_commit() {
+                        self.vfs_write_file(key, data);
+                    }
+                    return Ok(Default::default());
+                }
+                match f.flush() {
+                    Ok(()) => Ok(Default::default()),
+                    Err(e) => Err(gml::Error::FunctionError("file_close".into(), e.to_string())),
+                }
             },
             None => Ok(Default::default()),
         }
@@ -6290,14 +6401,24 @@ impl Game {
 
     pub fn file_exists(&self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [any]).map(|x| match x {
-            Value::Str(s) => file::file_exists(file::to_path(&self.decode_str(s.as_ref())).as_ref()).into(),
+            Value::Str(s) => {
+                let decoded = self.decode_str(s.as_ref());
+                let path = file::to_path(&decoded);
+                if self.use_vfs() {
+                    self.vfs_file_exists(path.as_ref()).into()
+                } else {
+                    file::file_exists(path.as_ref()).into()
+                }
+            },
             Value::Real(_) => gml::FALSE.into(),
         })
     }
 
-    pub fn file_delete(&self, args: &[Value]) -> gml::Result<Value> {
+    pub fn file_delete(&mut self, args: &[Value]) -> gml::Result<Value> {
         let filename = expect_args!(args, [string])?;
-        if self.speculative_sim {
+        if self.use_vfs() {
+            let path = file::to_path(&filename);
+            self.vfs_delete_file(file::speculative_key(path.as_ref()));
             return Ok(Default::default());
         }
         match file::delete(file::to_path(&filename).as_ref()) {
@@ -6306,9 +6427,17 @@ impl Game {
         }
     }
 
-    pub fn file_rename(&self, args: &[Value]) -> gml::Result<Value> {
+    pub fn file_rename(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (from, to) = expect_args!(args, [string, string])?;
-        if self.speculative_sim {
+        if self.use_vfs() {
+            let from_path = file::to_path(&from);
+            let to_path = file::to_path(&to);
+            if !self.vfs_file_exists(to_path.as_ref()) {
+                if let Ok(Some(bytes)) = self.vfs_read_file(from_path.as_ref()) {
+                    self.vfs_write_file(file::speculative_key(to_path.as_ref()), bytes);
+                    self.vfs_delete_file(file::speculative_key(from_path.as_ref()));
+                }
+            }
             return Ok(Default::default());
         }
         if file::rename(file::to_path(&from).as_ref(), file::to_path(&to).as_ref()).is_err() {
@@ -6318,9 +6447,14 @@ impl Game {
         Ok(Default::default())
     }
 
-    pub fn file_copy(&self, args: &[Value]) -> gml::Result<Value> {
+    pub fn file_copy(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (from, to) = expect_args!(args, [string, string])?;
-        if self.speculative_sim {
+        if self.use_vfs() {
+            let from_path = file::to_path(&from);
+            let to_path = file::to_path(&to);
+            if let Ok(Some(bytes)) = self.vfs_read_file(from_path.as_ref()) {
+                self.vfs_write_file(file::speculative_key(to_path.as_ref()), bytes);
+            }
             return Ok(Default::default());
         }
         if file::copy(file::to_path(&from).as_ref(), file::to_path(&to).as_ref()).is_err() {
@@ -6339,6 +6473,9 @@ impl Game {
 
     pub fn directory_create(&self, args: &[Value]) -> gml::Result<Value> {
         let path = expect_args!(args, [string])?;
+        if self.use_vfs() {
+            return Ok(Default::default());
+        }
         match file::dir_create(file::to_path(&path).as_ref()) {
             Ok(()) => Ok(Default::default()),
             Err(e) => Err(gml::Error::FunctionError("directory_create".into(), e.to_string())),
@@ -6660,8 +6797,17 @@ impl Game {
     pub fn ini_open(&mut self, args: &[Value]) -> gml::Result<Value> {
         let name = expect_args!(args, [bytes])?;
         let name_str = self.decode_str(name.as_ref());
-        if file::file_exists(&file::to_path(&name_str)) {
-            match ini::Ini::load_from_file(name_str.as_ref()) {
+        let path = file::to_path(&name_str);
+        if self.use_vfs() {
+            let ini = match self.vfs_read_file(path.as_ref()) {
+                Ok(Some(bytes)) => ini::Ini::load_from_str(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
+                Ok(None) | Err(_) => ini::Ini::new(),
+            };
+            self.open_ini = Some((ini, name));
+            return Ok(Default::default());
+        }
+        if file::file_exists(path.as_ref()) {
+            match ini::Ini::load_from_file(path.as_ref()) {
                 Ok(ini) => {
                     self.open_ini = Some((ini, name));
                     Ok(Default::default())
@@ -6676,8 +6822,15 @@ impl Game {
 
     pub fn ini_close(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
-        if self.speculative_sim {
-            self.open_ini = None;
+        if self.use_vfs() {
+            if let Some((ini, path)) = self.open_ini.take() {
+                let mut buf = Vec::new();
+                if ini.write_to(&mut buf).is_ok() {
+                    let decoded = self.decode_str(path.as_ref());
+                    let p = file::to_path(&decoded);
+                    self.vfs_write_file(file::speculative_key(p.as_ref()), buf);
+                }
+            }
             return Ok(Default::default());
         }
         match self.open_ini.as_ref() {
@@ -8361,6 +8514,7 @@ impl Game {
         if let Some(src) = self.assets.sprites.get_asset(src_id) {
             let src_frames = src.frames.clone();
             if let Some(dst) = self.assets.sprites.get_asset_mut(dst_id) {
+                let (dst_origin_x, dst_origin_y) = (dst.origin_x, dst.origin_y);
                 for (dst_frame, src_frame) in dst.frames.iter_mut().zip(src_frames.iter().cycle()) {
                     let src_data = self.renderer.dump_sprite(src_frame.atlas_ref);
                     let mut dst_data = self.renderer.dump_sprite(dst_frame.atlas_ref);
@@ -8394,8 +8548,8 @@ impl Game {
                             dst_data,
                             dst_frame.width as _,
                             dst_frame.height as _,
-                            dst.origin_x,
-                            dst.origin_y,
+                            dst_origin_x,
+                            dst_origin_y,
                         )
                         .map_err(|e| gml::Error::FunctionError("sprite_set_alpha_from_sprite".into(), e))?;
                 }
@@ -8438,7 +8592,7 @@ impl Game {
                 .map_err(|e| gml::Error::FunctionError("sprite_create_from_screen".into(), e.into()))?,
         }];
         let sprite_id = self.assets.sprites.len();
-        self.assets.sprites.push(Some(Box::new(asset::Sprite {
+        self.assets.sprites.push(Some(Shared::new(asset::Sprite {
             name: format!("__newsprite{}", sprite_id).into(),
             frames,
             bbox_left: colliders[0].bbox_left,
@@ -8491,17 +8645,18 @@ impl Game {
             sprite.revision = asset::sprite::next_sprite_revision();
             // upload frame
             let image = images.pop().unwrap();
+            let (spr_w, spr_h, spr_ox, spr_oy) = (sprite.width as _, sprite.height as _, sprite.origin_x, sprite.origin_y);
             sprite.frames.push(asset::sprite::Frame {
-                width: sprite.width as _,
-                height: sprite.height as _,
+                width: spr_w,
+                height: spr_h,
                 atlas_ref: self
                     .renderer
                     .upload_sprite(
                         image.into_raw().into_boxed_slice(),
-                        sprite.width as _,
-                        sprite.height as _,
-                        sprite.origin_x,
-                        sprite.origin_y,
+                        spr_w as i32,
+                        spr_h as i32,
+                        spr_ox,
+                        spr_oy,
                     )
                     .map_err(|e| gml::Error::FunctionError("sprite_add_from_screen".into(), e.into()))?,
             });
@@ -8547,7 +8702,7 @@ impl Game {
                     .map_err(|e| gml::Error::FunctionError("sprite_create_from_surface".into(), e.into()))?,
             }];
             let sprite_id = self.assets.sprites.len();
-            self.assets.sprites.push(Some(Box::new(asset::Sprite {
+            self.assets.sprites.push(Some(Shared::new(asset::Sprite {
                 name: format!("__newsprite{}", sprite_id).into(),
                 frames,
                 bbox_left: colliders[0].bbox_left,
@@ -8610,17 +8765,19 @@ impl Game {
                 sprite.revision = asset::sprite::next_sprite_revision();
                 // upload frame
                 let image = images.pop().unwrap();
+                let (spr_w, spr_h, spr_ox, spr_oy) =
+                    (sprite.width as _, sprite.height as _, sprite.origin_x, sprite.origin_y);
                 sprite.frames.push(asset::sprite::Frame {
-                    width: sprite.width as _,
-                    height: sprite.height as _,
+                    width: spr_w,
+                    height: spr_h,
                     atlas_ref: self
                         .renderer
                         .upload_sprite(
                             image.into_raw().into_boxed_slice(),
-                            sprite.width as _,
-                            sprite.height as _,
-                            sprite.origin_x,
-                            sprite.origin_y,
+                            spr_w as i32,
+                            spr_h as i32,
+                            spr_ox,
+                            spr_oy,
                         )
                         .map_err(|e| gml::Error::FunctionError("sprite_add_from_surface".into(), e.into()))?,
                 });
@@ -8670,7 +8827,7 @@ impl Game {
             })
             .collect::<gml::Result<_>>()?;
         let sprite_id = self.assets.sprites.len();
-        self.assets.sprites.push(Some(Box::new(asset::Sprite {
+        self.assets.sprites.push(Some(Shared::new(asset::Sprite {
             name: format!("__newsprite{}", sprite_id).into(),
             frames,
             bbox_left: colliders[0].bbox_left,
@@ -8728,7 +8885,7 @@ impl Game {
                 })
                 .collect::<gml::Result<_>>()?;
             if let Some(sprite) = self.assets.sprites.get_asset_mut(sprite_id) {
-                *sprite = Box::new(asset::Sprite {
+                **sprite = asset::Sprite {
                     name,
                     frames,
                     bbox_left: colliders[0].bbox_left,
@@ -8742,7 +8899,7 @@ impl Game {
                     origin_y,
                     per_frame_colliders: false,
                     revision: asset::sprite::next_sprite_revision(),
-                });
+                };
             }
             self.invalidate_bboxes_for_sprite(sprite_id);
             Ok(Default::default())
@@ -8803,7 +8960,7 @@ impl Game {
                         })
                     })
                     .collect::<gml::Result<_>>()?;
-                self.assets.sprites[dst_id as usize] = Some(Box::new(asset::Sprite {
+                self.assets.sprites[dst_id as usize] = Some(Shared::new(asset::Sprite {
                     name: src.name.clone(),
                     frames,
                     colliders: src.colliders.clone(),
@@ -8835,7 +8992,7 @@ impl Game {
 
     pub fn sprite_save(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, subimg, fname) = expect_args!(args, [int, int, string])?;
-        if self.speculative_sim {
+        if self.speculative_sim || self.use_vfs() {
             return Ok(Default::default());
         }
         if let Some(sprite) = self.assets.sprites.get_asset(sprite_id) {
@@ -8976,9 +9133,10 @@ impl Game {
             Some((Some(atlas_ref), w)) => (self.renderer.dump_sprite(atlas_ref), w),
             _ => return Ok(Default::default()),
         };
-        if let Some((Some(atlas_ref), dst_w, dst_h)) =
-            self.assets.backgrounds.get_asset_mut(dst_id).map(|bg| (bg.atlas_ref.as_mut(), bg.width, bg.height))
-        {
+        if let Some((Some(atlas_ref), dst_w, dst_h)) = self.assets.backgrounds.get_asset_mut(dst_id).map(|bg| {
+            let bg = &mut **bg;
+            (bg.atlas_ref.as_mut(), bg.width, bg.height)
+        }) {
             let mut dst = self.renderer.dump_sprite(*atlas_ref);
             self.renderer.delete_sprite(*atlas_ref);
             match self.gm_version {
@@ -9016,7 +9174,7 @@ impl Game {
         let mut image = RgbaImage::from_vec(width as _, height as _, rgba.into_vec()).unwrap();
         asset::sprite::process_image(&mut image, removeback, smooth, true);
         let background_id = self.assets.backgrounds.len();
-        self.assets.backgrounds.push(Some(Box::new(asset::Background {
+        self.assets.backgrounds.push(Some(Shared::new(asset::Background {
             name: format!("__newbackground{}", background_id).into(),
             width: width as _,
             height: height as _,
@@ -9044,7 +9202,7 @@ impl Game {
             let mut image = RgbaImage::from_vec(width as _, height as _, rgba.into_vec()).unwrap();
             asset::sprite::process_image(&mut image, removeback, smooth, true);
             let background_id = self.assets.backgrounds.len();
-            self.assets.backgrounds.push(Some(Box::new(asset::Background {
+            self.assets.backgrounds.push(Some(Shared::new(asset::Background {
                 name: format!("__newbackground{}", background_id).into(),
                 width: width as _,
                 height: height as _,
@@ -9066,7 +9224,7 @@ impl Game {
     pub fn background_create_color(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (w, h, col) = expect_args!(args, [int, int, int])?;
         let background_id = self.assets.backgrounds.len();
-        self.assets.backgrounds.push(Some(Box::new(asset::Background {
+        self.assets.backgrounds.push(Some(Shared::new(asset::Background {
             name: format!("__newbackground{}", background_id).into(),
             width: w as _,
             height: h as _,
@@ -9101,7 +9259,7 @@ impl Game {
             .upload_sprite(image.into_raw().into_boxed_slice(), width as _, height as _, 0, 0)
             .map_err(|e| gml::Error::FunctionError("background_add".into(), e.into()))?;
         let background_id = self.assets.backgrounds.len();
-        self.assets.backgrounds.push(Some(Box::new(asset::Background {
+        self.assets.backgrounds.push(Some(Shared::new(asset::Background {
             name: format!("__newbackground{}", background_id).into(),
             width,
             height,
@@ -9179,7 +9337,7 @@ impl Game {
                 .map_err(|e| gml::Error::FunctionError("background_duplicate".into(), e.into()))?;
             let dst_id = self.assets.backgrounds.len();
             let (width, height) = (src.width, src.height);
-            self.assets.backgrounds.push(Some(Box::new(asset::Background {
+            self.assets.backgrounds.push(Some(Shared::new(asset::Background {
                 name: format!("__newbackground{}", dst_id).into(),
                 width,
                 height,
@@ -9208,7 +9366,7 @@ impl Game {
                     ),
                     None => None,
                 };
-                self.assets.backgrounds[dst_id as usize] = Some(Box::new(asset::Background {
+                self.assets.backgrounds[dst_id as usize] = Some(Shared::new(asset::Background {
                     atlas_ref: dst_atlref,
                     width: src.width,
                     height: src.height,
@@ -9295,7 +9453,7 @@ impl Game {
         if matches!(handle, asset::sound::FileType::None) {
             return Ok((-1).into());
         }
-        self.assets.sounds.push(Some(Box::new(asset::Sound {
+        self.assets.sounds.push(Some(Shared::new(asset::Sound {
             name: format!("__newsound{}", sound_id).into(),
             handle,
             gml_kind: kind.into(),
@@ -9402,14 +9560,14 @@ impl Game {
 
     pub fn font_add_sprite(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (sprite_id, first, prop, sep) = expect_args!(args, [int, int, bool, int])?;
-        let assets = &mut *self.assets;
+        let assets = &mut self.assets;
         if let Some(sprite) = assets.sprites.get_asset(sprite_id) {
             let chars = asset::font::create_chars_from_sprite(sprite, prop, sep, &self.renderer);
             let font_id = assets.fonts.len();
             let first = first.clamp(0, 255) as _;
             let last = (first as usize + chars.len() - 1).min(255) as _;
             let tallest_char_height = sprite.height;
-            assets.fonts.push(Some(Box::new(asset::Font {
+            assets.fonts.push(Some(Shared::new(asset::Font {
                 name: format!("__newfont{}", font_id).into(),
                 sys_name: "".into(),
                 charset: 1,
@@ -9430,7 +9588,7 @@ impl Game {
 
     pub fn font_replace_sprite(&mut self, args: &[Value]) -> gml::Result<Value> {
         let (font_id, sprite_id, first, prop, sep) = expect_args!(args, [int, int, int, bool, int])?;
-        let assets = &mut *self.assets;
+        let assets = &mut self.assets;
         if let Some(font) = assets.fonts.get_asset_mut(font_id) {
             if let Some(sprite) = assets.sprites.get_asset(sprite_id) {
                 if font.own_graphics {
@@ -9654,7 +9812,7 @@ impl Game {
     pub fn path_add(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
         let path_id = self.assets.paths.len();
-        self.assets.paths.push(Some(Box::new(asset::Path {
+        self.assets.paths.push(Some(Shared::new(asset::Path {
             name: format!("__newpath{}", path_id).into(),
             points: Vec::new(),
             control_nodes: Default::default(),
@@ -9846,7 +10004,7 @@ impl Game {
     pub fn timeline_add(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
         let idx = self.assets.timelines.len();
-        self.assets.timelines.push(Some(Box::new(asset::Timeline {
+        self.assets.timelines.push(Some(Shared::new(asset::Timeline {
             name: format!("__newtimeline{}", idx).into(),
             moments: Default::default(),
         })));
@@ -10075,7 +10233,7 @@ impl Game {
         expect_args!(args, [])?;
         let id = self.assets.objects.len() as i32;
         let children = Default::default();
-        let object = Box::new(asset::Object {
+        let object = Shared::new(asset::Object {
             name: format!("__newobject{}", id).into(),
             solid: false,
             visible: true,
@@ -10262,7 +10420,7 @@ impl Game {
     pub fn room_add(&mut self, args: &[Value]) -> gml::Result<Value> {
         expect_args!(args, [])?;
         let room_id = self.assets.rooms.len();
-        self.assets.rooms.push(Some(Box::new(asset::Room {
+        self.assets.rooms.push(Some(Shared::new(asset::Room {
             name: format!("__newroom{}", room_id).into(),
             caption: "".into(),
             width: 640,

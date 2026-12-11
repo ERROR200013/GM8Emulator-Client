@@ -1,8 +1,8 @@
 use crate::{
     render::{
         atlas::{AtlasBuilder, AtlasRect, AtlasRef},
-        mat4mult, BlendType, Fog, Light, PrimitiveBuilder, PrimitiveShape, PrimitiveType, RendererOptions,
-        RendererTrait, SavedTexture, Scaling, Vertex, VertexBuffer,
+        mat4mult, BlendType, DynamicTextureSnapshot, Fog, Light, PrimitiveBuilder, PrimitiveShape, PrimitiveType,
+        RendererOptions, RendererTrait, SavedTexture, Scaling, Vertex, VertexBuffer,
     },
     types::Colour,
 };
@@ -10,6 +10,7 @@ use ramen::{connection::Connection, window::Window};
 use rect_packer::DensePacker;
 use std::{
     any::Any,
+    collections::{HashMap, VecDeque},
     f64::consts::PI,
     ffi::CStr,
     mem::{offset_of, size_of},
@@ -213,7 +214,29 @@ pub struct RendererImpl {
 
     current_dynamic_texture_id: u64,
     next_dynamic_texture_id: u64,
-    cached_dynamic_textures: Option<(u64, Rc<[Option<SavedTexture>]>)>,
+    dynamic_slot_versions: Vec<u64>,
+    dynamic_slot_cache: Vec<Option<Rc<SavedTexture>>>,
+    current_surface_atlas_id: Option<u32>,
+    parked_textures: HashMap<u64, ParkedGlTexture>,
+    parked_order: VecDeque<u64>,
+    parked_bytes: usize,
+    cached_dynamic_textures: Option<(u64, DynamicTextureSnapshot)>,
+}
+
+const MAX_PARKED_TEXTURES: usize = 128;
+const MAX_PARKED_BYTES: usize = 192 * 1024 * 1024;
+
+struct ParkedGlTexture {
+    tex_id: GLuint,
+    fbo_id: GLuint,
+    zbuf_id: Option<GLuint>,
+    bytes: usize,
+}
+
+impl Drop for RendererImpl {
+    fn drop(&mut self) {
+        self.clear_parked_textures();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -670,6 +693,12 @@ impl RendererImpl {
 
                 current_dynamic_texture_id: 1,
                 next_dynamic_texture_id: 2,
+                dynamic_slot_versions: vec![],
+                dynamic_slot_cache: vec![],
+                current_surface_atlas_id: None,
+                parked_textures: HashMap::new(),
+                parked_order: VecDeque::new(),
+                parked_bytes: 0,
                 cached_dynamic_textures: None,
 
                 gl,
@@ -804,6 +833,9 @@ impl RendererImpl {
     /// Updates the renderer state.
     /// Call this before doing any drawing.
     fn update_render_state(&mut self) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         if self.render_state_updated && self.queue_render_state != self.next_render_state {
             self.flush_queue();
             // update the viewproj matrix before doing any cloning
@@ -864,6 +896,9 @@ impl RendererImpl {
     }
 
     fn setup_queue(&mut self, atlas_id: u32, queue_type: PrimitiveShape) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.update_render_state();
         if atlas_id != self.current_atlas || self.queue_type != queue_type {
             self.flush_queue();
@@ -873,14 +908,115 @@ impl RendererImpl {
     }
 
     fn push_primitive(&mut self, builder: &PrimitiveBuilder) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.setup_queue(builder.get_atlas_id(), builder.get_shape());
         self.vertex_queue.extend_from_slice(builder.get_vertices());
     }
 
-    fn mark_dynamic_textures_dirty(&mut self) {
-        self.current_dynamic_texture_id = self.next_dynamic_texture_id;
+    fn alloc_dynamic_version(&mut self) -> u64 {
+        let ver = self.next_dynamic_texture_id;
         self.next_dynamic_texture_id = self.next_dynamic_texture_id.wrapping_add(1).max(2);
+        ver
+    }
+
+    fn ensure_dynamic_slot_vecs(&mut self) {
+        let dyn_len = self.texture_ids.len().saturating_sub(self.stock_atlas_count as usize);
+        if self.dynamic_slot_versions.len() != dyn_len {
+            self.dynamic_slot_versions.resize(dyn_len, 0);
+        }
+        if self.dynamic_slot_cache.len() != dyn_len {
+            self.dynamic_slot_cache.resize(dyn_len, None);
+        }
+    }
+
+    fn mark_dynamic_textures_dirty(&mut self) {
+        self.current_dynamic_texture_id = self.alloc_dynamic_version();
         self.cached_dynamic_textures = None;
+    }
+
+    fn mark_dynamic_slot_dirty(&mut self, atlas_id: u32, prefilled: Option<Rc<SavedTexture>>) {
+        self.ensure_dynamic_slot_vecs();
+        if let Some(slot) = atlas_id.checked_sub(self.stock_atlas_count) {
+            let s = slot as usize;
+            if s < self.dynamic_slot_versions.len() {
+                let ver = self.alloc_dynamic_version();
+                self.dynamic_slot_versions[s] = ver;
+                self.dynamic_slot_cache[s] = prefilled;
+            }
+        }
+        self.mark_dynamic_textures_dirty();
+    }
+
+    fn clear_dynamic_slot(&mut self, atlas_id: u32) {
+        self.ensure_dynamic_slot_vecs();
+        if let Some(slot) = atlas_id.checked_sub(self.stock_atlas_count) {
+            let s = slot as usize;
+            if s < self.dynamic_slot_versions.len() {
+                self.dynamic_slot_versions[s] = 0;
+                self.dynamic_slot_cache[s] = None;
+            }
+        }
+        self.mark_dynamic_textures_dirty();
+    }
+
+    fn delete_gl_handles(&self, tex_id: Option<GLuint>, fbo_id: Option<GLuint>, zbuf_id: Option<GLuint>) {
+        unsafe {
+            if let Some(id) = tex_id {
+                self.gl.DeleteTextures(1, &id);
+            }
+            if let Some(id) = zbuf_id {
+                self.gl.DeleteTextures(1, &id);
+            }
+            if let Some(id) = fbo_id {
+                self.gl.DeleteFramebuffers(1, &id);
+            }
+        }
+    }
+
+    fn park_gl_texture(
+        &mut self,
+        ver: u64,
+        tex_id: GLuint,
+        fbo_id: GLuint,
+        zbuf_id: Option<GLuint>,
+        bytes: usize,
+    ) {
+        if ver == 0 || self.parked_textures.contains_key(&ver) {
+            self.delete_gl_handles(Some(tex_id), Some(fbo_id), zbuf_id);
+            return;
+        }
+        self.parked_textures.insert(ver, ParkedGlTexture { tex_id, fbo_id, zbuf_id, bytes });
+        self.parked_order.push_back(ver);
+        self.parked_bytes += bytes;
+        while self.parked_textures.len() > MAX_PARKED_TEXTURES || self.parked_bytes > MAX_PARKED_BYTES {
+            let Some(oldest) = self.parked_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.parked_textures.remove(&oldest) {
+                self.parked_bytes = self.parked_bytes.saturating_sub(evicted.bytes);
+                self.delete_gl_handles(Some(evicted.tex_id), Some(evicted.fbo_id), evicted.zbuf_id);
+            }
+        }
+    }
+
+    fn take_parked_texture(&mut self, ver: u64) -> Option<ParkedGlTexture> {
+        let parked = self.parked_textures.remove(&ver)?;
+        self.parked_bytes = self.parked_bytes.saturating_sub(parked.bytes);
+        if let Some(pos) = self.parked_order.iter().position(|&v| v == ver) {
+            self.parked_order.remove(pos);
+        }
+        Some(parked)
+    }
+
+    fn clear_parked_textures(&mut self) {
+        let parked_list: Vec<_> = self.parked_textures.drain().map(|(_, p)| p).collect();
+        for parked in parked_list {
+            self.delete_gl_handles(Some(parked.tex_id), Some(parked.fbo_id), parked.zbuf_id);
+        }
+        self.parked_order.clear();
+        self.parked_bytes = 0;
     }
 
     fn draw_buffer(&mut self, atlas_id: u32, shape: PrimitiveShape, buffer: &[Vertex]) {
@@ -919,7 +1055,11 @@ impl RendererImpl {
             );
         }
         if self.in_surface_target {
-            self.mark_dynamic_textures_dirty();
+            if let Some(aid) = self.current_surface_atlas_id {
+                self.mark_dynamic_slot_dirty(aid, None);
+            } else {
+                self.mark_dynamic_textures_dirty();
+            }
         }
     }
 }
@@ -1057,10 +1197,12 @@ impl RendererTrait for RendererImpl {
         origin_y: i32,
     ) -> Result<AtlasRef, String> {
         let atlas_ref = self.create_surface(width, height, false)?;
+        let mut uploaded_atlas_id = None;
         if let Some(rect) = self.get_rect_mut(atlas_ref) {
             rect.origin_x = origin_x as f32 / width as f32;
             rect.origin_y = origin_y as f32 / height as f32;
             let rect = *rect;
+            uploaded_atlas_id = Some(rect.atlas_id);
             if let Some(tex_id) = self.texture_ids.get(rect.atlas_id as usize).and_then(|o| *o) {
                 unsafe {
                     // store previous
@@ -1093,7 +1235,12 @@ impl RendererTrait for RendererImpl {
                 }
             }
         }
-        self.mark_dynamic_textures_dirty();
+        if let Some(aid) = uploaded_atlas_id {
+            let saved = Rc::new(SavedTexture { width, height, pixels: data, zbuf: None });
+            self.mark_dynamic_slot_dirty(aid, Some(saved));
+        } else {
+            self.mark_dynamic_textures_dirty();
+        }
         Ok(atlas_ref)
     }
 
@@ -1104,6 +1251,7 @@ impl RendererTrait for RendererImpl {
                 new_rect.origin_x = rect.origin_x;
                 new_rect.origin_y = rect.origin_y;
             }
+            let new_atlas_id = self.get_rect(sprite).map(|nr| nr.atlas_id);
             if let (Some(new_rect), Some(src_fbo), Some(dst_tex)) = (
                 self.get_rect(sprite).copied(),
                 self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| *o),
@@ -1141,7 +1289,11 @@ impl RendererTrait for RendererImpl {
                     }
                 }
             }
-            self.mark_dynamic_textures_dirty();
+            if let Some(aid) = new_atlas_id {
+                self.mark_dynamic_slot_dirty(aid, None);
+            } else {
+                self.mark_dynamic_textures_dirty();
+            }
             Ok(sprite)
         } else {
             Ok(AtlasRef(-1))
@@ -1159,23 +1311,27 @@ impl RendererTrait for RendererImpl {
             .and_then(|o: &mut Option<AtlasRect>| o.take())
         {
             if rect.atlas_id >= self.stock_atlas_count {
+                self.ensure_dynamic_slot_vecs();
                 let idx = rect.atlas_id as usize;
-                unsafe {
-                    if let Some(Some(tex_id)) = self.texture_ids.get(idx) {
-                        self.gl.DeleteTextures(1, tex_id);
-                        self.texture_ids[idx] = None;
+                let slot = idx - self.stock_atlas_count as usize;
+                let tex_id = self.texture_ids.get_mut(idx).and_then(Option::take);
+                let zbuf_id = self.zbuf_ids.get_mut(idx).and_then(Option::take);
+                let fbo_id = self.fbo_ids.get_mut(idx).and_then(Option::take);
+                let ver = self.dynamic_slot_versions.get(slot).copied().unwrap_or(0);
+                if ver != 0 {
+                    if let (Some(t), Some(f)) = (tex_id, fbo_id) {
+                        let px_bytes = (rect.w.max(1) as usize)
+                            * (rect.h.max(1) as usize)
+                            * if zbuf_id.is_some() { 8 } else { 4 };
+                        self.park_gl_texture(ver, t, f, zbuf_id, px_bytes);
+                    } else {
+                        self.delete_gl_handles(tex_id, fbo_id, zbuf_id);
                     }
-                    if let Some(Some(zbuf)) = self.zbuf_ids.get(idx) {
-                        self.gl.DeleteTextures(1, zbuf);
-                        self.zbuf_ids[idx] = None;
-                    }
-                    if let Some(Some(fbo)) = self.fbo_ids.get(idx) {
-                        self.gl.DeleteFramebuffers(1, fbo);
-                        self.fbo_ids[idx] = None;
-                    }
-                    debug_assert_eq!(self.gl.GetError(), 0);
+                } else {
+                    self.delete_gl_handles(tex_id, fbo_id, zbuf_id);
                 }
-                self.mark_dynamic_textures_dirty();
+                debug_assert_eq!(unsafe { self.gl.GetError() }, 0);
+                self.clear_dynamic_slot(rect.atlas_id);
             }
         }
     }
@@ -1226,7 +1382,11 @@ impl RendererTrait for RendererImpl {
                 }
             }
         }
-        self.mark_dynamic_textures_dirty();
+        if let Some(aid) = self.get_rect(atlas_ref).map(|rect| rect.atlas_id) {
+            self.mark_dynamic_slot_dirty(aid, None);
+        } else {
+            self.mark_dynamic_textures_dirty();
+        }
         Ok(atlas_ref)
     }
 
@@ -1328,17 +1488,19 @@ impl RendererTrait for RendererImpl {
             origin_x: 0.0,
             origin_y: 0.0,
         }));
-        self.mark_dynamic_textures_dirty();
+        self.mark_dynamic_slot_dirty(atlas_id, None);
         Ok(AtlasRef(id))
     }
 
     fn set_target(&mut self, atlas_ref: AtlasRef) {
         self.flush_queue();
-        if let Some((x, y, w, h, fbo_id)) = self
-            .get_rect(atlas_ref)
-            .and_then(|rect| self.fbo_ids.get(rect.atlas_id as usize).and_then(|o| o.map(|id| (rect.x, rect.y, rect.w, rect.h, id))))
-        {
+        if let Some((atlas_id, x, y, w, h, fbo_id)) = self.get_rect(atlas_ref).and_then(|rect| {
+            self.fbo_ids
+                .get(rect.atlas_id as usize)
+                .and_then(|o| o.map(|id| (rect.atlas_id, rect.x, rect.y, rect.w, rect.h, id)))
+        }) {
             self.in_surface_target = true;
+            self.current_surface_atlas_id = Some(atlas_id);
             unsafe {
                 self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo_id);
                 // set viewport here since set_view doesn't
@@ -1353,6 +1515,7 @@ impl RendererTrait for RendererImpl {
     fn reset_target(&mut self) {
         self.flush_queue();
         self.in_surface_target = false;
+        self.current_surface_atlas_id = None;
         unsafe {
             self.gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer.fbo);
             debug_assert_eq!(self.gl.GetError(), 0);
@@ -1445,7 +1608,8 @@ impl RendererTrait for RendererImpl {
 
                     debug_assert_eq!(self.gl.GetError(), 0);
                 }
-                self.mark_dynamic_textures_dirty();
+                let dest_atlas_id = dest_rect.atlas_id;
+                self.mark_dynamic_slot_dirty(dest_atlas_id, None);
             }
         }
     }
@@ -1766,8 +1930,10 @@ impl RendererTrait for RendererImpl {
         }
     }
 
-    fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>) {
-        if self.texture_ids.len() <= self.stock_atlas_count as usize {
+    fn dump_dynamic_textures_shared(&mut self) -> (u64, DynamicTextureSnapshot) {
+        self.ensure_dynamic_slot_vecs();
+        let stock = self.stock_atlas_count as usize;
+        if self.texture_ids.len() <= stock {
             return (self.current_dynamic_texture_id, Rc::from([]));
         }
         if let Some((cached_id, ref cached)) = self.cached_dynamic_textures {
@@ -1776,14 +1942,89 @@ impl RendererTrait for RendererImpl {
             }
         }
         self.flush_queue();
-        let rc: Rc<[Option<SavedTexture>]> = self.dump_dynamic_textures().into();
+        let dyn_len = self.texture_ids.len() - stock;
+        let mut out: Vec<Option<(u64, Rc<SavedTexture>)>> = Vec::with_capacity(dyn_len);
+        let mut prev_tex2d: Option<GLint> = None;
+
+        for s in 0..dyn_len {
+            let idx = stock + s;
+            let Some(tex_id) = self.texture_ids[idx] else {
+                self.dynamic_slot_versions[s] = 0;
+                self.dynamic_slot_cache[s] = None;
+                out.push(None);
+                continue;
+            };
+            if self.dynamic_slot_versions[s] == 0 {
+                self.dynamic_slot_versions[s] = self.alloc_dynamic_version();
+            }
+            let ver = self.dynamic_slot_versions[s];
+            if let Some(ref cached_tex) = self.dynamic_slot_cache[s] {
+                out.push(Some((ver, Rc::clone(cached_tex))));
+                continue;
+            }
+            let saved_opt = unsafe {
+                if prev_tex2d.is_none() {
+                    while self.gl.GetError() != 0 {}
+                    let mut p = 0;
+                    self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut p);
+                    prev_tex2d = Some(p);
+                }
+                self.gl.BindTexture(gl::TEXTURE_2D, tex_id);
+                let mut width = 0;
+                let mut height = 0;
+                self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_WIDTH, &mut width);
+                self.gl.GetTexLevelParameteriv(gl::TEXTURE_2D, 0, gl::TEXTURE_HEIGHT, &mut height);
+                if width <= 0 || height <= 0 {
+                    None
+                } else {
+                    let len = (width as usize) * (height as usize);
+                    let mut pixels: Vec<u8> = Vec::with_capacity(len * 4);
+                    pixels.set_len(len * 4);
+                    self.gl.GetTexImage(
+                        gl::TEXTURE_2D,
+                        0,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        pixels.as_mut_ptr().cast(),
+                    );
+                    let zbuf = if let Some(zbuf_id) = self.zbuf_ids[idx] {
+                        self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
+                        let mut zbuf: Vec<f32> = Vec::with_capacity(len);
+                        zbuf.set_len(len);
+                        self.gl.GetTexImage(
+                            gl::TEXTURE_2D,
+                            0,
+                            gl::DEPTH_COMPONENT,
+                            gl::FLOAT,
+                            zbuf.as_mut_ptr().cast(),
+                        );
+                        Some(zbuf.into_boxed_slice())
+                    } else {
+                        None
+                    };
+                    Some(Rc::new(SavedTexture { width, height, pixels: pixels.into_boxed_slice(), zbuf }))
+                }
+            };
+            self.dynamic_slot_cache[s] = saved_opt.clone();
+            out.push(saved_opt.map(|rc| (ver, rc)));
+        }
+        if let Some(p) = prev_tex2d {
+            unsafe {
+                self.gl.BindTexture(gl::TEXTURE_2D, p as _);
+                debug_assert_eq!(self.gl.GetError(), 0);
+            }
+        }
+        let rc: DynamicTextureSnapshot = out.into();
         self.cached_dynamic_textures = Some((self.current_dynamic_texture_id, Rc::clone(&rc)));
         (self.current_dynamic_texture_id, rc)
     }
 
     fn upload_dynamic_textures(&mut self, textures: &[Option<SavedTexture>]) {
         self.flush_queue();
+        self.clear_parked_textures();
         if textures.is_empty() && self.texture_ids.len() <= self.stock_atlas_count as usize {
+            self.dynamic_slot_versions.clear();
+            self.dynamic_slot_cache.clear();
             return;
         }
         unsafe {
@@ -1891,20 +2132,175 @@ impl RendererTrait for RendererImpl {
             self.current_atlas = u32::MAX;
             debug_assert_eq!(self.gl.GetError(), 0);
         }
+        self.dynamic_slot_versions.clear();
+        self.dynamic_slot_cache.clear();
+        for tex in textures {
+            if let Some(tex) = tex {
+                let ver = self.alloc_dynamic_version();
+                self.dynamic_slot_versions.push(ver);
+                self.dynamic_slot_cache.push(Some(Rc::new(tex.clone())));
+            } else {
+                self.dynamic_slot_versions.push(0);
+                self.dynamic_slot_cache.push(None);
+            }
+        }
         self.mark_dynamic_textures_dirty();
     }
 
-    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]) {
+    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &DynamicTextureSnapshot) {
+        self.ensure_dynamic_slot_vecs();
+        let stock = self.stock_atlas_count as usize;
         if tex_id != 0
             && self.current_dynamic_texture_id == tex_id
-            && self.texture_ids.len() == self.stock_atlas_count as usize + textures.len()
+            && self.texture_ids.len() == stock + textures.len()
         {
             return;
         }
-        self.upload_dynamic_textures(textures);
+        self.flush_queue();
+
+        let cur_dyn_len = self.texture_ids.len().saturating_sub(stock);
+        let target_len = textures.len();
+        let max_dyn = cur_dyn_len.max(target_len);
+        self.texture_ids.resize(stock + max_dyn, None);
+        self.fbo_ids.resize(stock + max_dyn, None);
+        self.zbuf_ids.resize(stock + max_dyn, None);
+        self.dynamic_slot_versions.resize(max_dyn, 0);
+        self.dynamic_slot_cache.resize(max_dyn, None);
+
+        unsafe {
+            while self.gl.GetError() != 0 {}
+            let mut prev_tex2d: GLint = 0;
+            let mut prev_read_fbo: GLint = 0;
+            self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut prev_tex2d);
+            self.gl.GetIntegerv(gl::READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
+
+            for s in 0..max_dyn {
+                let i = stock + s;
+                let target = textures.get(s).and_then(|o| o.as_ref());
+                if let Some((tver, _)) = target {
+                    if self.texture_ids[i].is_some() && self.dynamic_slot_versions[s] == *tver {
+                        continue;
+                    }
+                } else if self.texture_ids[i].is_none() {
+                    self.dynamic_slot_versions[s] = 0;
+                    self.dynamic_slot_cache[s] = None;
+                    continue;
+                }
+
+                // Retire current slot texture (park cleanly if it has a valid snapshot version).
+                if let Some(old_tex) = self.texture_ids[i].take() {
+                    let old_fbo = self.fbo_ids[i].take();
+                    let old_zbuf = self.zbuf_ids[i].take();
+                    let old_ver = self.dynamic_slot_versions[s];
+                    let old_bytes = self.dynamic_slot_cache[s]
+                        .as_ref()
+                        .map(|c| c.pixels.len() + c.zbuf.as_ref().map(|z| z.len() * 4).unwrap_or(0))
+                        .unwrap_or(0);
+                    if old_ver != 0 {
+                        if let Some(old_fbo) = old_fbo {
+                            self.park_gl_texture(old_ver, old_tex, old_fbo, old_zbuf, old_bytes);
+                        } else {
+                            self.delete_gl_handles(Some(old_tex), None, old_zbuf);
+                        }
+                    } else {
+                        self.delete_gl_handles(Some(old_tex), old_fbo, old_zbuf);
+                    }
+                }
+                self.dynamic_slot_versions[s] = 0;
+                self.dynamic_slot_cache[s] = None;
+
+                if let Some((tver, tex)) = target {
+                    if tex.width <= 0
+                        || tex.height <= 0
+                        || tex.pixels.len() < (tex.width as usize) * (tex.height as usize) * 4
+                    {
+                        continue;
+                    }
+                    if let Some(parked) = self.take_parked_texture(*tver) {
+                        self.texture_ids[i] = Some(parked.tex_id);
+                        self.fbo_ids[i] = Some(parked.fbo_id);
+                        self.zbuf_ids[i] = parked.zbuf_id;
+                    } else {
+                        let mut gl_tex = 0;
+                        self.gl.GenTextures(1, &mut gl_tex);
+                        self.gl.BindTexture(gl::TEXTURE_2D, gl_tex);
+                        self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as _);
+                        self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as _);
+                        self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::REPEAT as _);
+                        self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::REPEAT as _);
+                        self.gl.TexImage2D(
+                            gl::TEXTURE_2D,
+                            0,
+                            gl::RGBA as _,
+                            tex.width,
+                            tex.height,
+                            0,
+                            gl::RGBA,
+                            gl::UNSIGNED_BYTE,
+                            tex.pixels.as_ptr().cast(),
+                        );
+                        self.texture_ids[i] = Some(gl_tex);
+
+                        let mut gl_fbo = 0;
+                        self.gl.GenFramebuffers(1, &mut gl_fbo);
+                        self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, gl_fbo);
+                        self.gl.FramebufferTexture2D(
+                            gl::READ_FRAMEBUFFER,
+                            gl::COLOR_ATTACHMENT0,
+                            gl::TEXTURE_2D,
+                            gl_tex,
+                            0,
+                        );
+                        self.fbo_ids[i] = Some(gl_fbo);
+
+                        if let Some(zbuf) = tex.zbuf.as_ref() {
+                            if zbuf.len() >= (tex.width as usize) * (tex.height as usize) {
+                                let mut zbuf_id = 0;
+                                self.gl.GenTextures(1, &mut zbuf_id);
+                                self.gl.BindTexture(gl::TEXTURE_2D, zbuf_id);
+                                self.gl.TexImage2D(
+                                    gl::TEXTURE_2D,
+                                    0,
+                                    self.zbuf_format,
+                                    tex.width,
+                                    tex.height,
+                                    0,
+                                    gl::DEPTH_COMPONENT,
+                                    gl::FLOAT,
+                                    zbuf.as_ptr().cast(),
+                                );
+                                self.zbuf_ids[i] = Some(zbuf_id);
+                                self.gl.FramebufferTexture2D(
+                                    gl::READ_FRAMEBUFFER,
+                                    gl::DEPTH_ATTACHMENT,
+                                    gl::TEXTURE_2D,
+                                    zbuf_id,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    self.dynamic_slot_versions[s] = *tver;
+                    self.dynamic_slot_cache[s] = Some(Rc::clone(tex));
+                }
+            }
+
+            self.gl.BindTexture(gl::TEXTURE_2D, prev_tex2d as GLuint);
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, prev_read_fbo as GLuint);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+
+        self.texture_ids.truncate(stock + target_len);
+        self.fbo_ids.truncate(stock + target_len);
+        self.zbuf_ids.truncate(stock + target_len);
+        self.dynamic_slot_versions.truncate(target_len);
+        self.dynamic_slot_cache.truncate(target_len);
+        self.current_atlas = u32::MAX;
         if tex_id != 0 {
             self.current_dynamic_texture_id = tex_id;
-            self.cached_dynamic_textures = None;
+            self.cached_dynamic_textures = Some((tex_id, Rc::clone(textures)));
+        } else {
+            self.mark_dynamic_textures_dirty();
         }
     }
 
@@ -1934,12 +2330,14 @@ impl RendererTrait for RendererImpl {
         alpha: f64,
         use_origin: bool,
     ) {
+        self.set_texture_repeat(false);
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let atlas_ref = match self.get_rect(texture) {
             Some(rect) => *rect,
             None => return,
         };
-
-        self.set_texture_repeat(false);
 
         // get angle
         let angle = -angle.to_radians();
@@ -1999,12 +2397,14 @@ impl RendererTrait for RendererImpl {
         y4: f64,
         alpha: f64,
     ) {
+        self.set_texture_repeat(false);
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let atlas_ref = match self.get_rect(texture) {
             Some(rect) => *rect,
             None => return,
         };
-
-        self.set_texture_repeat(false);
 
         // get texture corners
         let tex_left = 0.0;
@@ -2034,6 +2434,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_rectangle(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, colour: i32, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
         let (y1, y2) = if y2 < y1 { (y2, y1) } else { (y1, y2) };
         let x2 = if x2 == x2.floor() { x2 + 0.01 } else { x2 };
@@ -2049,6 +2452,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_rectangle_outline(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, colour: i32, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
         let (y1, y2) = if y2 < y1 { (y2, y1) } else { (y1, y2) };
         let x2 = if x2 == x2.floor() { x2 + 0.01 } else { x2 };
@@ -2076,6 +2482,9 @@ impl RendererTrait for RendererImpl {
         alpha: f64,
         outline: bool,
     ) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
         let (y1, y2) = if y2 < y1 { (y2, y1) } else { (y1, y2) };
         let x2 = if x2 == x2.floor() { x2 + 0.01 } else { x2 };
@@ -2091,6 +2500,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_point(&mut self, x: f64, y: f64, colour: i32, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.setup_queue(self.white_pixel.atlas_id, PrimitiveShape::Point);
         self.vertex_queue.push(Vertex {
             pos: [x as f32, y as f32, self.depth],
@@ -2102,6 +2514,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, width: Option<f64>, c1: i32, c2: i32, alpha: f64) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         if let Some(width) = width {
             let length = (x2 - x1).hypot(y2 - y1);
             // on the off chance that they're in different points but the length is still somehow 0, check length
@@ -2143,6 +2558,9 @@ impl RendererTrait for RendererImpl {
         alpha: f64,
         outline: bool,
     ) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.push_primitive(
             ShapeBuilder::new(outline, self.white_pixel, alpha, self.depth)
                 .push_point(x1, y1, c1)
@@ -2153,6 +2571,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_ellipse(&mut self, x: f64, y: f64, rad_x: f64, rad_y: f64, c1: i32, c2: i32, alpha: f64, outline: bool) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let mut builder = ShapeBuilder::new(outline, self.white_pixel, alpha, self.depth);
         if !outline {
             builder.push_point(x, y, c1);
@@ -2165,6 +2586,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_roundrect(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, c1: i32, c2: i32, alpha: f64, outline: bool) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         let x2 = if x2 == x2.floor() { x2 + 0.01 } else { x2 };
         let y2 = if y2 == y2.floor() { y2 + 0.01 } else { y2 };
         let xcenter = (x1 + x2) / 2.0;
@@ -2218,6 +2642,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_primitive_2d(&mut self) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         // I would use push_primitive but that causes borrowing issues.
         self.setup_queue(self.primitive_2d.get_atlas_id(), self.primitive_2d.get_shape());
         self.vertex_queue.extend_from_slice(self.primitive_2d.get_vertices());
@@ -2298,6 +2725,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_primitive_3d(&mut self) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         // See draw_primitive_2d.
         self.setup_queue(self.primitive_3d.get_atlas_id(), self.primitive_3d.get_shape());
         self.vertex_queue.extend_from_slice(self.primitive_3d.get_vertices());
@@ -2321,6 +2751,9 @@ impl RendererTrait for RendererImpl {
     }
 
     fn draw_buffers(&mut self, atlas_ref: Option<AtlasRef>, buf: &VertexBuffer) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         // TODO: bench this method vs copying the buffer onto the draw queue
         self.flush_queue();
         self.update_render_state();
@@ -2465,14 +2898,12 @@ impl RendererTrait for RendererImpl {
         port_w: i32,
         port_h: i32,
     ) {
+        if self.suppress_draws && !self.in_surface_target {
+            return;
+        }
         self.flush_queue();
         // DX8's viewport function doesn't do anything if a surface is set as the draw target, so emulate that
-        let mut fb_current = 0;
-        unsafe {
-            self.gl.GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb_current);
-            debug_assert_eq!(self.gl.GetError(), 0);
-        }
-        if fb_current == self.framebuffer.fbo as _ {
+        if !self.in_surface_target {
             // Set viewport (gl::Viewport, gl::Scissor)
             if port_x >= 0 && port_y >= 0 && port_w >= 0 && port_h >= 0 {
                 unsafe {
@@ -2500,7 +2931,11 @@ impl RendererTrait for RendererImpl {
             debug_assert_eq!(self.gl.GetError(), 0);
         }
         if self.in_surface_target {
-            self.mark_dynamic_textures_dirty();
+            if let Some(aid) = self.current_surface_atlas_id {
+                self.mark_dynamic_slot_dirty(aid, None);
+            } else {
+                self.mark_dynamic_textures_dirty();
+            }
         }
     }
 
@@ -2515,7 +2950,11 @@ impl RendererTrait for RendererImpl {
             debug_assert_eq!(self.gl.GetError(), 0);
         }
         if self.in_surface_target {
-            self.mark_dynamic_textures_dirty();
+            if let Some(aid) = self.current_surface_atlas_id {
+                self.mark_dynamic_slot_dirty(aid, None);
+            } else {
+                self.mark_dynamic_textures_dirty();
+            }
         }
     }
 
@@ -2529,7 +2968,11 @@ impl RendererTrait for RendererImpl {
                 self.gl.Clear(gl::DEPTH_BUFFER_BIT);
             }
             if self.in_surface_target {
-                self.mark_dynamic_textures_dirty();
+                if let Some(aid) = self.current_surface_atlas_id {
+                    self.mark_dynamic_slot_dirty(aid, None);
+                } else {
+                    self.mark_dynamic_textures_dirty();
+                }
             }
         }
     }

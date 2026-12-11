@@ -1,3 +1,4 @@
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     ops::{Deref, DerefMut},
     rc::Rc,
@@ -35,9 +36,66 @@ impl<T: Clone> DerefMut for Shared<T> {
     }
 }
 
+impl<T: Clone> AsRef<T> for Shared<T> {
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone + Serialize> Serialize for Shared<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl<'de, T: Clone + Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Shared::new)
+    }
+}
+
 impl<T: Default + Clone> Default for Shared<T> {
     fn default() -> Self {
         Self::new(T::default())
+    }
+}
+
+/// Ensures a Win32 `ramen` window handle is synchronously destroyed before the owning
+/// `ramen::window::Window` frees its `WindowState` (`GWL_USERDATA`).
+///
+/// Drop order invariant: drop `Renderer` first (while the HWND is valid for WGL teardown),
+/// then drop `WindowDropGuard` (which synchronously sends `RAMEN_WM_DROP` so Win32 runs
+/// `DestroyWindow` and drains `WM_KILLFOCUS` / `WM_SHOWWINDOW` / `WM_DESTROY`), and only
+/// then drop `ramen::window::Window` and `ramen::connection::Connection`.
+pub struct WindowDropGuard {
+    #[cfg(target_os = "windows")]
+    hwnd: *mut std::ffi::c_void,
+}
+
+impl WindowDropGuard {
+    pub fn new(window: &ramen::window::Window) -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            hwnd: window.hwnd().cast::<std::ffi::c_void>(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowDropGuard {
+    fn drop(&mut self) {
+        const WM_USER: u32 = 0x0400;
+        const RAMEN_WM_DROP: u32 = WM_USER + 1;
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
+            fn SendMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        }
+        unsafe {
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                let _ = SendMessageW(self.hwnd, RAMEN_WM_DROP, 0, 0);
+            }
+        }
     }
 }
 
@@ -94,5 +152,62 @@ mod tests {
         assert_eq!(snapshot.as_slice(), &[10, 20, 30]);
 
         assert_eq!(snapshot.into_inner(), vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn shared_bincode_matches_box_vec_format() {
+        #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct DummyAsset {
+            id: i32,
+            name: String,
+            data: Vec<u8>,
+        }
+        let boxed: Vec<Option<Box<DummyAsset>>> = vec![
+            Some(Box::new(DummyAsset { id: 1, name: "a".into(), data: vec![1, 2, 3] })),
+            None,
+            Some(Box::new(DummyAsset { id: 3, name: "bc".into(), data: vec![4, 5] })),
+        ];
+        let shared: Shared<Vec<Option<Shared<DummyAsset>>>> = Shared::new(vec![
+            Some(Shared::new(DummyAsset { id: 1, name: "a".into(), data: vec![1, 2, 3] })),
+            None,
+            Some(Shared::new(DummyAsset { id: 3, name: "bc".into(), data: vec![4, 5] })),
+        ]);
+        let boxed_bytes = bincode::serialize(&boxed).unwrap();
+        let shared_bytes = bincode::serialize(&shared).unwrap();
+        assert_eq!(boxed_bytes, shared_bytes);
+
+        let decoded_shared: Shared<Vec<Option<Shared<DummyAsset>>>> = bincode::deserialize(&boxed_bytes).unwrap();
+        assert_eq!(decoded_shared.len(), boxed.len());
+        assert_eq!(decoded_shared[0].as_deref(), boxed[0].as_deref());
+        assert!(decoded_shared[1].is_none());
+        assert_eq!(decoded_shared[2].as_deref(), boxed[2].as_deref());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn window_drop_guard_destroys_hwnd_synchronously_before_window_drop() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
+        }
+        for _ in 0..15 {
+            let connection = ramen::connection::Connection::new().expect("connection");
+            let window = connection
+                .builder()
+                .class_name("OpenGMKTestDropGuard")
+                .visible(true)
+                .size((160, 120))
+                .title("Drop Guard Test")
+                .build()
+                .expect("window");
+            let hwnd = window.hwnd().cast::<std::ffi::c_void>();
+            let guard = super::WindowDropGuard::new(&window);
+            assert_ne!(unsafe { IsWindow(hwnd) }, 0);
+            window.set_visible(false);
+            drop(guard);
+            assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+            drop(window);
+            drop(connection);
+        }
     }
 }

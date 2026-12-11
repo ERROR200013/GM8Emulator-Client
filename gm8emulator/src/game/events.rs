@@ -146,15 +146,22 @@ impl Game {
             let objects = self.event_holders[gml::ev::ALARMS].get(&alarm_id).cloned();
 
             // In GM8, alarms tick down on all active instances even when no Alarm event exists.
-            let mut active_iter = self.room.instance_list.iter_by_drawing();
-            while let Some(handle) = active_iter.next(&self.room.instance_list) {
-                let instance = self.room.instance_list.get(handle);
-                let obj_id = instance.object_index.get();
-                let has_event = objects.as_ref().map_or(false, |o| o.borrow().contains(&obj_id));
-                if !has_event {
-                    if let Some(alarm) = instance.alarms.borrow_mut().get_mut(&alarm_id) {
+            {
+                let obj_ref = objects.as_ref().map(|o| o.borrow());
+                let mut active_iter = self.room.instance_list.iter_by_drawing();
+                while let Some(handle) = active_iter.next(&self.room.instance_list) {
+                    let instance = self.room.instance_list.get(handle);
+                    if instance.alarms.borrow().is_empty() {
+                        continue;
+                    }
+                    let mut alarms = instance.alarms.borrow_mut();
+                    if let Some(alarm) = alarms.get_mut(&alarm_id) {
                         if *alarm >= 0 {
-                            *alarm -= 1;
+                            let obj_id = instance.object_index.get();
+                            let has_event = obj_ref.as_ref().map_or(false, |o| o.binary_search(&obj_id).is_ok());
+                            if !has_event {
+                                *alarm -= 1;
+                            }
                         }
                     }
                 }

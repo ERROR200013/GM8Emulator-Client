@@ -14,6 +14,7 @@ pub mod replay_player;
 pub mod replay_settings;
 mod savestate_window;
 mod set_mouse_dialog;
+pub mod shortcut_finder;
 pub mod tas_assist;
 mod window;
 pub mod window_trick;
@@ -43,12 +44,14 @@ use crate::{
     input,
     render::{atlas::AtlasRef, RendererState},
     types::Colour,
+    util::Shared,
     win_dialogs,
 };
 use imgui::{self, internal::RawWrapper, DrawCmd};
 use ramen::{event::Event, input::Key};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::File,
     path::{Path, PathBuf},
     rc::Rc,
@@ -247,6 +250,7 @@ struct UIState<'g> {
     pre_init_state: SaveState,
     record_snapshot: Option<RecordSnapshot>,
     replay_resume_state: Option<SaveState>,
+    replay_resume_vfs: Option<Shared<HashMap<PathBuf, Option<Vec<u8>>>>>,
     replay_player: ReplayPlayerState,
     replay_settings: ReplaySettings,
     replay_settings_window: ReplaySettingsWindow,
@@ -266,6 +270,7 @@ struct UIState<'g> {
     record_settings_window: RecordSettingsWindow,
     record_history: RecordFrameHistory,
     tas_assist: tas_assist::TasAssistState,
+    shortcut_finder: shortcut_finder::ShortcutFinderState,
     savestate_meta: savestate_window::SaveStateMetaStore,
     frame_stepper_req: FrameStepperRequest,
     stepped_this_frame: bool,
@@ -1338,6 +1343,7 @@ impl Game {
             pre_init_state,
             record_snapshot: None,
             replay_resume_state: None,
+            replay_resume_vfs: None,
             replay_player,
             replay_settings,
             replay_settings_window,
@@ -1357,6 +1363,7 @@ impl Game {
             record_settings_window,
             record_history,
             tas_assist: tas_assist::TasAssistState::new(),
+            shortcut_finder: shortcut_finder::ShortcutFinderState::new(),
             savestate_meta,
             frame_stepper_req: FrameStepperRequest::None,
             stepped_this_frame: false,
@@ -1548,6 +1555,7 @@ impl UIState<'_> {
                         && (state.stepped_this_frame
                             || state.run_until_frame.is_some()
                             || state.tas_assist.is_stepping_active()
+                            || state.shortcut_finder.is_scanning()
                             || state.tas_assist.needs_preview_refresh(&state.record_settings, state.game_running)
                             || (state.record_settings.show_trajectory_in_record
                                 && state.record_trajectory_scanner.is_some())
@@ -1620,6 +1628,7 @@ impl UIState<'_> {
         self.armed_mouse_special.fill(false);
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
+        self.shortcut_finder.cancel_scan();
         self.frame_stepper_req = FrameStepperRequest::None;
         self.pending_seek = None;
         self.window_trick.hotkey_hold_start = None;
@@ -1649,11 +1658,13 @@ impl UIState<'_> {
                 };
                 self.record_snapshot = Some(snap);
                 self.game.render_filter = ScreenVisualFilter::default();
+                self.game.virtual_fs = true;
 
                 let needs_project_reload = !self.replay_player.has_loaded_replay
                     || (self.replay_player.is_project_tas && self.replay_player.active_replay != self.replay);
                 if needs_project_reload && self.replay.frame_count() > 0 {
                     self.replay_resume_state = None;
+                    self.replay_resume_vfs = None;
                     let name = format!("Project TAS ({} frames)", self.replay.frame_count());
                     let target_f = self.config.current_frame.min(self.replay.frame_count());
                     self.replay_player.load_replay_data(
@@ -1685,6 +1696,9 @@ impl UIState<'_> {
                     }
                 } else if let Some(resume_st) = self.replay_resume_state.take() {
                     let (_, ren) = resume_st.load_into(self.game);
+                    if let Some(vfs) = self.replay_resume_vfs.take() {
+                        self.game.vfs_files = vfs;
+                    }
                     self.game_renderer_state = ren;
                     self.game.renderer.resize_framebuffer(
                         u32::from(self.config.ui_width.max(1)),
@@ -1701,6 +1715,9 @@ impl UIState<'_> {
                 self.replay_player.playing = false;
                 self.game.audio.set_output_enabled(false);
                 self.game.render_filter = self.record_settings.to_visual_filter();
+                self.replay_resume_vfs = Some(self.game.vfs_files.clone());
+                self.game.virtual_fs = false;
+                self.game.vfs_files = Shared::new(HashMap::new());
                 if self.replay_player.has_loaded_replay {
                     let mut rep = self.replay_player.active_replay.clone();
                     rep.truncate_frames(self.replay_player.current_frame);
@@ -1835,11 +1852,17 @@ impl UIState<'_> {
         self.armed_mouse_special.fill(false);
         self.tas_assist.cancel_active_stepping();
         self.tas_assist.invalidate_preview();
+        self.shortcut_finder.cancel_scan();
         self.frame_stepper_req = FrameStepperRequest::None;
         self.pending_seek = None;
         self.window_trick.hotkey_hold_start = None;
         self.window_trick.hold_start = None;
         self.game.render_filter = self.record_settings.to_visual_filter();
+
+        self.game.flush_vfs_to_disk();
+        self.game.virtual_fs = false;
+        self.game.vfs_files = Shared::new(HashMap::new());
+        self.replay_resume_vfs = None;
 
         self.persist_record_project = true;
         let _ = std::fs::create_dir_all(&self.project_path);
@@ -2318,6 +2341,7 @@ impl UIState<'_> {
                             // Cancel running until a frame when Escape was pressed
                             self.run_until_frame = None;
                             self.tas_assist.cancel_active_stepping();
+                            self.shortcut_finder.cancel_scan();
                         }
 
                         if !self.config.set_mouse_using_textbox {
@@ -2582,6 +2606,7 @@ impl UIState<'_> {
                         record_trajectory: &mut self.record_trajectory,
                         record_trajectory_version: &mut self.record_trajectory_version,
                         tas_assist: &mut self.tas_assist,
+                        shortcut_finder: &mut self.shortcut_finder,
                         savestate_meta: &mut self.savestate_meta,
                         frame_stepper_req: &mut self.frame_stepper_req,
                         stepped_this_frame: &mut self.stepped_this_frame,
@@ -2649,6 +2674,31 @@ impl UIState<'_> {
                 self.tas_assist.draw_window(&mut assist_ctx);
             }
 
+            {
+                let sc_action = self.shortcut_finder.draw_window(
+                    frame,
+                    self.game,
+                    self.game_running,
+                    self.err_string.as_ref(),
+                    &self.config,
+                    &self.game_renderer_state,
+                    &self.ui_renderer_state,
+                    &mut self.object_classifier,
+                    &mut self.record_settings,
+                    &self.client_settings,
+                    self.tas_assist.shortcut_playback_progress(),
+                );
+                if let shortcut_finder::ShortcutUiAction::UsePath { steps, start_room } = sc_action {
+                    self.run_until_frame = None;
+                    self.pending_seek = None;
+                    if self.config.is_read_only {
+                        self.config.is_read_only = false;
+                        self.config.save();
+                    }
+                    self.tas_assist.start_play_shortcut(steps, start_room);
+                }
+            }
+
             if self.stepped_this_frame {
                 self.pending_seek = None;
             }
@@ -2670,31 +2720,44 @@ impl UIState<'_> {
             }
 
             if !self.stepped_this_frame {
-                if self.record_settings.show_trajectory_in_record && self.game_running && self.err_string.is_none() {
-                    self.tick_record_trajectory_scan();
-                }
+                if self.shortcut_finder.is_scanning() && self.game_running && self.err_string.is_none() {
+                    let scan_budget_us = if self.client_settings.low_end_mode { 6000 } else { 12000 };
+                    self.shortcut_finder.tick_search(
+                        self.game,
+                        &self.game_renderer_state,
+                        &self.ui_renderer_state,
+                        &mut self.object_classifier,
+                        &self.record_settings,
+                        scan_budget_us,
+                        self.client_settings.language,
+                    );
+                } else {
+                    if self.record_settings.show_trajectory_in_record && self.game_running && self.err_string.is_none() {
+                        self.tick_record_trajectory_scan();
+                    }
 
-                let preview_budget_us = if self.client_settings.low_end_mode { 1500 } else { 3500 };
-                let next_frame_new_time = self.new_time_delta_ms.and_then(|d| {
-                    window_trick::compute_window_trick_target_time(self.game.clock.as_nanos(), d)
-                });
-                self.tas_assist.refresh_preview(
-                    self.game,
-                    &self.game_renderer_state,
-                    &self.ui_renderer_state,
-                    &self.config,
-                    &self.replay,
-                    &self.keyboard_state,
-                    &self.mouse_state,
-                    self.new_mouse_pos,
-                    self.new_rand.as_ref(),
-                    next_frame_new_time,
-                    &self.record_settings,
-                    &mut self.object_classifier,
-                    self.client_settings.low_end_mode,
-                    self.game_running,
-                    preview_budget_us,
-                );
+                    let preview_budget_us = if self.client_settings.low_end_mode { 1500 } else { 3500 };
+                    let next_frame_new_time = self.new_time_delta_ms.and_then(|d| {
+                        window_trick::compute_window_trick_target_time(self.game.clock.as_nanos(), d)
+                    });
+                    self.tas_assist.refresh_preview(
+                        self.game,
+                        &self.game_renderer_state,
+                        &self.ui_renderer_state,
+                        &self.config,
+                        &self.replay,
+                        &self.keyboard_state,
+                        &self.mouse_state,
+                        self.new_mouse_pos,
+                        self.new_rand.as_ref(),
+                        next_frame_new_time,
+                        &self.record_settings,
+                        &mut self.object_classifier,
+                        self.client_settings.low_end_mode,
+                        self.game_running,
+                        preview_budget_us,
+                    );
+                }
             }
 
             let mut context = make_context!();
@@ -3232,6 +3295,7 @@ impl UIState<'_> {
         let t0 = Instant::now();
         let mut stepped = 0usize;
         let mut scan_ok = true;
+        let mut added_traj = false;
 
         while scanner.next_frame < scanner.target_end && (stepped == 0 || t0.elapsed() < budget) {
             let f = scanner.next_frame;
@@ -3263,7 +3327,7 @@ impl UIState<'_> {
                         y,
                         is_action_frame: has_action,
                     });
-                    self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+                    added_traj = true;
                 }
             }
             if next_f % 16 == 0 && self.record_history.will_record_sim_checkpoint(next_f) {
@@ -3275,6 +3339,9 @@ impl UIState<'_> {
             }
             scanner.next_frame = next_f;
             stepped += 1;
+        }
+        if added_traj {
+            self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         }
 
         let more_missing = scan_ok

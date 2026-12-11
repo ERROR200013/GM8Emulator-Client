@@ -76,6 +76,7 @@ pub struct EmulatorContext<'a> {
     pub record_trajectory: &'a mut Vec<Option<TrajectoryPoint>>,
     pub record_trajectory_version: &'a mut u64,
     pub tas_assist: &'a mut TasAssistState,
+    pub shortcut_finder: &'a mut crate::game::recording::shortcut_finder::ShortcutFinderState,
     pub savestate_meta: &'a mut SaveStateMetaStore,
     pub frame_stepper_req: &'a mut FrameStepperRequest,
     pub stepped_this_frame: &'a mut bool,

@@ -1,8 +1,11 @@
 use image::{codecs::gif::GifDecoder, AnimationDecoder, ImageError, ImageFormat, Pixel, RgbaImage};
 use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -14,14 +17,22 @@ impl<T: Read + Seek> ReadSeek for T {}
 pub enum TextHandle {
     Read(BufReader<File>),
     Write(BufWriter<File>),
-    Scratch(Cursor<Vec<u8>>),
+    Scratch {
+        cursor: Cursor<Vec<u8>>,
+        path: Option<PathBuf>,
+        writable: bool,
+    },
 }
 #[derive(Debug)]
 pub enum BinaryHandle {
     Read(BufReader<File>),
     Write(BufWriter<File>),
     ReadWrite(File),
-    Scratch(Cursor<Vec<u8>>),
+    Scratch {
+        cursor: Cursor<Vec<u8>>,
+        path: Option<PathBuf>,
+        writable: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +112,38 @@ pub fn to_path(path: &str) -> std::borrow::Cow<str> {
     path.replace("\\", std::path::MAIN_SEPARATOR_STR).into()
 }
 
+/// Normalizes a file path into a stable lookup key for the in-memory speculative simulation overlay.
+pub fn speculative_key(path: &str) -> PathBuf {
+    let converted = to_path(path);
+    let raw = Path::new(converted.as_ref());
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(raw)
+    };
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    parts.pop();
+                }
+            },
+            other => parts.push(other),
+        }
+    }
+    let normalized: PathBuf = parts.into_iter().collect();
+    #[cfg(windows)]
+    {
+        PathBuf::from(normalized.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
 impl TextHandle {
     pub fn open(path: &str, mode: AccessMode) -> io::Result<Self> {
         #[rustfmt::skip]
@@ -126,23 +169,43 @@ impl TextHandle {
 
     /// In-memory text handle used during speculative TAS simulation so scripts never write to disk.
     pub fn open_scratch(path: &str, mode: AccessMode) -> io::Result<Self> {
-        let data = if matches!(mode, AccessMode::Special) && Path::new(path).exists() {
+        let append = matches!(mode, AccessMode::Special);
+        let data = if append && Path::new(path).exists() {
             std::fs::read(path)?
         } else {
             Vec::new()
         };
+        Ok(Self::open_scratch_bytes(data, None, append, true))
+    }
+
+    pub fn open_scratch_bytes(data: Vec<u8>, path: Option<PathBuf>, append: bool, writable: bool) -> Self {
         let end = data.len() as u64;
         let mut cursor = Cursor::new(data);
-        if matches!(mode, AccessMode::Special) {
+        if append {
             cursor.set_position(end);
         }
-        Ok(Self::Scratch(cursor))
+        Self::Scratch {
+            cursor,
+            path,
+            writable,
+        }
+    }
+
+    pub fn take_scratch_commit(&self) -> Option<(PathBuf, Vec<u8>)> {
+        match self {
+            Self::Scratch {
+                cursor,
+                path: Some(path),
+                writable: true,
+            } => Some((path.clone(), cursor.get_ref().clone())),
+            _ => None,
+        }
     }
 
     fn get_reader(&mut self) -> Result<&mut dyn ReadSeek> {
         match self {
             Self::Read(f) => Ok(f),
-            Self::Scratch(c) => Ok(c),
+            Self::Scratch { cursor, .. } => Ok(cursor),
             Self::Write(_) => Err(Error::CantRead),
         }
     }
@@ -150,7 +213,7 @@ impl TextHandle {
     fn get_writer(&mut self) -> Result<&mut dyn Write> {
         match self {
             Self::Write(f) => Ok(f),
-            Self::Scratch(c) => Ok(c),
+            Self::Scratch { cursor, .. } => Ok(cursor),
             Self::Read(_) => Err(Error::CantWrite),
         }
     }
@@ -215,7 +278,7 @@ impl TextHandle {
 
     pub fn flush(&mut self) -> Result<()> {
         match self {
-            Self::Read(_) | Self::Scratch(_) => Ok(()),
+            Self::Read(_) | Self::Scratch { .. } => Ok(()),
             Self::Write(f) => f.flush().map_err(|e| e.into()),
         }
     }
@@ -238,7 +301,26 @@ impl BinaryHandle {
         } else {
             Vec::new()
         };
-        Ok(Self::Scratch(Cursor::new(data)))
+        Ok(Self::open_scratch_bytes(data, None, true))
+    }
+
+    pub fn open_scratch_bytes(data: Vec<u8>, path: Option<PathBuf>, writable: bool) -> Self {
+        Self::Scratch {
+            cursor: Cursor::new(data),
+            path,
+            writable,
+        }
+    }
+
+    pub fn take_scratch_commit(&self) -> Option<(PathBuf, Vec<u8>)> {
+        match self {
+            Self::Scratch {
+                cursor,
+                path: Some(path),
+                writable: true,
+            } => Some((path.clone(), cursor.get_ref().clone())),
+            _ => None,
+        }
     }
 
     // Binary files are always created by GM if they doesn't exist, but in such
@@ -284,7 +366,7 @@ impl BinaryHandle {
             Self::Read(f) => Ok(f),
             Self::Write(_) => Err(Error::CantRead),
             Self::ReadWrite(f) => Ok(f),
-            Self::Scratch(c) => Ok(c),
+            Self::Scratch { cursor, .. } => Ok(cursor),
         }
     }
 
@@ -293,7 +375,7 @@ impl BinaryHandle {
             Self::Read(_) => Err(Error::CantWrite),
             Self::Write(f) => Ok(f),
             Self::ReadWrite(f) => Ok(f),
-            Self::Scratch(c) => Ok(c),
+            Self::Scratch { cursor, .. } => Ok(cursor),
         }
     }
 
@@ -302,7 +384,7 @@ impl BinaryHandle {
             Self::Read(f) => f,
             Self::Write(f) => f,
             Self::ReadWrite(f) => f,
-            Self::Scratch(c) => c,
+            Self::Scratch { cursor, .. } => cursor,
         }
     }
 
@@ -318,9 +400,9 @@ impl BinaryHandle {
                 f.seek(SeekFrom::Start(0))?;
                 f.set_len(0)?;
             },
-            Self::Scratch(c) => {
-                c.set_position(0);
-                c.get_mut().clear();
+            Self::Scratch { cursor, .. } => {
+                cursor.set_position(0);
+                cursor.get_mut().clear();
             },
         }
         Ok(())
@@ -328,8 +410,11 @@ impl BinaryHandle {
 
     pub fn read_byte(&mut self) -> Result<u8> {
         let mut buf: [u8; 1] = [0];
-        self.get_reader()?.read_exact(&mut buf)?;
-        Ok(buf[0])
+        match self.get_reader()?.read_exact(&mut buf) {
+            Ok(()) => Ok(buf[0]),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn write_byte(&mut self, byte: u8) -> Result<()> {
@@ -342,7 +427,7 @@ impl BinaryHandle {
     }
 
     pub fn seek(&mut self, pos: i32) -> Result<()> {
-        self.get_seeker().seek(SeekFrom::Start(pos as u64))?;
+        self.get_seeker().seek(SeekFrom::Start(pos.max(0) as u64))?;
         Ok(())
     }
 
@@ -358,7 +443,7 @@ impl BinaryHandle {
 
     pub fn flush(&mut self) -> Result<()> {
         match self {
-            Self::Read(_) | Self::Scratch(_) => Ok(()),
+            Self::Read(_) | Self::Scratch { .. } => Ok(()),
             Self::Write(f) => f.flush().map_err(|e| e.into()),
             Self::ReadWrite(f) => f.flush().map_err(|e| e.into()),
         }
@@ -456,7 +541,91 @@ pub fn delete(path: &str) -> Result<()> {
 }
 
 pub fn load_image(path: &str) -> Result<RgbaImage> {
-    Ok(image::open(path)?.into_rgba8())
+    const MAX_IMAGE_CACHE_ENTRIES: usize = 32;
+    const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_CACHED_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+    #[derive(Clone, Eq, PartialEq, Hash)]
+    struct ImageCacheKey {
+        path: PathBuf,
+        len: u64,
+        modified: Option<SystemTime>,
+    }
+
+    struct ImageCache {
+        map: HashMap<ImageCacheKey, RgbaImage>,
+        lru: VecDeque<ImageCacheKey>,
+        bytes: usize,
+    }
+
+    thread_local! {
+        static IMAGE_CACHE: RefCell<ImageCache> = RefCell::new(ImageCache {
+            map: HashMap::new(),
+            lru: VecDeque::new(),
+            bytes: 0,
+        });
+    }
+
+    let meta_opt = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_CACHED_FILE_BYTES);
+    let key_opt = meta_opt.map(|m| {
+        let p = Path::new(path);
+        let full_path = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+        };
+        ImageCacheKey {
+            path: full_path,
+            len: m.len(),
+            modified: m.modified().ok(),
+        }
+    });
+
+    if let Some(ref key) = key_opt {
+        let hit = IMAGE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(img) = cache.map.get(key).cloned() {
+                if let Some(pos) = cache.lru.iter().position(|k| k == key) {
+                    cache.lru.remove(pos);
+                }
+                cache.lru.push_back(key.clone());
+                Some(img)
+            } else {
+                None
+            }
+        });
+        if let Some(img) = hit {
+            return Ok(img);
+        }
+    }
+
+    let decoded = image::open(path)?.into_rgba8();
+    if let Some(key) = key_opt {
+        let img_bytes = decoded.as_raw().len();
+        if img_bytes <= MAX_IMAGE_CACHE_BYTES {
+            IMAGE_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if let Some(prev) = cache.map.insert(key.clone(), decoded.clone()) {
+                    cache.bytes = cache.bytes.saturating_sub(prev.as_raw().len());
+                }
+                if let Some(pos) = cache.lru.iter().position(|k| k == &key) {
+                    cache.lru.remove(pos);
+                }
+                cache.lru.push_back(key.clone());
+                cache.bytes += img_bytes;
+
+                while cache.map.len() > MAX_IMAGE_CACHE_ENTRIES || cache.bytes > MAX_IMAGE_CACHE_BYTES {
+                    let Some(oldest) = cache.lru.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted) = cache.map.remove(&oldest) {
+                        cache.bytes = cache.bytes.saturating_sub(evicted.as_raw().len());
+                    }
+                }
+            });
+        }
+    }
+    Ok(decoded)
 }
 
 pub fn load_animation(path: &str, imgnumb: usize) -> Result<Vec<RgbaImage>> {
@@ -528,5 +697,62 @@ mod tests {
         assert!(!bin_path.exists(), "scratch binary handle must never create files on disk");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_read_byte_returns_zero_on_eof_and_empty_file() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("opengmk_bin_eof_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_path = dir.join("empty.bin");
+        std::fs::write(&empty_path, b"").unwrap();
+
+        let mut empty_bh = BinaryHandle::open(empty_path.to_str().unwrap(), AccessMode::Read).unwrap();
+        assert_eq!(empty_bh.read_byte().unwrap(), 0);
+        assert_eq!(empty_bh.read_byte().unwrap(), 0);
+
+        let mut scratch_bh = BinaryHandle::open_scratch_bytes(vec![0xAB], None, false);
+        assert_eq!(scratch_bh.read_byte().unwrap(), 0xAB);
+        assert_eq!(scratch_bh.read_byte().unwrap(), 0);
+        assert_eq!(scratch_bh.read_byte().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_key_normalizes_relative_and_separators() {
+        assert_eq!(speculative_key("save1"), speculative_key(".\\save1"));
+        assert_eq!(speculative_key("./foo/../save1"), speculative_key("save1"));
+    }
+
+    #[test]
+    fn vfs_scratch_binary_preserves_existing_bytes_on_write_mode_and_clears_on_rewrite() {
+        let key = speculative_key("vfs_save_test");
+        let mut bh = BinaryHandle::open_scratch_bytes(vec![0x11, 0x22, 0x33], Some(key.clone()), true);
+        assert_eq!(bh.read_byte().unwrap(), 0x11);
+        bh.seek(1).unwrap();
+        bh.write_byte(0x99).unwrap();
+        let (_, committed) = bh.take_scratch_commit().expect("writable commit");
+        assert_eq!(committed, vec![0x11, 0x99, 0x33]);
+
+        bh.clear().unwrap();
+        let (_, cleared) = bh.take_scratch_commit().expect("writable commit after clear");
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn vfs_cow_snapshot_isolates_mutations() {
+        use crate::util::Shared;
+        use std::collections::HashMap;
+        use std::ops::DerefMut;
+
+        let key = speculative_key("vfs_cow_save");
+        let mut vfs: Shared<HashMap<PathBuf, Option<Vec<u8>>>> = Shared::new(HashMap::new());
+        vfs.deref_mut().insert(key.clone(), Some(vec![1, 2, 3]));
+        let snap = vfs.clone();
+
+        vfs.deref_mut().insert(key.clone(), Some(vec![9, 9, 9]));
+        assert_eq!(vfs.get(&key).and_then(|o| o.as_deref()), Some(&[9, 9, 9][..]));
+        assert_eq!(snap.get(&key).and_then(|o| o.as_deref()), Some(&[1, 2, 3][..]));
     }
 }

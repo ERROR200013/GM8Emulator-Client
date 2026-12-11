@@ -192,7 +192,12 @@ impl Window for ControlWindow {
                 && info.err_string.is_none()
             {
                 info.game.audio.set_output_enabled(false);
-                for _ in 0..4 {
+                let max_steps = if info.tas_assist.is_playing_shortcut() {
+                    info.shortcut_finder.config.playback_speed.clamp(1, 8)
+                } else {
+                    4
+                };
+                for _ in 0..max_steps {
                     if !info.tas_assist.is_stepping_active() || !*info.game_running || info.err_string.is_some() {
                         break;
                     }
@@ -200,33 +205,37 @@ impl Window for ControlWindow {
                         info.tas_assist.step_until,
                         crate::game::recording::tas_assist::StepUntilMode::HoldJumpFrames { .. }
                     );
-                    if was_hold_jump {
+                    if info.tas_assist.is_playing_shortcut() {
+                        info.tas_assist.prepare_shortcut_frame(info.keyboard_state, info.armed_special);
+                    } else if was_hold_jump {
                         info.tas_assist.prepare_hold_jump_frame(info.keyboard_state, info.armed_special);
                     }
-                    info.tas_assist.refresh_preview(
-                        info.game,
-                        info.renderer_state,
-                        info.ui_renderer_state,
-                        info.config,
-                        info.replay,
-                        info.keyboard_state,
-                        info.mouse_state,
-                        *info.new_mouse_pos,
-                        info.new_rand.as_ref(),
-                        next_frame_new_time,
-                        info.record_settings,
-                        info.object_classifier,
-                        info.client_settings.low_end_mode,
-                        *info.game_running,
-                        1000,
-                    );
-                    if info.tas_assist.should_block_for_death(
-                        info.config.current_frame,
-                        info.record_settings.auto_stop_before_death,
-                        false,
-                        lang,
-                    ) {
-                        break;
+                    if !info.tas_assist.is_playing_shortcut() {
+                        info.tas_assist.refresh_preview(
+                            info.game,
+                            info.renderer_state,
+                            info.ui_renderer_state,
+                            info.config,
+                            info.replay,
+                            info.keyboard_state,
+                            info.mouse_state,
+                            *info.new_mouse_pos,
+                            info.new_rand.as_ref(),
+                            next_frame_new_time,
+                            info.record_settings,
+                            info.object_classifier,
+                            info.client_settings.low_end_mode,
+                            *info.game_running,
+                            1000,
+                        );
+                        if info.tas_assist.should_block_for_death(
+                            info.config.current_frame,
+                            info.record_settings.auto_stop_before_death,
+                            false,
+                            lang,
+                        ) {
+                            break;
+                        }
                     }
                     self.advance_frame_internal(info, false);
                     info.tas_assist.on_step_completed(
@@ -453,6 +462,25 @@ impl Window for ControlWindow {
                 info.record_settings.save();
             }
             wt_col.end();
+
+            let sf_col = info.frame.push_style_color(
+                imgui::StyleColor::Button,
+                if info.shortcut_finder.is_scanning() {
+                    [0.72, 0.48, 0.14, 1.0]
+                } else if info.shortcut_finder.current_solution().is_some()
+                    || info.record_settings.shortcut_finder_open
+                {
+                    [0.20, 0.52, 0.36, 1.0]
+                } else {
+                    [0.20, 0.28, 0.42, 1.0]
+                },
+            );
+            let sf_lbl = format!("{}###find_shortcut_btn", tr(lang, "Find Shortcut", "Поиск шортката"));
+            if info.frame.button_with_size(&sf_lbl, [content_width, 20.0]) {
+                info.record_settings.shortcut_finder_open = !info.record_settings.shortcut_finder_open;
+                info.record_settings.save();
+            }
+            sf_col.end();
 
             if info.frame.button_with_size_and_pos(">", Vec2(18.0, 18.0), Vec2(content_width - 18.0, seed_y))
                 || info.keybind_pressed(Binding::NextRand)

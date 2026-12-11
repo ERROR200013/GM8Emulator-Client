@@ -1252,6 +1252,13 @@ pub fn find_primary_player_position_cfg(
 ) -> Option<(i32, f32, f32)> {
     classifier.ensure_classified_with(game, player_object_override, object_overrides, revision, source_tag);
     let primary_id = classifier.primary_player_id();
+    if let Some(pid) = primary_id {
+        let mut iter_id = game.room.instance_list.iter_by_identity(pid);
+        if let Some(handle) = iter_id.next(&game.room.instance_list) {
+            let inst = game.room.instance_list.get(handle);
+            return Some((game.room.id, inst.x.get().into_inner() as f32, inst.y.get().into_inner() as f32));
+        }
+    }
     let mut fallback: Option<(i32, f32, f32)> = None;
     let mut iter = game.room.instance_list.iter_by_drawing();
     while let Some(handle) = iter.next(&game.room.instance_list) {

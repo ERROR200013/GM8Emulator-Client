@@ -200,6 +200,17 @@ impl GameWindow {
                     info.client_settings,
                 );
 
+                crate::game::recording::shortcut_finder::draw_shortcut_overlay(
+                    info.frame,
+                    info.game,
+                    [self.callback_data.x as f32, self.callback_data.y as f32],
+                    [w as f32, h as f32],
+                    info.record_settings,
+                    info.shortcut_finder,
+                    info.tas_assist.shortcut_playback_progress(),
+                    info.client_settings.language,
+                );
+
                 if *info.setting_mouse_pos && !info.config.set_mouse_using_textbox {
                     let Vec2(mouse_x, mouse_y) = info.frame.mouse_pos();
                     let position =

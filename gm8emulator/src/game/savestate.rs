@@ -10,7 +10,7 @@ use crate::{
     input::Input,
     instance::DummyFieldHolder,
     math::Real,
-    render::{RendererState, SavedTexture, Scaling},
+    render::{DynamicTextureSnapshot, RendererState, SavedTexture, Scaling},
     types::{Colour, ID},
     util::Shared,
 };
@@ -135,7 +135,7 @@ impl SaveState {
             compiler: (*game.compiler).clone(),
             rand: game.rand.clone(),
             input: game.input.clone(),
-            assets: (*game.assets).clone(),
+            assets: game.assets.clone(),
             event_holders: (*game.event_holders).clone(),
             custom_draw_objects: (*game.custom_draw_objects).clone(),
             background_colour: game.background_colour,
@@ -236,7 +236,7 @@ impl SaveState {
         game.compiler = Shared::new(self.compiler);
         game.rand = self.rand;
         game.input = self.input;
-        game.assets = Shared::new(self.assets);
+        game.assets = self.assets;
         game.sync_sprite_origins_to_renderer();
         game.event_holders = Shared::new(self.event_holders);
         game.custom_draw_objects = Shared::new(self.custom_draw_objects);
@@ -410,12 +410,12 @@ pub struct SimSnapshot {
     compiler: Shared<Compiler>,
     rand: Random,
     input: Input,
-    assets: Shared<Assets>,
+    assets: Assets,
     event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
     custom_draw_objects: Shared<HashSet<ID>>,
     background_colour: Colour,
     dynamic_texture_id: u64,
-    textures: Rc<[Option<SavedTexture>]>,
+    textures: DynamicTextureSnapshot,
     externals: external::ExternalState,
     surface_fix: bool,
     view_current: usize,
@@ -495,6 +495,7 @@ pub struct SimSnapshot {
     keyboard_string: gml::String,
     occupied_text: [bool; 32],
     occupied_bin: [bool; 32],
+    vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
 }
 
 impl SimSnapshot {
@@ -598,6 +599,7 @@ impl SimSnapshot {
             keyboard_string: game.keyboard_string.clone(),
             occupied_text,
             occupied_bin,
+            vfs_files: game.vfs_files.clone(),
         }
     }
 
@@ -629,8 +631,11 @@ impl SimSnapshot {
         game.compiler = self.compiler.clone();
         game.rand = self.rand.clone();
         game.input = self.input.clone();
+        let sprites_changed = !Shared::ptr_eq(&game.assets.sprites, &self.assets.sprites);
         game.assets = self.assets.clone();
-        game.sync_sprite_origins_to_renderer();
+        if sprites_changed {
+            game.sync_sprite_origins_to_renderer();
+        }
         game.event_holders = self.event_holders.clone();
         game.custom_draw_objects = self.custom_draw_objects.clone();
         game.background_colour = self.background_colour;
@@ -700,6 +705,7 @@ impl SimSnapshot {
         game.open_ini = self.open_ini.clone();
         game.stored_events = self.stored_events.clone();
         game.replay_consume_events = self.replay_consume_events;
+        game.vfs_files = self.vfs_files.clone();
         game.speculative_sim = false;
         game.window_border = self.window_border;
         game.window_caption = self.window_caption.clone();

@@ -120,6 +120,10 @@ impl UIState<'_> {
                             self.record_settings.tas_assist_open = true;
                             self.record_settings.save();
                         }
+                        if frame.menu_item(tr(lang, "Find Shortcut", "Поиск шортката")) {
+                            self.record_settings.shortcut_finder_open = true;
+                            self.record_settings.save();
+                        }
                         if frame.menu_item(tr(lang, "Window Trick", "Window Trick (Трюк окна)")) {
                             self.record_settings.window_trick_open = true;
                             self.record_settings.save();

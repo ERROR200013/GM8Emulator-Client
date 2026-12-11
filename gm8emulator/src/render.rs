@@ -28,6 +28,8 @@ pub struct SavedTexture {
     zbuf: Option<Box<[f32]>>,
 }
 
+pub type DynamicTextureSnapshot = Rc<[Option<(u64, Rc<SavedTexture>)>]>;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fog {
     pub colour: i32,
@@ -365,9 +367,9 @@ pub trait RendererTrait {
     fn set_stored(&mut self, rgba: Box<[u8]>, zbuf: Box<[f32]>, fb_w: u32, fb_h: u32);
 
     fn dump_dynamic_textures(&self) -> Vec<Option<SavedTexture>>;
-    fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>);
+    fn dump_dynamic_textures_shared(&mut self) -> (u64, DynamicTextureSnapshot);
     fn upload_dynamic_textures(&mut self, textures: &[Option<SavedTexture>]);
-    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]);
+    fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &DynamicTextureSnapshot);
 
     fn create_sprite_colour(&mut self, width: i32, height: i32, col: Colour) -> Result<AtlasRef, String>;
     fn set_sprite_origin(&mut self, atlas_ref: AtlasRef, origin_x: i32, origin_y: i32);
@@ -963,7 +965,7 @@ impl Renderer {
         self.0.dump_dynamic_textures()
     }
 
-    pub fn dump_dynamic_textures_shared(&mut self) -> (u64, Rc<[Option<SavedTexture>]>) {
+    pub fn dump_dynamic_textures_shared(&mut self) -> (u64, DynamicTextureSnapshot) {
         self.0.dump_dynamic_textures_shared()
     }
 
@@ -971,7 +973,7 @@ impl Renderer {
         self.0.upload_dynamic_textures(textures)
     }
 
-    pub fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &[Option<SavedTexture>]) {
+    pub fn upload_dynamic_textures_if_changed(&mut self, tex_id: u64, textures: &DynamicTextureSnapshot) {
         self.0.upload_dynamic_textures_if_changed(tex_id, textures)
     }
 

@@ -620,6 +620,9 @@ impl Game {
         colours: Option<(i32, i32, i32, i32)>,
         alpha: Real,
     ) {
+        if self.renderer.suppress_draws() && self.surface_target.is_none() {
+            return;
+        }
         let font = self.assets.fonts.get_asset(self.draw_font_id).map(|x| x.as_ref()).unwrap_or(&self.default_font);
 
         let sin = angle.to_radians().sin();

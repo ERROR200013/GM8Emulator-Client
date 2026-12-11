@@ -521,7 +521,7 @@ impl AudioManager {
 
     /// Rebuilds live mixer sources from the logical active-sound state (`multimedia_end` & `end_times`),
     /// seeking looping or in-flight audio to the appropriate sample offset for `current_time`.
-    pub fn sync_active_sounds_to_mixer(&mut self, sounds: &[Option<Box<asset::Sound>>], current_time: u128) {
+    pub fn sync_active_sounds_to_mixer(&mut self, sounds: &[Option<crate::util::Shared<asset::Sound>>], current_time: u128) {
         if !self.should_emit() {
             return;
         }
@@ -721,6 +721,7 @@ impl AudioManager {
             channel_count: self.mixer_channel_count,
             should_emit: self.should_emit() && !speculative_sim,
         };
+        let defer_decode = speculative_sim || !self.should_emit();
         self.ext_audio.call(
             dll,
             symbol,
@@ -729,7 +730,7 @@ impl AudioManager {
             decode_str,
             search_dirs,
             current_time_ns,
-            speculative_sim,
+            defer_decode,
             &emit_ctx,
         )
     }
@@ -1123,7 +1124,7 @@ mod tests {
         let bgm = mgr
             .add_wav(build_test_pcm16_wav(4800, 48000, 16384), 0, 1.0, false, true)
             .unwrap();
-        let sounds = vec![Some(Box::new(asset::Sound {
+        let sounds = vec![Some(crate::util::Shared::new(asset::Sound {
             name: "bgm".into(),
             handle: FileType::Wav(bgm.clone()),
             gml_kind: 3.into(),

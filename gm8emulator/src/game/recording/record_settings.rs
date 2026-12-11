@@ -174,6 +174,7 @@ pub struct RecordSettings {
 
     // TAS Assist & Pixel-Perfect Tools
     pub tas_assist_open: bool,
+    pub shortcut_finder_open: bool,
     pub window_trick_open: bool,
     pub show_future_preview: bool,
     pub future_preview_frames: usize,
@@ -226,6 +227,7 @@ impl RecordSettings {
             show_fps_in_frames: false,
             show_trajectory_in_record: true,
             tas_assist_open: true,
+            shortcut_finder_open: false,
             window_trick_open: false,
             show_future_preview: true,
             future_preview_frames: 25,
@@ -341,6 +343,9 @@ impl RecordSettings {
             if let Some(sec) = ini.section(Some("tas_assist")) {
                 if let Some(v) = sec.get("open") {
                     s.tas_assist_open = parse_bool(v);
+                }
+                if let Some(v) = sec.get("shortcut_finder_open") {
+                    s.shortcut_finder_open = parse_bool(v);
                 }
                 if let Some(v) = sec.get("show_future_preview") {
                     s.show_future_preview = parse_bool(v);
@@ -487,6 +492,7 @@ impl RecordSettings {
 
         ini.with_section(Some("tas_assist"))
             .set("open", b(self.tas_assist_open))
+            .set("shortcut_finder_open", b(self.shortcut_finder_open))
             .set("show_future_preview", b(self.show_future_preview))
             .set("future_preview_frames", self.future_preview_frames.clamp(5, 60).to_string())
             .set("auto_stop_before_death", b(self.auto_stop_before_death))
