@@ -3,12 +3,13 @@ use crate::{
         audio::{ext_audio::ExtAudioSnapshot, AudioState},
         draw, external, includedfile::IncludedFile, model::Model, particle,
         pathfinding::{MpGrid, PotentialStepSettings}, replay::Event as ReplayEvent, surface::Surface,
-        transition::UserTransition, Assets, Game, GameClock, Replay, RoomState, Version,
+        transition::UserTransition, Assets, Game, GameClock, Replay, RoomState, Version, View,
     },
     gml::{self, ds, rand::Random, Compiler},
     handleman::{HandleList, HandleManager},
     input::Input,
     instance::DummyFieldHolder,
+    instancelist::InstanceList,
     math::Real,
     render::{DynamicTextureSnapshot, RendererState, SavedTexture, Scaling},
     types::{Colour, ID},
@@ -718,5 +719,155 @@ impl SimSnapshot {
         game.keyboard_string = self.keyboard_string.clone();
 
         self.renderer_state.clone()
+    }
+}
+
+/// Ultra-lightweight in-memory snapshot dedicated to headless shortcut solver branches.
+/// Skips OpenGL texture uploads, audio/ext_audio snapshots, external DLL state, and static room tiles/backgrounds.
+pub struct FastSearchSnapshot {
+    compiler: Shared<Compiler>,
+    rand: Random,
+    input: Input,
+    assets: Assets,
+    event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
+    custom_draw_objects: Shared<HashSet<ID>>,
+    last_instance_id: ID,
+    view_current: usize,
+    particles: particle::Manager,
+    instance_list: InstanceList,
+    room_id: i32,
+    room_width: i32,
+    room_height: i32,
+    room_speed: u32,
+    views_enabled: bool,
+    views: Vec<View>,
+    room_persistent: bool,
+    stored_rooms: Shared<Vec<RoomState>>,
+    globals: DummyFieldHolder,
+    globalvars: HashSet<usize>,
+    game_start: bool,
+    stacks: HandleList<ds::Stack>,
+    queues: HandleList<ds::Queue>,
+    lists: HandleList<ds::List>,
+    maps: HandleList<ds::Map>,
+    priority_queues: HandleList<ds::Priority>,
+    grids: HandleList<ds::Grid>,
+    mpgrids: HandleList<MpGrid>,
+    ds_precision: Real,
+    potential_step_settings: PotentialStepSettings,
+    fps: u32,
+    frame_counter: u32,
+    score: i32,
+    lives: i32,
+    health: Real,
+    clock: GameClock,
+    occupied_text: [bool; 32],
+    occupied_bin: [bool; 32],
+    vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
+}
+
+impl FastSearchSnapshot {
+    pub fn capture(game: &Game) -> Self {
+        let mut occupied_text = [false; 32];
+        for (i, slot) in occupied_text.iter_mut().enumerate() {
+            *slot = game.text_files.get(i as i32).is_some();
+        }
+        let mut occupied_bin = [false; 32];
+        for (i, slot) in occupied_bin.iter_mut().enumerate() {
+            *slot = game.binary_files.get(i as i32).is_some();
+        }
+        Self {
+            compiler: game.compiler.clone(),
+            rand: game.rand.clone(),
+            input: game.input.clone(),
+            assets: game.assets.clone(),
+            event_holders: game.event_holders.clone(),
+            custom_draw_objects: game.custom_draw_objects.clone(),
+            last_instance_id: game.last_instance_id,
+            view_current: game.view_current,
+            particles: game.particles.clone(),
+            instance_list: game.room.instance_list.clone(),
+            room_id: game.room.id,
+            room_width: game.room.width,
+            room_height: game.room.height,
+            room_speed: game.room.speed,
+            views_enabled: game.room.views_enabled,
+            views: game.room.views.clone(),
+            room_persistent: game.room.persistent,
+            stored_rooms: game.stored_rooms.clone(),
+            globals: game.globals.clone(),
+            globalvars: game.globalvars.clone(),
+            game_start: game.game_start,
+            stacks: game.stacks.clone(),
+            queues: game.queues.clone(),
+            lists: game.lists.clone(),
+            maps: game.maps.clone(),
+            priority_queues: game.priority_queues.clone(),
+            grids: game.grids.clone(),
+            mpgrids: game.mpgrids.clone(),
+            ds_precision: game.ds_precision,
+            potential_step_settings: game.potential_step_settings,
+            fps: game.fps,
+            frame_counter: game.frame_counter,
+            score: game.score,
+            lives: game.lives,
+            health: game.health,
+            clock: game.clock.clone(),
+            occupied_text,
+            occupied_bin,
+            vfs_files: game.vfs_files.clone(),
+        }
+    }
+
+    pub fn restore(&self, game: &mut Game) {
+        for i in 0..32 {
+            if !self.occupied_text[i] {
+                let _ = game.text_files.remove(i as i32);
+            }
+            if !self.occupied_bin[i] {
+                let _ = game.binary_files.remove(i as i32);
+            }
+        }
+        game.compiler = self.compiler.clone();
+        game.rand = self.rand.clone();
+        game.input = self.input.clone();
+        game.assets = self.assets.clone();
+        game.event_holders = self.event_holders.clone();
+        game.custom_draw_objects = self.custom_draw_objects.clone();
+        game.last_instance_id = self.last_instance_id;
+        game.view_current = self.view_current;
+        game.particles = self.particles.clone();
+        game.room.instance_list = self.instance_list.clone();
+        game.room.id = self.room_id;
+        game.room.width = self.room_width;
+        game.room.height = self.room_height;
+        game.room.speed = self.room_speed;
+        game.room.views_enabled = self.views_enabled;
+        game.room.views = self.views.clone();
+        game.room.persistent = self.room_persistent;
+        game.stored_rooms = self.stored_rooms.clone();
+        game.scene_change = None;
+        game.globals = self.globals.clone();
+        game.globalvars = self.globalvars.clone();
+        game.game_start = self.game_start;
+        game.stacks = self.stacks.clone();
+        game.queues = self.queues.clone();
+        game.lists = self.lists.clone();
+        game.maps = self.maps.clone();
+        game.priority_queues = self.priority_queues.clone();
+        game.grids = self.grids.clone();
+        game.mpgrids = self.mpgrids.clone();
+        game.ds_precision = self.ds_precision;
+        game.potential_step_settings = self.potential_step_settings;
+        game.fps = self.fps;
+        game.frame_counter = self.frame_counter;
+        game.score = self.score;
+        game.lives = self.lives;
+        game.health = self.health;
+        game.clock = self.clock.clone();
+        game.vfs_files = self.vfs_files.clone();
+        game.replay_consume_events = false;
+        game.stored_events.clear();
+        game.speculative_sim = true;
     }
 }

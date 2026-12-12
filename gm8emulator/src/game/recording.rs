@@ -2721,7 +2721,7 @@ impl UIState<'_> {
 
             if !self.stepped_this_frame {
                 if self.shortcut_finder.is_scanning() && self.game_running && self.err_string.is_none() {
-                    let scan_budget_us = if self.client_settings.low_end_mode { 6000 } else { 12000 };
+                    let scan_budget_us = if self.client_settings.low_end_mode { 12000 } else { 35000 };
                     self.shortcut_finder.tick_search(
                         self.game,
                         &self.game_renderer_state,

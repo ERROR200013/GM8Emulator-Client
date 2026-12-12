@@ -84,7 +84,7 @@ pub enum StepUntilMode {
         total_hold: usize,
     },
     PlayShortcut {
-        steps: Vec<u8>,
+        steps: Vec<u16>,
         next_idx: usize,
         start_room: i32,
         total_steps: usize,
@@ -418,7 +418,7 @@ impl TasAssistState {
         }
     }
 
-    pub fn start_play_shortcut(&mut self, steps: Vec<u8>, start_room: i32) {
+    pub fn start_play_shortcut(&mut self, steps: Vec<u16>, start_room: i32) {
         if steps.is_empty() {
             return;
         }
@@ -2706,7 +2706,24 @@ pub fn inspect_player_physics(
     let mut djump: Option<f64> = None;
     for (&fid, field) in p_inst.fields.borrow().iter() {
         if let Some(fname) = game.compiler.get_field_name(fid) {
-            if fname.eq_ignore_ascii_case("djump") || fname.eq_ignore_ascii_case("can_djump") {
+            if matches!(
+                fname.to_ascii_lowercase().as_str(),
+                "djump"
+                    | "can_djump"
+                    | "candjump"
+                    | "d_jump"
+                    | "doublejump"
+                    | "double_jump"
+                    | "numjumps"
+                    | "num_jumps"
+                    | "jumps"
+                    | "jumpsleft"
+                    | "jumps_left"
+                    | "airjump"
+                    | "air_jump"
+                    | "extrajump"
+                    | "extra_jump"
+            ) {
                 if let crate::instance::Field::Single(gml::Value::Real(r)) = field {
                     djump = Some(r.into_inner());
                     break;
