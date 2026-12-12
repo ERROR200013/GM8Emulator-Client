@@ -273,6 +273,8 @@ pub struct RoomAnalysis {
     pub mechanics: Vec<DetectedObjectTarget>,
     pub all_non_hazard_objects: Vec<(i32, String)>,
     pub static_solids: Vec<[i32; 4]>,
+    pub static_platforms: Vec<[i32; 4]>,
+    pub platform_obj_flags: Vec<bool>,
     pub standable_ledges: Vec<StandableLedge>,
     /// Precise hazard sample density (0..=4 sub-pixels hit per 8x8 cell)
     pub grid_cols: usize,
@@ -748,6 +750,18 @@ struct SurrogateNode {
     dj: bool,
     jh: bool,
     gr: bool,
+    on_plat: bool,
+    prev_dir: i8,
+    smooth_pen: u16,
+}
+
+#[inline]
+fn mask_horiz_dir(m: u16) -> i8 {
+    match ((m & MASK_LEFT) != 0, (m & MASK_RIGHT) != 0) {
+        (false, true) => 1,
+        (true, false) => -1,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -791,10 +805,13 @@ impl SurrogatePhysics {
         Some(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sim_with_params(
         &self,
         solid_pref: &[u32],
         hazard_pref: &[u32],
+        plat_pref: Option<&[u32]>,
+        static_platforms: &[[i32; 4]],
         pw: usize,
         rel: [i32; 4],
         rw: i32,
@@ -806,7 +823,7 @@ impl SurrogatePhysics {
         prev_jh: bool,
         mask: u16,
         avoid: Option<&HashSet<(i32, i32)>>,
-    ) -> Option<(f64, f64, f64, bool, bool, bool)> {
+    ) -> Option<(f64, f64, f64, bool, bool, bool, bool)> {
         let is_solid = |ox: i32, oy: i32| rect_hit_solid(solid_pref, pw, rel, rw, rh, ox, oy);
         let is_hazard = |ox: i32, oy: i32| rect_hit_hazard(hazard_pref, pw, rel, rw, rh, ox, oy);
 
@@ -815,6 +832,7 @@ impl SurrogatePhysics {
             (true, false) => -1.0,
             _ => 0.0,
         };
+        let prev_y = y;
         let mut hspeed = self.max_speed * dir;
         let mut vspeed = v.clamp(-self.max_vspeed, self.max_vspeed);
         let mut ndj = dj;
@@ -833,7 +851,8 @@ impl SurrogatePhysics {
 
         let ix0 = gm8_round(x);
         let iy0 = gm8_round(y);
-        let prev_grounded = is_solid(ix0, iy0 + 1);
+        let touching_plat = plat_pref.is_some_and(|pp| rect_hit_solid(pp, pw, rel, rw, rh, ix0, iy0 + 1));
+        let prev_grounded = is_solid(ix0, iy0 + 1) || touching_plat;
         if pressed {
             if prev_grounded {
                 vspeed = self.jump1_v;
@@ -900,6 +919,21 @@ impl SurrogatePhysics {
             }
         }
 
+        if vspeed >= 0.0 && !static_platforms.is_empty() {
+            let ix_p = gm8_round(x);
+            for &[pl, pt, pr, _pb] in static_platforms {
+                if ix_p + rel[2] >= pl && ix_p + rel[0] <= pr {
+                    let stand_y = f64::from(pt - 1 - rel[3]);
+                    if prev_y <= stand_y + 0.5 && y >= stand_y && !is_solid(ix_p, gm8_round(stand_y)) {
+                        y = stand_y;
+                        vspeed = 0.0;
+                        ndj = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         let ix1 = gm8_round(x);
         let iy1 = gm8_round(y);
         if is_hazard(ix1, iy1) {
@@ -910,10 +944,15 @@ impl SurrogatePhysics {
                 return None;
             }
         }
-        let next_gr = vspeed >= -0.05 && vspeed <= self.gravity + 0.05 && is_solid(ix1, iy1 + 1);
-        Some((x, y, vspeed, ndj, next_jh, next_gr))
+        let next_on_plat = plat_pref.is_some_and(|pp| rect_hit_solid(pp, pw, rel, rw, rh, ix1, iy1 + 1));
+        let on_plat_top = static_platforms
+            .iter()
+            .any(|&[pl, pt, pr, _]| pt - 1 - rel[3] == iy1 && ix1 + rel[2] >= pl && ix1 + rel[0] <= pr);
+        let next_gr = vspeed >= -0.05 && vspeed <= self.gravity + 0.05 && (is_solid(ix1, iy1 + 1) || on_plat_top);
+        Some((x, y, vspeed, ndj, next_jh, next_gr, next_on_plat))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe(
         game: &mut Game,
         fast_root_snap: &FastSearchSnapshot,
@@ -924,6 +963,8 @@ impl SurrogatePhysics {
         mouse_pos: (i32, i32),
         solid_pref: &[u32],
         hazard_pref: &[u32],
+        plat_pref: Option<&[u32]>,
+        static_platforms: &[[i32; 4]],
         pw: usize,
         rel: [i32; 4],
         rw: i32,
@@ -932,7 +973,6 @@ impl SurrogatePhysics {
         if analysis.moving_hazard_count > 0
             || analysis.moving_solid_count > 0
             || !analysis.mechanics.is_empty()
-            || analysis.has_moving_warps
         {
             return None;
         }
@@ -1102,8 +1142,8 @@ impl SurrogatePhysics {
                     let Some(rsi) = fast_step_check(game, classifier, record_settings.player_mask_override, analysis) else {
                         break;
                     };
-                    let Some((nx, ny, nv, ndj, njh, _)) = phys.sim_with_params(
-                        solid_pref, hazard_pref, pw, rel, rw, rh, sx, sy, sv, sdj, sjh, m, None,
+                    let Some((nx, ny, nv, ndj, njh, _, _)) = phys.sim_with_params(
+                        solid_pref, hazard_pref, plat_pref, static_platforms, pw, rel, rw, rh, sx, sy, sv, sdj, sjh, m, None,
                     ) else {
                         diverged = true;
                         break;
@@ -1198,6 +1238,8 @@ struct FastSurrogatePlanner {
     rel: [i32; 4],
     solid_pref: Vec<u32>,
     hazard_pref: Vec<u32>,
+    static_platforms: Vec<[i32; 4]>,
+    plat_pref: Vec<u32>,
     exact_plats: Vec<ExactPlat>,
     start_plat: usize,
     goal_id: usize,
@@ -1222,6 +1264,7 @@ struct FastSurrogatePlanner {
     root_dj: bool,
     root_jh: bool,
     root_held: u16,
+    stand_y_off: f64,
     phase: SurrogatePhase,
 }
 
@@ -1243,10 +1286,30 @@ impl FastSurrogatePlanner {
         if rw <= 0 || rh <= 0 || rw > 2048 || rh > 2048 {
             return None;
         }
+        let goal_warp_moving = match goal_mode {
+            ShortcutGoalMode::Auto => analysis.has_moving_warps,
+            ShortcutGoalMode::SpecificObject(target_oid) => {
+                let mut moving = false;
+                let mut itw = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = itw.next(&game.room.instance_list) {
+                    let inst = game.room.instance_list.get(h);
+                    if inst.object_index.get() == target_oid
+                        && (analysis.baseline_moving_ids.contains(&inst.id.get())
+                            || inst.hspeed.get().into_inner().abs() > 1e-4
+                            || inst.vspeed.get().into_inner().abs() > 1e-4)
+                    {
+                        moving = true;
+                        break;
+                    }
+                }
+                moving
+            },
+            ShortcutGoalMode::RoomEdge(_) => false,
+        };
         if analysis.moving_hazard_count > 0
             || analysis.moving_solid_count > 0
             || !analysis.mechanics.is_empty()
-            || analysis.has_moving_warps
+            || goal_warp_moving
         {
             return None;
         }
@@ -1345,6 +1408,30 @@ impl FastSurrogatePlanner {
         }
         let hazard_pref = build_pref_map(&hazard_px, rw_u, rh_u);
 
+        let static_platforms = analysis.static_platforms.clone();
+        let plat_pref = if static_platforms.is_empty() {
+            Vec::new()
+        } else {
+            let mut plat_px = vec![0u8; rw_u * rh_u];
+            for &[l, t, r, b] in &static_platforms {
+                if r < 0 || b < 0 || l >= rw || t >= rh || l > r || t > b {
+                    continue;
+                }
+                let x0 = l.clamp(0, rw - 1) as usize;
+                let x1 = r.clamp(0, rw - 1) as usize;
+                let y0 = t.clamp(0, rh - 1) as usize;
+                let y1 = b.clamp(0, rh - 1) as usize;
+                for py in y0..=y1 {
+                    let row_off = py * rw_u;
+                    for px in x0..=x1 {
+                        plat_px[row_off + px] = 1;
+                    }
+                }
+            }
+            build_pref_map(&plat_px, rw_u, rh_u)
+        };
+        let plat_pref_opt = if plat_pref.is_empty() { None } else { Some(plat_pref.as_slice()) };
+
         let phys = SurrogatePhysics::probe(
             game,
             fast_root_snap,
@@ -1355,6 +1442,8 @@ impl FastSurrogatePlanner {
             mouse_pos,
             &solid_pref,
             &hazard_pref,
+            plat_pref_opt,
+            &static_platforms,
             pw,
             rel,
             rw,
@@ -1373,7 +1462,12 @@ impl FastSurrogatePlanner {
         let is_solid_fn = |ox: i32, oy: i32| rect_hit_solid(&solid_pref, pw, rel, rw, rh, ox, oy);
         let is_hazard_fn = |ox: i32, oy: i32| rect_hit_hazard(&hazard_pref, pw, rel, rw, rh, ox, oy);
 
-        let mut top_ys: Vec<i32> = analysis.static_solids.iter().map(|s| s[1]).collect();
+        let mut top_ys: Vec<i32> = analysis
+            .static_solids
+            .iter()
+            .chain(static_platforms.iter())
+            .map(|s| s[1])
+            .collect();
         top_ys.sort_unstable();
         top_ys.dedup();
         let mut exact_plats: Vec<ExactPlat> = Vec::new();
@@ -1384,7 +1478,10 @@ impl FastSurrogatePlanner {
             }
             let mut run_start: Option<i32> = None;
             for x in 0..rw {
-                let ok = !is_solid_fn(x, sy_i) && !is_hazard_fn(x, sy_i) && is_solid_fn(x, sy_i + 1);
+                let on_top_plat = static_platforms
+                    .iter()
+                    .any(|&[pl, pt, pr, _]| pt == t && x + rel[2] >= pl && x + rel[0] <= pr);
+                let ok = !is_solid_fn(x, sy_i) && !is_hazard_fn(x, sy_i) && (is_solid_fn(x, sy_i + 1) || on_top_plat);
                 if ok {
                     if run_start.is_none() {
                         run_start = Some(x);
@@ -1416,7 +1513,28 @@ impl FastSurrogatePlanner {
         let start_iy = gm8_round(root_y);
         let start_plat = exact_plats
             .iter()
-            .position(|p| p.sy_i == start_iy && start_ix >= p.safe_x0 && start_ix <= p.safe_x1)?;
+            .position(|p| p.sy_i == start_iy && start_ix >= p.safe_x0 && start_ix <= p.safe_x1)
+            .or_else(|| {
+                exact_plats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.sy_i == start_iy)
+                    .min_by_key(|(_, p)| {
+                        if start_ix < p.safe_x0 {
+                            p.safe_x0 - start_ix
+                        } else if start_ix > p.safe_x1 {
+                            start_ix - p.safe_x1
+                        } else {
+                            0
+                        }
+                    })
+                    .filter(|&(_, p)| {
+                        (start_ix < p.safe_x0 && p.safe_x0 - start_ix <= 4)
+                            || (start_ix > p.safe_x1 && start_ix - p.safe_x1 <= 4)
+                    })
+                    .map(|(idx, _)| idx)
+            })?;
+        let stand_y_off = f64::from(rel[3]) + 0.56;
 
         let cw = ((rw + 3) / 4) as usize;
         let ch = ((rh + 3) / 4) as usize;
@@ -1494,6 +1612,8 @@ impl FastSurrogatePlanner {
             rel,
             solid_pref,
             hazard_pref,
+            static_platforms,
+            plat_pref,
             exact_plats,
             start_plat,
             goal_id: n_plats,
@@ -1518,6 +1638,7 @@ impl FastSurrogatePlanner {
             root_dj,
             root_jh,
             root_held,
+            stand_y_off,
             phase: SurrogatePhase::BuildGraph {
                 pass: 0,
                 frontier,
@@ -1549,6 +1670,37 @@ impl FastSurrogatePlanner {
     }
 
     #[inline]
+    fn is_on_plat_top(&self, ix: i32, iy: i32) -> bool {
+        self.static_platforms
+            .iter()
+            .any(|&[pl, pt, pr, _]| pt - 1 - self.rel[3] == iy && ix + self.rel[2] >= pl && ix + self.rel[0] <= pr)
+    }
+
+    #[inline]
+    fn is_touching_plat(&self, ix: i32, iy: i32) -> bool {
+        !self.plat_pref.is_empty()
+            && rect_hit_solid(&self.plat_pref, self.pw, self.rel, self.rw, self.rh, ix, iy + 1)
+    }
+
+    #[inline]
+    fn is_grounded_at(&self, ix: i32, iy: i32, v: f64) -> bool {
+        self.is_grounded_v(v) && (self.is_solid(ix, iy + 1) || self.is_on_plat_top(ix, iy))
+    }
+
+    fn has_platform_between(&self, p: ExactPlat, q: ExactPlat) -> bool {
+        if self.static_platforms.is_empty() {
+            return false;
+        }
+        let x0 = p.safe_x0.min(q.safe_x0) - 140;
+        let x1 = p.safe_x1.max(q.safe_x1) + 140;
+        let y0 = p.sy_i.min(q.sy_i) - 140;
+        let y1 = p.sy_i.max(q.sy_i) + 140;
+        self.static_platforms
+            .iter()
+            .any(|&[pl, pt, pr, pb]| pr >= x0 && pl <= x1 && pb >= y0 && pt <= y1)
+    }
+
+    #[inline]
     fn sim_step(
         &self,
         x: f64,
@@ -1558,10 +1710,13 @@ impl FastSurrogatePlanner {
         prev_jh: bool,
         mask: u16,
         avoid: Option<&HashSet<(i32, i32)>>,
-    ) -> Option<(f64, f64, f64, bool, bool, bool)> {
+    ) -> Option<(f64, f64, f64, bool, bool, bool, bool)> {
+        let plat_opt = if self.plat_pref.is_empty() { None } else { Some(self.plat_pref.as_slice()) };
         self.phys.sim_with_params(
             &self.solid_pref,
             &self.hazard_pref,
+            plat_opt,
+            &self.static_platforms,
             self.pw,
             self.rel,
             self.rw,
@@ -1576,56 +1731,96 @@ impl FastSurrogatePlanner {
         )
     }
 
-    fn fill_actions(&self, gr: bool, jh: bool, dj: bool, is_rising: bool, buf: &mut [u16; 14]) -> usize {
+    fn fill_actions(&self, gr: bool, jh: bool, dj: bool, is_rising: bool, on_plat: bool, prev_dir: i8, buf: &mut [u16; 18]) -> usize {
+        Self::fill_actions_for_phys(&self.phys, gr, jh, dj, is_rising, on_plat, prev_dir, buf)
+    }
+
+    fn fill_actions_for_phys(
+        phys: &SurrogatePhysics,
+        gr: bool,
+        jh: bool,
+        dj: bool,
+        is_rising: bool,
+        on_plat: bool,
+        prev_dir: i8,
+        buf: &mut [u16; 18],
+    ) -> usize {
+        let dir_order: [u16; 3] = match prev_dir {
+            1 => [MASK_RIGHT, 0, MASK_LEFT],
+            -1 => [MASK_LEFT, 0, MASK_RIGHT],
+            _ => [0, MASK_RIGHT, MASK_LEFT],
+        };
         let mut n = 0usize;
         if gr {
-            buf[n] = MASK_RIGHT; n += 1;
-            buf[n] = MASK_LEFT; n += 1;
-            buf[n] = 0; n += 1;
+            for &dm in &dir_order {
+                buf[n] = dm;
+                n += 1;
+            }
             if !jh {
-                buf[n] = MASK_JUMP | MASK_RIGHT; n += 1;
-                buf[n] = MASK_JUMP | MASK_LEFT; n += 1;
-                buf[n] = MASK_JUMP; n += 1;
-                if self.phys.vjump_mult < 0.97 {
-                    buf[n] = MASK_JUMP_TAP | MASK_RIGHT; n += 1;
-                    buf[n] = MASK_JUMP_TAP | MASK_LEFT; n += 1;
+                for &dm in &dir_order {
+                    buf[n] = MASK_JUMP | dm;
+                    n += 1;
+                }
+                if phys.vjump_mult < 0.97 {
+                    buf[n] = MASK_JUMP_TAP | MASK_RIGHT;
+                    n += 1;
+                    buf[n] = MASK_JUMP_TAP | MASK_LEFT;
+                    n += 1;
                 }
             }
         } else if jh {
-            buf[n] = MASK_JUMP | MASK_RIGHT; n += 1;
-            buf[n] = MASK_JUMP | MASK_LEFT; n += 1;
-            buf[n] = MASK_JUMP; n += 1;
-            buf[n] = MASK_RIGHT; n += 1;
-            buf[n] = MASK_LEFT; n += 1;
-            buf[n] = 0; n += 1;
-        } else {
-            buf[n] = MASK_RIGHT; n += 1;
-            buf[n] = MASK_LEFT; n += 1;
-            buf[n] = 0; n += 1;
-            if self.phys.has_djump && dj {
-                buf[n] = MASK_JUMP | MASK_RIGHT; n += 1;
-                buf[n] = MASK_JUMP | MASK_LEFT; n += 1;
-                buf[n] = MASK_JUMP; n += 1;
-                if self.phys.vjump_mult < 0.97 {
-                    buf[n] = MASK_JUMP_TAP | MASK_RIGHT; n += 1;
-                    buf[n] = MASK_JUMP_TAP | MASK_LEFT; n += 1;
+            for &dm in &dir_order {
+                buf[n] = MASK_JUMP | dm;
+                n += 1;
+            }
+            for &dm in &dir_order {
+                buf[n] = dm;
+                n += 1;
+            }
+            if on_plat {
+                for &dm in &dir_order {
+                    buf[n] = MASK_JUMP_REPRESS | dm;
+                    n += 1;
                 }
             }
-            if self.phys.supports_cactus && is_rising {
-                buf[n] = MASK_JUMP_CACTUS | MASK_RIGHT; n += 1;
-                buf[n] = MASK_JUMP_CACTUS | MASK_LEFT; n += 1;
-                buf[n] = MASK_JUMP_CACTUS; n += 1;
+        } else {
+            for &dm in &dir_order {
+                buf[n] = dm;
+                n += 1;
+            }
+            if on_plat || (phys.has_djump && dj) {
+                for &dm in &dir_order {
+                    buf[n] = MASK_JUMP | dm;
+                    n += 1;
+                }
+                if phys.vjump_mult < 0.97 {
+                    buf[n] = MASK_JUMP_TAP | MASK_RIGHT;
+                    n += 1;
+                    buf[n] = MASK_JUMP_TAP | MASK_LEFT;
+                    n += 1;
+                }
+            }
+            if phys.supports_cactus && is_rising {
+                for &dm in &dir_order {
+                    buf[n] = MASK_JUMP_CACTUS | dm;
+                    n += 1;
+                }
             }
         }
         n
     }
 
     #[inline]
-    fn pack_key(x: f64, y: f64, v: f64, dj: bool, jh: bool, gr: bool) -> u64 {
+    fn pack_key(x: f64, y: f64, v: f64, dj: bool, jh: bool, gr: bool, on_plat: bool) -> u64 {
         let ix = gm8_round(x).clamp(0, 4095) as u64;
         let iy2 = gm8_round(y * 2.0).clamp(0, 8191) as u64;
         let iv2 = (gm8_round(v * 2.0) + 64).clamp(0, 255) as u64;
-        ix | (iy2 << 12) | (iv2 << 25) | (u64::from(dj) << 33) | (u64::from(jh) << 34) | (u64::from(gr) << 35)
+        ix | (iy2 << 12)
+            | (iv2 << 25)
+            | (u64::from(dj) << 33)
+            | (u64::from(jh) << 34)
+            | (u64::from(gr) << 35)
+            | (u64::from(on_plat) << 36)
     }
 
     #[inline]
@@ -1815,13 +2010,15 @@ impl FastSurrogatePlanner {
             let q = &self.exact_plats[target_pj];
             (f64::from(q.safe_x0 + q.safe_x1) * 0.5, f64::from(q.sy_i))
         };
-        let score_fn = |nx: f64, ny: f64, ndj: bool, nd: usize| -> f32 {
+        let score_fn = |nx: f64, ny: f64, ndj: bool, non_plat: bool, nd: usize, sm_pen: u16| -> f32 {
+            let plat_bonus = if !ndj && non_plat { 20.0 } else { 0.0 };
+            let smooth_cost = (sm_pen as f32) * 1.2;
             if use_direct_xy || opt_field.is_none() {
                 let d_eucl = ((nx - tx).abs() * 1.5 + (ny - ty).abs() * 1.2) as f32;
-                -d_eucl * 2.0 + if ndj && d_eucl > 40.0 { 60.0 } else { 0.0 } - (nd as f32) * 0.25
+                -d_eucl * 2.0 + if ndj && d_eucl > 40.0 { 60.0 } else { 0.0 } + plat_bonus - (nd as f32) * 0.25 - smooth_cost
             } else {
                 let d_field = self.sample_opt4(opt_field.unwrap(), nx, ny);
-                -d_field * 2.0 + if ndj && d_field > 40.0 { 45.0 } else { 0.0 } - (nd as f32) * 0.25
+                -d_field * 2.0 + if ndj && d_field > 40.0 { 45.0 } else { 0.0 } + plat_bonus - (nd as f32) * 0.25 - smooth_cost
             }
         };
 
@@ -1831,14 +2028,15 @@ impl FastSurrogatePlanner {
         let mut vis: HashSet<u64> = HashSet::with_capacity(16384);
 
         for (si_idx, &(sx, sy, sv, sdj, sjh, sgr)) in init_states.iter().enumerate() {
-            let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr);
+            let son_plat = self.is_touching_plat(gm8_round(sx), gm8_round(sy));
+            let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr, son_plat);
             if vis.insert(k) {
                 let idx = nodes.len();
                 nodes.push(SurrogateNode {
-                    parent: u32::MAX, mask: 0, d: 0, x: sx, y: sy, v: sv, dj: sdj, jh: sjh, gr: sgr,
+                    parent: u32::MAX, mask: 0, d: 0, x: sx, y: sy, v: sv, dj: sdj, jh: sjh, gr: sgr, on_plat: son_plat, prev_dir: 0, smooth_pen: 0,
                 });
                 roots_of.push(si_idx);
-                let sc = score_fn(sx, sy, sdj, 0);
+                let sc = score_fn(sx, sy, sdj, son_plat, 0, 0);
                 heap.push(LocalQueueItem {
                     priority: (sc * 100.0) as i64,
                     node_idx: idx,
@@ -1847,7 +2045,7 @@ impl FastSurrogatePlanner {
         }
 
         let mut exp = 0usize;
-        let mut act_buf = [0u16; 14];
+        let mut act_buf = [0u16; 18];
         while let Some(item) = heap.pop() {
             if exp >= max_exp {
                 break;
@@ -1858,10 +2056,10 @@ impl FastSurrogatePlanner {
             if n.d >= max_depth {
                 continue;
             }
-            let act_cnt = self.fill_actions(n.gr, n.jh, n.dj, n.v < -1.0, &mut act_buf);
+            let act_cnt = self.fill_actions(n.gr, n.jh, n.dj, n.v < -1.0, n.on_plat, n.prev_dir, &mut act_buf);
             for ai in 0..act_cnt {
                 let m = act_buf[ai];
-                let Some((nx, ny, nv, ndj, njh, ngr)) = self.sim_step(n.x, n.y, n.v, n.dj, n.jh, m, avoid) else {
+                let Some((nx, ny, nv, ndj, njh, ngr, non_plat)) = self.sim_step(n.x, n.y, n.v, n.dj, n.jh, m, avoid) else {
                     continue;
                 };
                 let nd = (n.d as usize) + 1;
@@ -1890,14 +2088,37 @@ impl FastSurrogatePlanner {
                     seq.reverse();
                     return (Some((root_idx, seq, nx, ny)), exp);
                 }
-                let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr);
+                let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr, non_plat);
                 if !vis.insert(k) {
                     continue;
                 }
-                let sc = score_fn(nx, ny, ndj, nd);
+                let ndir = mask_horiz_dir(m);
+                let next_dir = if ndir != 0 { ndir } else { n.prev_dir };
+                let mut step_pen: u16 = 0;
+                if n.prev_dir != 0 && ndir != 0 && ndir != n.prev_dir {
+                    step_pen += 5;
+                } else if n.prev_dir == 0 && ndir != 0 {
+                    step_pen += 1;
+                }
+                if (m & (MASK_JUMP_TAP | MASK_JUMP_CACTUS)) != 0 {
+                    step_pen += 1;
+                }
+                let new_sm_pen = n.smooth_pen.saturating_add(step_pen);
+                let sc = score_fn(nx, ny, ndj, non_plat, nd, new_sm_pen);
                 let cidx = nodes.len();
                 nodes.push(SurrogateNode {
-                    parent: ni as u32, mask: m, d: nd as u8, x: nx, y: ny, v: nv, dj: ndj, jh: njh, gr: ngr,
+                    parent: ni as u32,
+                    mask: m,
+                    d: nd as u8,
+                    x: nx,
+                    y: ny,
+                    v: nv,
+                    dj: ndj,
+                    jh: njh,
+                    gr: ngr,
+                    on_plat: non_plat,
+                    prev_dir: next_dir,
+                    smooth_pen: new_sm_pen,
                 });
                 roots_of.push(0);
                 heap.push(LocalQueueItem {
@@ -1920,19 +2141,68 @@ impl FastSurrogatePlanner {
         max_depth: u8,
         avoid: Option<&HashSet<(i32, i32)>>,
     ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
+        Self::run_astar_core(
+            &self.phys,
+            self.rw,
+            self.rh,
+            self.pw,
+            self.rel,
+            &self.solid_pref,
+            &self.hazard_pref,
+            &self.plat_pref,
+            &self.static_platforms,
+            &self.exact_plats,
+            self.goal_id,
+            &self.goal_bboxes,
+            init_states,
+            target_pj,
+            dist1,
+            w_h,
+            w_g,
+            max_exp,
+            max_depth,
+            avoid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_astar_core(
+        phys: &SurrogatePhysics,
+        rw: i32,
+        rh: i32,
+        pw: usize,
+        rel: [i32; 4],
+        solid_pref: &[u32],
+        hazard_pref: &[u32],
+        plat_pref: &[u32],
+        static_platforms: &[[i32; 4]],
+        exact_plats: &[ExactPlat],
+        goal_id: usize,
+        goal_bboxes: &[[i32; 4]],
+        init_states: &[(f64, f64, f64, bool, bool, bool)],
+        target_pj: usize,
+        dist1: &[u16],
+        w_h: f32,
+        w_g: f32,
+        max_exp: usize,
+        max_depth: u8,
+        avoid: Option<&HashSet<(i32, i32)>>,
+    ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
         if init_states.is_empty() {
             return (None, 0);
         }
-        let rw_u = self.rw as usize;
+        let rw_u = rw as usize;
+        let plat_opt = if plat_pref.is_empty() { None } else { Some(plat_pref) };
         let lookup_d1 = |x: f64, y: f64| -> u16 {
-            let ix = gm8_round(x).clamp(0, self.rw - 1) as usize;
-            let iy = gm8_round(y).clamp(0, self.rh - 1) as usize;
+            let ix = gm8_round(x).clamp(0, rw - 1) as usize;
+            let iy = gm8_round(y).clamp(0, rh - 1) as usize;
             dist1[iy * rw_u + ix]
         };
-        let score_fn = |nx: f64, ny: f64, ndj: bool, nd: usize| -> f32 {
+        let score_fn = |nx: f64, ny: f64, ndj: bool, non_plat: bool, nd: usize, sm_pen: u16| -> f32 {
             let d1 = lookup_d1(nx, ny);
             let d1_f = if d1 == u16::MAX { 9999.0 } else { f32::from(d1) };
-            -d1_f * w_h - (nd as f32) * w_g + if ndj && d1 > 28 { 35.0 } else { 0.0 }
+            let plat_bonus = if !ndj && non_plat { 20.0 } else { 0.0 };
+            -d1_f * w_h - (nd as f32) * w_g + if ndj && d1 > 28 { 35.0 } else { 0.0 } + plat_bonus - (sm_pen as f32) * 1.2
         };
 
         let mut nodes: Vec<SurrogateNode> = Vec::with_capacity(8192);
@@ -1941,14 +2211,15 @@ impl FastSurrogatePlanner {
         let mut vis: HashSet<u64> = HashSet::with_capacity(32768);
 
         for (si_idx, &(sx, sy, sv, sdj, sjh, sgr)) in init_states.iter().enumerate() {
-            let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr);
+            let son_plat = plat_opt.is_some_and(|pp| rect_hit_solid(pp, pw, rel, rw, rh, gm8_round(sx), gm8_round(sy) + 1));
+            let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr, son_plat);
             if vis.insert(k) {
                 let idx = nodes.len();
                 nodes.push(SurrogateNode {
-                    parent: u32::MAX, mask: 0, d: 0, x: sx, y: sy, v: sv, dj: sdj, jh: sjh, gr: sgr,
+                    parent: u32::MAX, mask: 0, d: 0, x: sx, y: sy, v: sv, dj: sdj, jh: sjh, gr: sgr, on_plat: son_plat, prev_dir: 0, smooth_pen: 0,
                 });
                 roots_of.push(si_idx);
-                let sc = score_fn(sx, sy, sdj, 0);
+                let sc = score_fn(sx, sy, sdj, son_plat, 0, 0);
                 heap.push(LocalQueueItem {
                     priority: (sc * 100.0) as i64,
                     node_idx: idx,
@@ -1957,7 +2228,7 @@ impl FastSurrogatePlanner {
         }
 
         let mut exp = 0usize;
-        let mut act_buf = [0u16; 14];
+        let mut act_buf = [0u16; 18];
         while let Some(item) = heap.pop() {
             if exp >= max_exp {
                 break;
@@ -1968,19 +2239,41 @@ impl FastSurrogatePlanner {
             if n.d >= max_depth {
                 continue;
             }
-            let act_cnt = self.fill_actions(n.gr, n.jh, n.dj, n.v < -1.0, &mut act_buf);
+            let act_cnt = Self::fill_actions_for_phys(phys, n.gr, n.jh, n.dj, n.v < -1.0, n.on_plat, n.prev_dir, &mut act_buf);
             for ai in 0..act_cnt {
                 let m = act_buf[ai];
-                let Some((nx, ny, nv, ndj, njh, ngr)) = self.sim_step(n.x, n.y, n.v, n.dj, n.jh, m, avoid) else {
+                let Some((nx, ny, nv, ndj, njh, ngr, non_plat)) = phys.sim_with_params(
+                    solid_pref,
+                    hazard_pref,
+                    plat_opt,
+                    static_platforms,
+                    pw,
+                    rel,
+                    rw,
+                    rh,
+                    n.x,
+                    n.y,
+                    n.v,
+                    n.dj,
+                    n.jh,
+                    m,
+                    avoid,
+                ) else {
                     continue;
                 };
                 let nd = (n.d as usize) + 1;
                 let ix = gm8_round(nx);
                 let iy = gm8_round(ny);
-                let hit = if target_pj == self.goal_id {
-                    self.is_goal_origin_hit(ix, iy)
+                let hit = if target_pj == goal_id {
+                    let pl = ix + rel[0];
+                    let pt = iy + rel[1];
+                    let pr = ix + rel[2];
+                    let pb = iy + rel[3];
+                    goal_bboxes
+                        .iter()
+                        .any(|&[ol, ot, or, ob]| pl <= or && pr >= ol && pt <= ob && pb >= ot)
                 } else {
-                    let q = &self.exact_plats[target_pj];
+                    let q = &exact_plats[target_pj];
                     ngr && iy == q.sy_i && ix >= q.safe_x0 && ix <= q.safe_x1
                 };
                 if hit {
@@ -2000,14 +2293,37 @@ impl FastSurrogatePlanner {
                     seq.reverse();
                     return (Some((root_idx, seq, nx, ny)), exp);
                 }
-                let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr);
+                let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr, non_plat);
                 if !vis.insert(k) {
                     continue;
                 }
-                let sc = score_fn(nx, ny, ndj, nd);
+                let ndir = mask_horiz_dir(m);
+                let next_dir = if ndir != 0 { ndir } else { n.prev_dir };
+                let mut step_pen: u16 = 0;
+                if n.prev_dir != 0 && ndir != 0 && ndir != n.prev_dir {
+                    step_pen += 5;
+                } else if n.prev_dir == 0 && ndir != 0 {
+                    step_pen += 1;
+                }
+                if (m & (MASK_JUMP_TAP | MASK_JUMP_CACTUS)) != 0 {
+                    step_pen += 1;
+                }
+                let new_sm_pen = n.smooth_pen.saturating_add(step_pen);
+                let sc = score_fn(nx, ny, ndj, non_plat, nd, new_sm_pen);
                 let cidx = nodes.len();
                 nodes.push(SurrogateNode {
-                    parent: ni as u32, mask: m, d: nd as u8, x: nx, y: ny, v: nv, dj: ndj, jh: njh, gr: ngr,
+                    parent: ni as u32,
+                    mask: m,
+                    d: nd as u8,
+                    x: nx,
+                    y: ny,
+                    v: nv,
+                    dj: ndj,
+                    jh: njh,
+                    gr: ngr,
+                    on_plat: non_plat,
+                    prev_dir: next_dir,
+                    smooth_pen: new_sm_pen,
                 });
                 roots_of.push(0);
                 heap.push(LocalQueueItem {
@@ -2087,6 +2403,7 @@ impl FastSurrogatePlanner {
         cur_snap: &Rc<FastSearchSnapshot>,
         cur_held: u16,
         v: usize,
+        budget_ms: u128,
         rollouts_run: &mut usize,
         simulated_frames: &mut u64,
     ) -> Option<(Vec<u16>, f64, f64, f64, bool, bool, u16, FastSearchSnapshot, Vec<ShortcutTrajPoint>)> {
@@ -2101,6 +2418,8 @@ impl FastSurrogatePlanner {
             v: f64,
             dj: bool,
             gr: bool,
+            on_plat: bool,
+            prev_dir: i8,
         }
 
         if v != self.goal_id {
@@ -2124,13 +2443,14 @@ impl FastSurrogatePlanner {
         let iy0 = gm8_round(si0.y);
         let dj0 = si0.djump.unwrap_or(1.0) > 0.0;
         let jh0 = (cur_held & MASK_JUMP) != 0;
-        let gr0 = self.is_grounded_v(si0.vspeed) && self.is_solid(ix0, iy0 + 1);
+        let gr0 = self.is_grounded_at(ix0, iy0, si0.vspeed);
+        let op0 = self.is_touching_plat(ix0, iy0);
 
         let mut nodes: Vec<RealBridgeNode> = Vec::with_capacity(1280);
         let mut heap: BinaryHeap<LocalQueueItem> = BinaryHeap::new();
         let mut vis: HashSet<u64> = HashSet::with_capacity(4096);
 
-        let k0 = Self::pack_key(si0.x, si0.y, si0.vspeed, dj0, jh0, gr0);
+        let k0 = Self::pack_key(si0.x, si0.y, si0.vspeed, dj0, jh0, gr0, op0);
         vis.insert(k0);
         nodes.push(RealBridgeNode {
             snap: Rc::clone(cur_snap),
@@ -2143,6 +2463,8 @@ impl FastSurrogatePlanner {
             v: si0.vspeed,
             dj: dj0,
             gr: gr0,
+            on_plat: op0,
+            prev_dir: 0,
         });
         let d0 = lookup_d1(si0.x, si0.y);
         let d0_f = if d0 == u16::MAX { 9999.0 } else { f32::from(d0) };
@@ -2153,22 +2475,23 @@ impl FastSurrogatePlanner {
 
         let mut exp = 0usize;
         let mut frames_sim = 0u64;
-        let mut act_buf = [0u16; 14];
+        let mut act_buf = [0u16; 18];
+        let t_bridge = Instant::now();
         while let Some(item) = heap.pop() {
-            if exp >= 1_200 {
+            if exp >= 1_200 || t_bridge.elapsed().as_millis() >= budget_ms {
                 break;
             }
             exp += 1;
             let ni = item.node_idx;
-            let (snap, d, held, x, y, v_cur, dj, gr) = {
+            let (snap, d, held, x, y, v_cur, dj, gr, op, pdir) = {
                 let n = &nodes[ni];
-                (Rc::clone(&n.snap), n.d, n.held, n.x, n.y, n.v, n.dj, n.gr)
+                (Rc::clone(&n.snap), n.d, n.held, n.x, n.y, n.v, n.dj, n.gr, n.on_plat, n.prev_dir)
             };
-            if d >= 130 {
+            if d >= 220 {
                 continue;
             }
             let jh = (held & MASK_JUMP) != 0;
-            let act_cnt = self.fill_actions(gr, jh, dj, v_cur < -1.0, &mut act_buf);
+            let act_cnt = self.fill_actions(gr, jh, dj, v_cur < -1.0, op, pdir, &mut act_buf);
             for ai in 0..act_cnt {
                 let m = act_buf[ai];
                 snap.restore(game);
@@ -2228,7 +2551,8 @@ impl FastSurrogatePlanner {
                 let iy = gm8_round(si.y);
                 let ndj = si.djump.unwrap_or(1.0) > 0.0;
                 let njh = (nh & MASK_JUMP) != 0;
-                let ngr = self.is_grounded_v(si.vspeed) && self.is_solid(ix, iy + 1);
+                let ngr = self.is_grounded_at(ix, iy, si.vspeed);
+                let nop = self.is_touching_plat(ix, iy);
                 let nd = (d as usize) + 1;
 
                 let hit = if v == self.goal_id {
@@ -2276,13 +2600,19 @@ impl FastSurrogatePlanner {
                     return Some((leg_seq, si.x, si.y, si.vspeed, ndj, njh, nh, snap_end, leg_pts));
                 }
 
-                let k = Self::pack_key(si.x, si.y, si.vspeed, ndj, njh, ngr);
+                let k = Self::pack_key(si.x, si.y, si.vspeed, ndj, njh, ngr, nop);
                 if !vis.insert(k) {
                     continue;
                 }
                 let d1 = lookup_d1(si.x, si.y);
                 let d1_f = if d1 == u16::MAX { 9999.0 } else { f32::from(d1) };
-                let sc = -d1_f * 1.5 - (nd as f32) * 3.0 + if ndj && d1 > 28 { 35.0 } else { 0.0 };
+                let ndir = mask_horiz_dir(m);
+                let next_dir = if ndir != 0 { ndir } else { pdir };
+                let mut rev_pen = 0.0f32;
+                if pdir != 0 && ndir != 0 && ndir != pdir {
+                    rev_pen = 3.0;
+                }
+                let sc = -d1_f * 1.5 - (nd as f32) * 3.0 + if ndj && d1 > 28 { 35.0 } else { 0.0 } - rev_pen;
                 let cidx = nodes.len();
                 nodes.push(RealBridgeNode {
                     snap: Rc::new(FastSearchSnapshot::capture(game)),
@@ -2295,6 +2625,8 @@ impl FastSurrogatePlanner {
                     v: si.vspeed,
                     dj: ndj,
                     gr: ngr,
+                    on_plat: nop,
+                    prev_dir: next_dir,
                 });
                 heap.push(LocalQueueItem {
                     priority: (sc * 100.0) as i64,
@@ -2305,6 +2637,240 @@ impl FastSurrogatePlanner {
         *rollouts_run += 1;
         *simulated_frames += frames_sim;
         None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_replay_smoothed_leg(
+        &self,
+        game: &mut Game,
+        classifier: &mut ObjectClassifier,
+        record_settings: &RecordSettings,
+        analysis: &RoomAnalysis,
+        vks: &ShortcutVks,
+        mouse_pos: (i32, i32),
+        anchor_room: i32,
+        cur_snap: &FastSearchSnapshot,
+        cur_held: u16,
+        v: usize,
+        cand: &[u16],
+        target_end_x: f64,
+    ) -> Option<(Vec<u16>, f64, f64, f64, bool, bool, u16, FastSearchSnapshot, Vec<ShortcutTrajPoint>)> {
+        cur_snap.restore(game);
+        let mut h = cur_held;
+        let mut leg_pts = Vec::with_capacity(cand.len());
+        let mut last_alive = (self.root_x, self.root_y);
+        for (fi, &m) in cand.iter().enumerate() {
+            let prev_h = h;
+            let (fr, nh) = build_frame_from_mask(h, m, vks, mouse_pos);
+            h = nh;
+            if !step_sim_frame(game, &fr) {
+                return None;
+            }
+            let is_jump = (m & (MASK_JUMP_TAP | MASK_JUMP_REPRESS)) != 0
+                || ((m & MASK_JUMP) != 0 && (prev_h & MASK_JUMP) == 0);
+            if game.room.id != anchor_room {
+                if v != self.goal_id || has_death_obj_only(game, &analysis.death_obj_flags) {
+                    return None;
+                }
+                leg_pts.push(ShortcutTrajPoint {
+                    room_id: anchor_room,
+                    x: last_alive.0 as f32,
+                    y: last_alive.1 as f32,
+                    is_jump,
+                    is_shoot: false,
+                    is_mechanic: false,
+                });
+                let snap_end = FastSearchSnapshot::capture(game);
+                return Some((
+                    cand[..=fi].to_vec(),
+                    last_alive.0,
+                    last_alive.1,
+                    0.0,
+                    false,
+                    (h & MASK_JUMP) != 0,
+                    h,
+                    snap_end,
+                    leg_pts,
+                ));
+            }
+            if has_death_obj_only(game, &analysis.death_obj_flags) {
+                return None;
+            }
+            let si = fast_step_check(game, classifier, record_settings.player_mask_override, analysis)?;
+            last_alive = (si.x, si.y);
+            leg_pts.push(ShortcutTrajPoint {
+                room_id: anchor_room,
+                x: si.x as f32,
+                y: si.y as f32,
+                is_jump,
+                is_shoot: false,
+                is_mechanic: false,
+            });
+            if v == self.goal_id && self.is_goal_bbox_hit(si.bbox) {
+                let snap_end = FastSearchSnapshot::capture(game);
+                return Some((
+                    cand[..=fi].to_vec(),
+                    si.x,
+                    si.y,
+                    si.vspeed,
+                    si.djump.unwrap_or(0.0) > 0.0,
+                    (h & MASK_JUMP) != 0,
+                    h,
+                    snap_end,
+                    leg_pts,
+                ));
+            }
+            if fi + 1 == cand.len() {
+                if v == self.goal_id {
+                    return None;
+                }
+                let pv = self.exact_plats[v];
+                let ix = gm8_round(si.x);
+                let iy = gm8_round(si.y);
+                let gr = self.is_grounded_at(ix, iy, si.vspeed);
+                if !gr || iy != pv.sy_i || ix < pv.safe_x0 || ix > pv.safe_x1 || (si.x - target_end_x).abs() > 0.6 {
+                    return None;
+                }
+                let snap_end = FastSearchSnapshot::capture(game);
+                return Some((
+                    cand.to_vec(),
+                    si.x,
+                    si.y,
+                    si.vspeed,
+                    si.djump.unwrap_or(1.0) > 0.0,
+                    (h & MASK_JUMP) != 0,
+                    h,
+                    snap_end,
+                    leg_pts,
+                ));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn smooth_leg_real_engine(
+        &self,
+        game: &mut Game,
+        classifier: &mut ObjectClassifier,
+        record_settings: &RecordSettings,
+        analysis: &RoomAnalysis,
+        vks: &ShortcutVks,
+        mouse_pos: (i32, i32),
+        anchor_room: i32,
+        cur_snap: &FastSearchSnapshot,
+        cur_held: u16,
+        v: usize,
+        best: (Vec<u16>, f64, f64, f64, bool, bool, u16, FastSearchSnapshot, Vec<ShortcutTrajPoint>),
+    ) -> (Vec<u16>, f64, f64, f64, bool, bool, u16, FastSearchSnapshot, Vec<ShortcutTrajPoint>) {
+        let target_end_x = best.1;
+        let (init_steps, init_tail) = (best.0, (best.1, best.2, best.3, best.4, best.5, best.6, best.7, best.8));
+        let (final_steps, final_tail) = smooth_steps_with_oracle(&init_steps, init_tail, 50, |cand| {
+            let res = self.try_replay_smoothed_leg(
+                game,
+                classifier,
+                record_settings,
+                analysis,
+                vks,
+                mouse_pos,
+                anchor_room,
+                cur_snap,
+                cur_held,
+                v,
+                cand,
+                target_end_x,
+            )?;
+            Some((res.0, (res.1, res.2, res.3, res.4, res.5, res.6, res.7, res.8)))
+        });
+        (
+            final_steps,
+            final_tail.0,
+            final_tail.1,
+            final_tail.2,
+            final_tail.3,
+            final_tail.4,
+            final_tail.5,
+            final_tail.6,
+            final_tail.7,
+        )
+    }
+
+    fn smooth_leg_surrogate(
+        &self,
+        cur_x: f64,
+        cur_y: f64,
+        cur_v: f64,
+        cur_dj: bool,
+        cur_jh: bool,
+        v: usize,
+        leg_seq: &[u16],
+        avoid: Option<&HashSet<(i32, i32)>>,
+    ) -> Vec<u16> {
+        if leg_seq.len() < 3 {
+            return leg_seq.to_vec();
+        }
+        let mut sx = cur_x;
+        let mut sy = cur_y;
+        let mut sv = cur_v;
+        let mut sdj = cur_dj;
+        let mut sjh = cur_jh;
+        let mut landed_orig = false;
+        for (fi, &m) in leg_seq.iter().enumerate() {
+            let Some((nx, ny, nv, ndj, njh, ngr, _)) = self.sim_step(sx, sy, sv, sdj, sjh, m, avoid) else {
+                return leg_seq.to_vec();
+            };
+            sx = nx;
+            sy = ny;
+            sv = nv;
+            sdj = ndj;
+            sjh = njh;
+            if v == self.goal_id && self.is_goal_origin_hit(gm8_round(sx), gm8_round(sy)) {
+                landed_orig = true;
+                break;
+            }
+            if fi + 1 == leg_seq.len() && v != self.goal_id {
+                let pv = self.exact_plats[v];
+                let ix = gm8_round(sx);
+                let iy = gm8_round(sy);
+                if ngr && iy == pv.sy_i && ix >= pv.safe_x0 && ix <= pv.safe_x1 {
+                    landed_orig = true;
+                }
+            }
+        }
+        if !landed_orig {
+            return leg_seq.to_vec();
+        }
+        let target_end_x = sx;
+        let (smoothed, _) = smooth_steps_with_oracle(leg_seq, (), 12, |cand| {
+            let mut x = cur_x;
+            let mut y = cur_y;
+            let mut vel = cur_v;
+            let mut dj = cur_dj;
+            let mut jh = cur_jh;
+            for (fi, &m) in cand.iter().enumerate() {
+                let (nx, ny, nv, ndj, njh, ngr, _) = self.sim_step(x, y, vel, dj, jh, m, avoid)?;
+                x = nx;
+                y = ny;
+                vel = nv;
+                dj = ndj;
+                jh = njh;
+                let ix = gm8_round(x);
+                let iy = gm8_round(y);
+                if v == self.goal_id {
+                    if self.is_goal_origin_hit(ix, iy) {
+                        return Some((cand[..=fi].to_vec(), ()));
+                    }
+                } else if fi + 1 == cand.len() {
+                    let pv = self.exact_plats[v];
+                    if ngr && iy == pv.sy_i && ix >= pv.safe_x0 && ix <= pv.safe_x1 && (x - target_end_x).abs() <= 0.6 {
+                        return Some((cand.to_vec(), ()));
+                    }
+                    return None;
+                }
+            }
+            None
+        });
+        smoothed
     }
 
     fn insert_edge(adj: &mut [Vec<(usize, usize)>], u: usize, v: usize, w: usize) {
@@ -2453,8 +3019,13 @@ impl FastSurrogatePlanner {
                             continue;
                         }
                         let q = self.exact_plats[pj];
+                        let has_plat = self.has_platform_between(p, q);
+                        let long_drop = q.y > p.y + 120;
                         let dx_gap = (q.safe_x0 - p.safe_x1).max(p.safe_x0 - q.safe_x1).max(0);
-                        if dx_gap > 260 || p.y - q.y > 165 {
+                        let max_dx = if has_plat { 480 } else { 260 };
+                        let max_up = if has_plat { 320 } else { 165 };
+                        let max_opt = if has_plat || long_drop { 950.0 } else { 700.0 };
+                        if dx_gap > max_dx || p.y - q.y > max_up {
                             continue;
                         }
                         let mut min_opt = 9999.0f32;
@@ -2465,7 +3036,7 @@ impl FastSurrogatePlanner {
                                 min_opt = min_opt.min(self.sample_opt4(field, f64::from(x), f64::from(p.sy_i)));
                             }
                         }
-                        if min_opt < 700.0 {
+                        if min_opt < max_opt {
                             raw_cands.push((min_opt, pj));
                         }
                     }
@@ -2481,7 +3052,7 @@ impl FastSurrogatePlanner {
                 let try_goal = match &mut self.phase {
                     SurrogatePhase::BuildGraph { goal_tried_pass, .. } => {
                         if !goal_tried_pass[pi]
-                            && self.min_dist1_goal[pi] < 650
+                            && self.min_dist1_goal[pi] < 1_000
                             && !self.banned_edges.contains(&(pi, self.goal_id))
                         {
                             goal_tried_pass[pi] = true;
@@ -2494,9 +3065,10 @@ impl FastSurrogatePlanner {
                 };
                 if try_goal {
                     let starts = self.starts_for_ep(pi, 0);
-                    let sy = f64::from(self.exact_plats[pi].y) - 8.56;
+                    let sy = f64::from(self.exact_plats[pi].y) - self.stand_y_off;
                     let init: Vec<(f64, f64, f64, bool, bool, bool)> =
                         starts.iter().map(|&sx| (sx, sy, 0.0, true, false, true)).collect();
+                    let goal_depth = if self.min_dist1_goal[pi] >= 500 { 220 } else { 160 };
                     let (mut win, mut exp) = self.fast_astar_1px(
                         &init,
                         self.goal_id,
@@ -2504,7 +3076,7 @@ impl FastSurrogatePlanner {
                         1.5,
                         3.0,
                         if pass == 0 { 60_000 } else { 350_000 },
-                        160,
+                        goal_depth,
                         None,
                     );
                     if win.is_none() && pass >= 1 {
@@ -2515,7 +3087,7 @@ impl FastSurrogatePlanner {
                             1.0,
                             3.0,
                             500_000,
-                            160,
+                            goal_depth,
                             None,
                         );
                         win = w2;
@@ -2564,24 +3136,29 @@ impl FastSurrogatePlanner {
 
                 let p = self.exact_plats[pi];
                 let q = self.exact_plats[pj];
-                let sy = f64::from(p.y) - 8.56;
+                let has_plat = self.has_platform_between(p, q);
+                let sy = f64::from(p.y) - self.stand_y_off;
                 let starts = self.starts_for_ep(pi, 7);
                 let init: Vec<(f64, f64, f64, bool, bool, bool)> =
                     starts.iter().map(|&sx| (sx, sy, 0.0, true, false, true)).collect();
                 let max_exp = if pass == 0 { 25_000 } else { 60_000 };
+                let max_d = if has_plat || q.y > p.y + 160 { 200 } else { 130 };
                 let (mut win, mut exp) = self.fast_gbfs_init(
                     &init,
                     pj,
                     self.opt_fields[pj].as_deref(),
                     max_exp,
-                    130,
+                    max_d,
                     false,
                     None,
                 );
                 if win.is_none() && pass >= 1 {
                     let dx_gap = (q.safe_x0 - p.safe_x1).max(p.safe_x0 - q.safe_x1).max(0);
-                    if dx_gap <= 220 && p.y - q.y <= 155 && min_opt < 450.0 {
-                        let (w2, e2) = self.fast_gbfs_init(&init, pj, None, 40_000, 130, true, None);
+                    let max_dx2 = if has_plat { 420 } else { 220 };
+                    let max_up2 = if has_plat { 280 } else { 155 };
+                    let max_opt2 = if has_plat || q.y > p.y + 120 { 900.0 } else { 650.0 };
+                    if dx_gap <= max_dx2 && p.y - q.y <= max_up2 && min_opt < max_opt2 {
+                        let (w2, e2) = self.fast_gbfs_init(&init, pj, None, 40_000, max_d, true, None);
                         win = w2;
                         exp += e2;
                     }
@@ -2764,7 +3341,7 @@ impl FastSurrogatePlanner {
                     if let Some(si) = fast_step_check(game, classifier, record_settings.player_mask_override, analysis) {
                         let ix = gm8_round(si.x);
                         let iy = gm8_round(si.y);
-                        if self.is_grounded_v(si.vspeed) && iy == pu.sy_i && ix >= pu.safe_x0 && ix <= pu.safe_x1 {
+                        if self.is_grounded_at(ix, iy, si.vspeed) && iy == pu.sy_i && ix >= pu.safe_x0 && ix <= pu.safe_x1 {
                             init_states.push((
                                 si.x,
                                 si.y,
@@ -2795,7 +3372,7 @@ impl FastSurrogatePlanner {
                     };
                     let ix = gm8_round(si.x);
                     let iy = gm8_round(si.y);
-                    if !self.is_grounded_v(si.vspeed) || iy != pu.sy_i || ix < pu.safe_x0 || ix > pu.safe_x1 || ix == prev_ix {
+                    if !self.is_grounded_at(ix, iy, si.vspeed) || iy != pu.sy_i || ix < pu.safe_x0 || ix > pu.safe_x1 || ix == prev_ix {
                         break;
                     }
                     prev_ix = ix;
@@ -2818,29 +3395,37 @@ impl FastSurrogatePlanner {
 
             let mut leg_avoid: HashSet<(i32, i32)> = HashSet::new();
             let mut verified_leg: Option<(Vec<u16>, f64, f64, f64, bool, bool, u16, FastSearchSnapshot, Vec<ShortcutTrajPoint>)> = None;
+            let mut had_surrogate_candidate = false;
 
             for retry in 0..5usize {
                 let av_opt = if leg_avoid.is_empty() { None } else { Some(&leg_avoid) };
                 let (win, exp) = if v == self.goal_id {
-                    let (mut w, mut e) = self.fast_astar_1px(&init_states, v, &self.dist1_goal, 1.5, 3.0, 350_000, 160, av_opt);
+                    let (mut w, mut e) = self.fast_astar_1px(&init_states, v, &self.dist1_goal, 1.5, 3.0, 350_000, 220, av_opt);
                     if w.is_none() {
-                        let (w2, e2) = self.fast_astar_1px(&init_states, v, &self.dist1_goal, 1.0, 3.0, 500_000, 160, av_opt);
+                        let (w2, e2) = self.fast_astar_1px(&init_states, v, &self.dist1_goal, 1.0, 3.0, 500_000, 220, av_opt);
                         w = w2;
                         e += e2;
                     }
                     (w, e)
                 } else if retry == 0 {
+                    let max_d = if v < self.exact_plats.len()
+                        && (self.has_platform_between(pu, self.exact_plats[v]) || self.exact_plats[v].y > pu.y + 160)
+                    {
+                        200
+                    } else {
+                        140
+                    };
                     let (mut w, mut e) = self.fast_gbfs_init(
                         &init_states,
                         v,
                         self.opt_fields[v].as_deref(),
                         150_000,
-                        140,
+                        max_d,
                         false,
                         av_opt,
                     );
                     if w.is_none() {
-                        let (w2, e2) = self.fast_gbfs_init(&init_states, v, None, 120_000, 140, true, av_opt);
+                        let (w2, e2) = self.fast_gbfs_init(&init_states, v, None, 120_000, max_d, true, av_opt);
                         w = w2;
                         e += e2;
                     }
@@ -2848,9 +3433,14 @@ impl FastSurrogatePlanner {
                 } else {
                     let _ = self.ensure_dist1_plat(v);
                     let dist1_v = self.dist1_plat_cache.get(&v).unwrap();
-                    let (mut w, mut e) = self.fast_astar_1px(&init_states, v, dist1_v, 1.5, 3.0, 250_000, 150, av_opt);
+                    let astar_d = if v < self.exact_plats.len() && self.exact_plats[v].y > pu.y + 160 {
+                        200
+                    } else {
+                        150
+                    };
+                    let (mut w, mut e) = self.fast_astar_1px(&init_states, v, dist1_v, 1.5, 3.0, 250_000, astar_d, av_opt);
                     if w.is_none() {
-                        let (w2, e2) = self.fast_astar_1px(&init_states, v, dist1_v, 1.0, 3.0, 350_000, 150, av_opt);
+                        let (w2, e2) = self.fast_astar_1px(&init_states, v, dist1_v, 1.0, 3.0, 350_000, astar_d, av_opt);
                         w = w2;
                         e += e2;
                     }
@@ -2867,8 +3457,10 @@ impl FastSurrogatePlanner {
                     }
                     break;
                 };
+                had_surrogate_candidate = true;
                 let mut leg_seq = walk_seqs[ridx].clone();
                 leg_seq.extend_from_slice(&jseq);
+                leg_seq = self.smooth_leg_surrogate(cur_x, cur_y, cur_v, cur_dj, cur_jh, v, &leg_seq, av_opt);
 
                 // Compute surrogate trace for fallback pinpoint + diff diagnostics if real engine diverges
                 let mut surr_pts = Vec::with_capacity(leg_seq.len());
@@ -2880,7 +3472,7 @@ impl FastSurrogatePlanner {
                     let mut sdj = cur_dj;
                     let mut sjh = cur_jh;
                     for &m in &leg_seq {
-                        if let Some((nx, ny, nv, ndj, njh, _)) = self.sim_step(sx, sy, sv, sdj, sjh, m, None) {
+                        if let Some((nx, ny, nv, ndj, njh, _, _)) = self.sim_step(sx, sy, sv, sdj, sjh, m, None) {
                             sx = nx;
                             sy = ny;
                             sv = nv;
@@ -2949,12 +3541,12 @@ impl FastSurrogatePlanner {
                     });
                     if v == self.goal_id && self.is_goal_bbox_hit(si.bbox) {
                         hit_goal_at = Some(fi);
-                        let gr = self.is_grounded_v(si.vspeed) && self.is_solid(last_alive.0, last_alive.1 + 1);
+                        let gr = self.is_grounded_at(last_alive.0, last_alive.1, si.vspeed);
                         end_info = Some((si, gr));
                         break;
                     }
                     if fi + 1 == leg_seq.len() {
-                        let gr = self.is_grounded_v(si.vspeed) && self.is_solid(last_alive.0, last_alive.1 + 1);
+                        let gr = self.is_grounded_at(last_alive.0, last_alive.1, si.vspeed);
                         end_info = Some((si, gr));
                     }
                 }
@@ -3017,7 +3609,7 @@ impl FastSurrogatePlanner {
                                 });
                                 let ix2 = gm8_round(si2.x);
                                 let iy2 = gm8_round(si2.y);
-                                let gr2 = self.is_grounded_v(si2.vspeed) && self.is_solid(ix2, iy2 + 1);
+                                let gr2 = self.is_grounded_at(ix2, iy2, si2.vspeed);
                                 final_si_opt = Some(si2);
                                 if gr2 && iy2 == pv.sy_i && ix2 >= pv.safe_x0 && ix2 <= pv.safe_x1 {
                                     landed = true;
@@ -3058,7 +3650,8 @@ impl FastSurrogatePlanner {
                 }
             }
 
-            if verified_leg.is_none() {
+            if verified_leg.is_none() && (had_surrogate_candidate || v == self.goal_id) {
+                let bridge_budget_ms = if v == self.goal_id { 6_000 } else { 2_500 };
                 verified_leg = self.bridge_leg_real_engine(
                     game,
                     classifier,
@@ -3070,6 +3663,7 @@ impl FastSurrogatePlanner {
                     &cur_snap,
                     cur_held,
                     v,
+                    bridge_budget_ms,
                     rollouts_run,
                     simulated_frames,
                 );
@@ -3077,7 +3671,20 @@ impl FastSurrogatePlanner {
                 println!("  STITCH BRIDGE REAL EP{}->{}: ok={}", u, v, verified_leg.is_some());
             }
 
-            if let Some((leg_seq, nx, ny, nv, ndj, njh, nh, snap_end, leg_pts)) = verified_leg {
+            if let Some(raw_leg) = verified_leg {
+                let (leg_seq, nx, ny, nv, ndj, njh, nh, snap_end, leg_pts) = self.smooth_leg_real_engine(
+                    game,
+                    classifier,
+                    record_settings,
+                    analysis,
+                    vks,
+                    initial_mouse_pos,
+                    anchor_room,
+                    &cur_snap,
+                    cur_held,
+                    v,
+                    raw_leg,
+                );
                 let is_goal_leg = v == self.goal_id;
                 let leg_len = leg_seq.len();
                 #[cfg(test)]
@@ -3720,6 +4327,16 @@ impl ShortcutFinderState {
                 let allow_up_down = near_goal
                     || search.analysis.open_edges.contains(&EdgeDir::Top)
                     || search.analysis.open_edges.contains(&EdgeDir::Bottom);
+                let on_platform = !parent_grounded
+                    && if search.analysis.moving_solid_count > 0 {
+                        is_touching_platform_real(game, &search.analysis, parent_bbox)
+                    } else {
+                        parent_bbox.is_some_and(|[pl, pt, pr, pb]| {
+                            search.analysis.static_platforms.iter().any(|&[ol, ot, or, ob]| {
+                                ol <= pr && or >= pl && ot <= pb + 1 && ob >= pt + 1
+                            })
+                        })
+                    };
                 let near_solid_top = !parent_grounded
                     && parent_bbox.is_some_and(|[pl, _pt, pr, pb]| {
                         search.analysis.static_solids.iter().any(|s| {
@@ -3737,6 +4354,7 @@ impl ShortcutFinderState {
                     allow_up_down,
                     allow_cactus,
                     near_solid_top,
+                    on_platform,
                 )
             };
 
@@ -4181,7 +4799,25 @@ impl ShortcutFinderState {
 
         let search = self.active_search.take().unwrap();
         let final_status = if let Some(cand) = search.best_candidate {
-            let steps = reconstruct_steps(&search.nodes, cand.node_idx, &cand.extra_frames);
+            let raw_steps = reconstruct_steps(&search.nodes, cand.node_idx, &cand.extra_frames);
+            let steps = if search.surrogate_planner.is_none() && raw_steps.len() >= 3 {
+                smooth_steps_real_engine(
+                    game,
+                    &search.base_snapshot,
+                    &search.vks,
+                    search.initial_mouse_pos,
+                    &raw_steps,
+                    search.anchor_room,
+                    search.config.goal_mode,
+                    &search.analysis,
+                    classifier,
+                    record_settings,
+                    lang,
+                )
+            } else {
+                raw_steps
+            };
+            let path_hash = hash_steps(&steps);
             match verify_and_trace_solution(
                 game,
                 &search.base_snapshot,
@@ -4193,7 +4829,7 @@ impl ShortcutFinderState {
                 search.room_speed,
                 &cand.goal_label,
                 cand.reach_room,
-                cand.path_hash,
+                path_hash,
                 search.attempt_number,
                 &search.analysis,
                 classifier,
@@ -4977,6 +5613,7 @@ impl RoomAnalysis {
         let mut warps_and_exits = Vec::new();
         let mut mechanics = Vec::new();
         let mut static_solids = Vec::new();
+        let mut static_platforms = Vec::new();
         let mut moving_hazard_count = 0usize;
         let mut moving_solid_count = 0usize;
         let mut seen_non_hazard = HashMap::<i32, String>::new();
@@ -4997,13 +5634,22 @@ impl RoomAnalysis {
 
             if !captured_player_bbox && (Some(oid) == primary_player_id || cat == HitboxCategory::Player) {
                 let pmask = resolve_player_mask_sprite(game, inst, classifier, record_settings.player_mask_override);
-                let pspr = game.assets.sprites.get_asset(pmask).map(|s| s.as_ref());
-                if let Some([pl, pt, pr, pb]) = compute_gm8_bbox_i32(inst, pspr) {
-                    let ix = inst.x.get().round().to_i32();
-                    let iy = inst.y.get().round().to_i32();
-                    player_bbox_rel = [pl - ix, pt - iy, pr - ix, pb - iy];
-                    if Some(oid) == primary_player_id {
-                        captured_player_bbox = true;
+                if let Some(pspr) = game.assets.sprites.get_asset(pmask).map(|s| s.as_ref()) {
+                    if pspr.width > 0
+                        && pspr.height > 0
+                        && pspr.bbox_left <= pspr.bbox_right
+                        && pspr.bbox_top <= pspr.bbox_bottom
+                    {
+                        let xs = inst.image_xscale.get().into_inner().abs().max(1e-3);
+                        let ys = inst.image_yscale.get().into_inner().abs().max(1e-3);
+                        let rl = ((pspr.bbox_left as i32 - pspr.origin_x) as f64 * xs).round() as i32;
+                        let rt = ((pspr.bbox_top as i32 - pspr.origin_y) as f64 * ys).round() as i32;
+                        let rr = ((pspr.bbox_right as i32 - pspr.origin_x) as f64 * xs).round() as i32;
+                        let rb = ((pspr.bbox_bottom as i32 - pspr.origin_y) as f64 * ys).round() as i32;
+                        player_bbox_rel = [rl.min(rr), rt.min(rb), rl.max(rr), rt.max(rb)];
+                        if Some(oid) == primary_player_id {
+                            captured_player_bbox = true;
+                        }
                     }
                 }
             }
@@ -5035,7 +5681,13 @@ impl RoomAnalysis {
                 continue;
             }
 
-            if cat == HitboxCategory::Solid || inst.solid.get() {
+            if !inst.solid.get() && is_platform_object_name(&lname) {
+                if is_moving {
+                    moving_solid_count += 1;
+                } else if let Some(b) = bbox_opt {
+                    static_platforms.push(b);
+                }
+            } else if cat == HitboxCategory::Solid || inst.solid.get() {
                 if is_moving {
                     moving_solid_count += 1;
                 } else if let Some(b) = bbox_opt {
@@ -5048,18 +5700,23 @@ impl RoomAnalysis {
             }
 
             let is_warp = is_warp_object_name(&lname);
-            let is_mech = cat == HitboxCategory::Trigger || is_mechanic_object_name(&lname);
+            let is_mech = !is_non_mechanic_object_name(&lname)
+                && (cat == HitboxCategory::Trigger || is_mechanic_object_name(&lname));
             if let Some(b) = bbox_opt {
-                let target = DetectedObjectTarget {
-                    object_index: oid,
-                    name: obj_name,
-                    bbox: b,
-                    center: ((b[0] + b[2]) as f32 * 0.5, (b[1] + b[3]) as f32 * 0.5),
-                };
-                if is_warp {
-                    warps_and_exits.push(target);
-                } else if is_mech {
-                    mechanics.push(target);
+                let in_room = b[2] >= 0 && b[0] < room_w && b[3] >= 0 && b[1] < room_h;
+                let fullscreen_overlay = (b[2] - b[0]) >= (room_w * 3) / 4 && (b[3] - b[1]) >= (room_h * 3) / 4;
+                if in_room {
+                    let target = DetectedObjectTarget {
+                        object_index: oid,
+                        name: obj_name,
+                        bbox: b,
+                        center: ((b[0] + b[2]) as f32 * 0.5, (b[1] + b[3]) as f32 * 0.5),
+                    };
+                    if is_warp && !fullscreen_overlay {
+                        warps_and_exits.push(target);
+                    } else if is_mech {
+                        mechanics.push(target);
+                    }
                 }
             }
         }
@@ -5068,7 +5725,14 @@ impl RoomAnalysis {
         all_non_hazard_objects.sort_by(|a, b| a.1.cmp(&b.1));
 
         let open_edges = detect_open_edges(room_w, room_h, &static_solids);
-        let standable_ledges = compute_standable_ledges(&static_solids, room_w, room_h);
+        let standable_ledges = if static_platforms.is_empty() {
+            compute_standable_ledges(&static_solids, room_w, room_h)
+        } else {
+            let mut all_standable = Vec::with_capacity(static_solids.len() + static_platforms.len());
+            all_standable.extend_from_slice(&static_solids);
+            all_standable.extend_from_slice(&static_platforms);
+            compute_standable_ledges(&all_standable, room_w, room_h)
+        };
 
         // Compute pixel-exact Configuration-Space occupancy and seam edges from static solids & hazards
         let (cspace_safe_count, cspace_edges) = compute_cspace_grid(
@@ -5084,6 +5748,17 @@ impl RoomAnalysis {
             player_start,
             &mut player_bbox_rel,
         );
+        let platform_obj_flags: Vec<bool> = game
+            .assets
+            .objects
+            .iter()
+            .map(|slot| {
+                slot.as_ref().is_some_and(|obj| {
+                    let name = obj.name.decode(game.encoding).to_ascii_lowercase();
+                    is_platform_object_name(&name)
+                })
+            })
+            .collect();
         let mut death_obj_flags: Vec<bool> = game
             .assets
             .objects
@@ -5157,6 +5832,7 @@ impl RoomAnalysis {
             mechanics,
             all_non_hazard_objects,
             static_solids,
+            static_platforms,
             standable_ledges,
             grid_cols,
             grid_rows,
@@ -5166,6 +5842,7 @@ impl RoomAnalysis {
             baseline_moving_ids,
             open_edges,
             death_obj_flags,
+            platform_obj_flags,
             djump_field_ids,
             player_obj_id,
             has_moving_warps,
@@ -5603,6 +6280,44 @@ fn fast_step_check(
     })
 }
 
+fn is_touching_platform_real(
+    game: &Game,
+    analysis: &RoomAnalysis,
+    player_bbox: Option<[i32; 4]>,
+) -> bool {
+    let Some([pl, pt, pr, pb]) = player_bbox else {
+        return false;
+    };
+    if analysis
+        .static_platforms
+        .iter()
+        .any(|&[ol, ot, or, ob]| ol <= pr && or >= pl && ot <= pb + 1 && ob >= pt + 1)
+    {
+        return true;
+    }
+    if analysis.moving_solid_count > 0 && !analysis.platform_obj_flags.is_empty() {
+        let mut it = game.room.instance_list.iter_by_drawing();
+        while let Some(oh) = it.next(&game.room.instance_list) {
+            let oinst = game.room.instance_list.get(oh);
+            let oid = oinst.object_index.get();
+            if oid < 0 || !analysis.platform_obj_flags.get(oid as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let omask = {
+                let m = oinst.mask_index.get();
+                if m >= 0 { m } else { oinst.sprite_index.get() }
+            };
+            let ospr = game.assets.sprites.get_asset(omask).map(|s| s.as_ref());
+            if let Some([ol, ot, or, ob]) = compute_gm8_bbox_i32(oinst, ospr) {
+                if ol <= pr && or >= pl && ot <= pb + 1 && ob >= pt + 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn check_grounded_fast(
     game: &Game,
     classifier: &ObjectClassifier,
@@ -5705,10 +6420,20 @@ fn is_warp_object_name(lname: &str) -> bool {
         || lname.contains("death")
         || lname.contains("save")
         || lname.contains("player")
+        || lname.contains("fade")
+        || lname.contains("loading")
+        || lname.contains("transition")
+        || lname.contains("hud")
+        || lname.contains("menu")
+        || lname.contains("backto")
+        || lname.contains("controller")
+        || lname.contains("ui_")
+        || lname.contains("overlay")
+        || lname.contains("pause")
     {
         return false;
     }
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 14] = [
         "warp",
         "portal",
         "teleport",
@@ -5723,7 +6448,6 @@ fn is_warp_object_name(lname: &str) -> bool {
         "finish",
         "flag",
         "stage",
-        "transition",
     ];
     KEYS.iter().any(|k| lname.contains(k))
 }
@@ -5745,8 +6469,35 @@ fn contains_lock_not_block(lname: &str) -> bool {
     false
 }
 
+fn is_platform_object_name(lname: &str) -> bool {
+    !lname.contains("spawner")
+        && !lname.contains("controller")
+        && (lname.contains("platform") || lname.contains("plat_") || lname.ends_with("plat") || lname.contains("oneway"))
+}
+
+fn is_non_mechanic_object_name(lname: &str) -> bool {
+    lname.contains("save")
+        || lname.contains("player")
+        || lname.contains("spike")
+        || lname.contains("killer")
+        || lname.contains("deco")
+        || lname.contains("fade")
+        || lname.contains("loading")
+        || lname.contains("transition")
+        || lname.contains("camera")
+        || lname.contains("music")
+        || lname.contains("bgm")
+        || lname.contains("sound")
+        || lname.contains("audio")
+        || lname.contains("hud")
+        || lname.contains("menu")
+        || lname.contains("controller")
+        || lname.contains("warp")
+        || is_platform_object_name(lname)
+}
+
 fn is_mechanic_object_name(lname: &str) -> bool {
-    if lname.contains("player") || lname.contains("save") || lname.contains("spike") || lname.contains("killer") {
+    if is_non_mechanic_object_name(lname) {
         return false;
     }
     if contains_lock_not_block(lname) {
@@ -6639,7 +7390,8 @@ fn score_archive_cell(
     novelty * ground_mult * heur_mult * corridor_mult + jitter * 0.08
 }
 
-/// Clean 1-frame legal actions strictly respecting `held_jump` so Jump never releases+represses on the same frame.
+/// Clean 1-frame legal actions strictly respecting `held_jump` so Jump never releases+represses on the same frame
+/// (unless touching a one-way platform mid-air with Jump held, where a 1-frame repress triggers platform jump & djump refresh).
 pub fn enumerate_beam_actions(
     grounded: bool,
     held_jump: bool,
@@ -6650,45 +7402,51 @@ pub fn enumerate_beam_actions(
     allow_up_down: bool,
     is_rising: bool,
     near_solid_top: bool,
+    on_platform: bool,
 ) -> Vec<u16> {
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(16);
     if grounded {
+        out.push(0);
         out.push(MASK_RIGHT);
         out.push(MASK_LEFT);
-        out.push(0);
         if !held_jump {
+            out.push(MASK_JUMP);
             out.push(MASK_JUMP | MASK_RIGHT);
             out.push(MASK_JUMP | MASK_LEFT);
-            out.push(MASK_JUMP);
             if near_hazard {
                 out.push(MASK_JUMP_TAP | MASK_RIGHT);
                 out.push(MASK_JUMP_TAP | MASK_LEFT);
             }
         }
     } else if held_jump {
+        out.push(MASK_JUMP);
         out.push(MASK_JUMP | MASK_RIGHT);
         out.push(MASK_JUMP | MASK_LEFT);
-        out.push(MASK_JUMP);
+        out.push(0);
         out.push(MASK_RIGHT);
         out.push(MASK_LEFT);
-        out.push(0);
+        if on_platform {
+            out.push(MASK_JUMP_REPRESS);
+            out.push(MASK_JUMP_REPRESS | MASK_RIGHT);
+            out.push(MASK_JUMP_REPRESS | MASK_LEFT);
+        }
     } else {
+        out.push(0);
         out.push(MASK_RIGHT);
         out.push(MASK_LEFT);
-        out.push(0);
-        if has_djump || near_solid_top {
+        if has_djump || near_solid_top || on_platform {
+            out.push(MASK_JUMP);
             out.push(MASK_JUMP | MASK_RIGHT);
             out.push(MASK_JUMP | MASK_LEFT);
-            out.push(MASK_JUMP);
-            if near_hazard && has_djump {
+            if near_hazard && (has_djump || on_platform) {
                 out.push(MASK_JUMP_TAP | MASK_RIGHT);
                 out.push(MASK_JUMP_TAP | MASK_LEFT);
             }
         }
         if is_rising && near_hazard {
+            out.push(MASK_JUMP_CACTUS);
             out.push(MASK_JUMP_CACTUS | MASK_RIGHT);
             out.push(MASK_JUMP_CACTUS | MASK_LEFT);
-            out.push(MASK_JUMP_CACTUS);
         }
     }
 
@@ -7558,6 +8316,140 @@ fn hash_steps(steps: &[u16]) -> u64 {
     h.finish()
 }
 
+fn smooth_steps_with_oracle<T>(
+    init_steps: &[u16],
+    init_state: T,
+    budget_ms: u128,
+    mut try_cand: impl FnMut(&[u16]) -> Option<(Vec<u16>, T)>,
+) -> (Vec<u16>, T) {
+    let mut best_steps = init_steps.to_vec();
+    let mut best_state = init_state;
+    let t_smooth = Instant::now();
+
+    // Pass 1: Cancel opposite horizontal zigzags (`Left <-> Right` within 1..=8 frames)
+    loop {
+        if t_smooth.elapsed().as_millis() >= budget_ms {
+            break;
+        }
+        let mut improved = false;
+        let n = best_steps.len();
+        'gap_loop: for gap in 1usize..=16usize {
+            if gap >= n {
+                break;
+            }
+            for i in 0..(n - gap) {
+                if t_smooth.elapsed().as_millis() >= budget_ms {
+                    break 'gap_loop;
+                }
+                let d1 = mask_horiz_dir(best_steps[i]);
+                let d2 = mask_horiz_dir(best_steps[i + gap]);
+                if d1 != 0 && d1 == -d2 {
+                    let mut cand = best_steps.clone();
+                    cand[i] &= !(MASK_LEFT | MASK_RIGHT);
+                    cand[i + gap] &= !(MASK_LEFT | MASK_RIGHT);
+                    if let Some((accepted_steps, st)) = try_cand(&cand) {
+                        best_steps = accepted_steps;
+                        best_state = st;
+                        improved = true;
+                        break 'gap_loop;
+                    }
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Pass 2: Clean isolated 1-frame `[0, dir, 0]` and 2-frame `[0, dir, dir, 0]` horizontal twitches
+    let mut idx = 0usize;
+    while idx < best_steps.len() && t_smooth.elapsed().as_millis() < budget_ms {
+        let d = mask_horiz_dir(best_steps[idx]);
+        let left_zero = idx == 0 || mask_horiz_dir(best_steps[idx - 1]) == 0;
+        let right_zero_1 = idx + 1 >= best_steps.len() || mask_horiz_dir(best_steps[idx + 1]) == 0;
+        if d != 0 && left_zero && right_zero_1 {
+            let mut cand = best_steps.clone();
+            cand[idx] &= !(MASK_LEFT | MASK_RIGHT);
+            if let Some((accepted_steps, st)) = try_cand(&cand) {
+                best_steps = accepted_steps;
+                best_state = st;
+            }
+        } else if d != 0
+            && left_zero
+            && idx + 1 < best_steps.len()
+            && mask_horiz_dir(best_steps[idx + 1]) == d
+            && (idx + 2 >= best_steps.len() || mask_horiz_dir(best_steps[idx + 2]) == 0)
+        {
+            let mut cand = best_steps.clone();
+            cand[idx] &= !(MASK_LEFT | MASK_RIGHT);
+            cand[idx + 1] &= !(MASK_LEFT | MASK_RIGHT);
+            if let Some((accepted_steps, st)) = try_cand(&cand) {
+                best_steps = accepted_steps;
+                best_state = st;
+            }
+        }
+        idx += 1;
+    }
+
+    (best_steps, best_state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn smooth_steps_real_engine(
+    game: &mut Game,
+    base_snapshot: &SimSnapshot,
+    vks: &ShortcutVks,
+    initial_mouse_pos: (i32, i32),
+    steps: &[u16],
+    anchor_room: i32,
+    goal_mode: ShortcutGoalMode,
+    analysis: &RoomAnalysis,
+    classifier: &mut ObjectClassifier,
+    record_settings: &RecordSettings,
+    lang: Language,
+) -> Vec<u16> {
+    let (smoothed, _) = smooth_steps_with_oracle(steps, (), 40, |cand| {
+        let _ = base_snapshot.restore(game);
+        let mut held = read_held_mask_from_game(game, vks);
+        for (fi, &mask) in cand.iter().enumerate() {
+            let (frame, next_held) = build_frame_from_mask(held, mask, vks, initial_mouse_pos);
+            held = next_held;
+            if !step_sim_frame(game, &frame) {
+                return None;
+            }
+            classifier.ensure_classified_with(
+                game,
+                record_settings.player_object_override,
+                &record_settings.object_overrides,
+                record_settings.revision,
+                2,
+            );
+            if has_death_obj_only(game, &analysis.death_obj_flags) {
+                return None;
+            }
+            if game.room.id != anchor_room {
+                return Some((cand[..=fi].to_vec(), ()));
+            }
+            let si = fast_step_check(game, classifier, record_settings.player_mask_override, analysis)?;
+            if check_goal_fast(
+                game,
+                classifier,
+                record_settings.player_mask_override,
+                analysis,
+                goal_mode,
+                si.bbox,
+                lang,
+            )
+            .is_some()
+            {
+                return Some((cand[..=fi].to_vec(), ()));
+            }
+        }
+        None
+    });
+    smoothed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_and_trace_solution(
     game: &mut Game,
@@ -7730,12 +8622,29 @@ mod tests {
             has_djump: true,
             supports_cactus: true,
         };
-        let (_nx, _ny, nv, ndj, _njh, ngr) = phys
-            .sim_with_params(&solid_pref, &hazard_pref, pw, rel, rw, rh, 32.0, 55.0, 0.0, true, false, MASK_JUMP, None)
+        let (_nx, _ny, nv, ndj, _njh, ngr, nop) = phys
+            .sim_with_params(
+                &solid_pref,
+                &hazard_pref,
+                None,
+                &[],
+                pw,
+                rel,
+                rw,
+                rh,
+                32.0,
+                55.0,
+                0.0,
+                true,
+                false,
+                MASK_JUMP,
+                None,
+            )
             .expect("djump over bottom pit stays alive");
         assert!((nv - (-6.6)).abs() < 1e-6, "expected jump2_v + gravity = -6.6, got {}", nv);
         assert!(!ndj);
         assert!(!ngr);
+        assert!(!nop);
     }
 
     #[test]
@@ -7763,14 +8672,14 @@ mod tests {
             has_djump: true,
             supports_cactus: true,
         };
-        let (_nx, _ny, nv, _ndj, _njh, ngr) = phys
-            .sim_with_params(&solid_pref, &hazard_pref, pw, rel, rw, rh, 32.0, 39.0, 0.0, true, false, 0, None)
+        let (_nx, _ny, nv, _ndj, _njh, ngr, _nop) = phys
+            .sim_with_params(&solid_pref, &hazard_pref, None, &[], pw, rel, rw, rh, 32.0, 39.0, 0.0, true, false, 0, None)
             .expect("standing idle on solid stays alive");
         assert!((nv - 0.4).abs() < 1e-6, "expected gravity-oscillating vspeed 0.4, got {}", nv);
         assert!(ngr, "gravity-oscillating standing state must stay grounded");
 
-        let (_fx, _fy, fv, _fdj, _fjh, fgr) = phys
-            .sim_with_params(&solid_pref, &hazard_pref, pw, rel, rw, rh, 32.0, 10.0, 12.0, true, false, 0, None)
+        let (_fx, _fy, fv, _fdj, _fjh, fgr, _fop) = phys
+            .sim_with_params(&solid_pref, &hazard_pref, None, &[], pw, rel, rw, rh, 32.0, 10.0, 12.0, true, false, 0, None)
             .expect("free fall stays alive");
         assert!((fv - 9.4).abs() < 1e-6, "expected terminal velocity 9.0 + 0.4 = 9.4, got {}", fv);
         assert!(!fgr);
@@ -7808,6 +8717,7 @@ mod tests {
                 [140, 168, 220, 183], // upper-right platform
                 [64, 64, 128, 79],    // upper-left approach platform
             ],
+            static_platforms: Vec::new(),
             standable_ledges: Vec::new(),
             grid_cols: cols,
             grid_rows: rows,
@@ -7817,6 +8727,7 @@ mod tests {
             baseline_moving_ids: HashSet::new(),
             open_edges: Vec::new(),
             death_obj_flags: Vec::new(),
+            platform_obj_flags: Vec::new(),
             djump_field_ids: Vec::new(),
             player_obj_id: None,
             has_moving_warps: false,
@@ -7897,6 +8808,7 @@ mod tests {
             mechanics: Vec::new(),
             all_non_hazard_objects: Vec::new(),
             static_solids: solids,
+            static_platforms: Vec::new(),
             standable_ledges: ledges,
             grid_cols: cols,
             grid_rows: rows,
@@ -7906,6 +8818,7 @@ mod tests {
             baseline_moving_ids: HashSet::new(),
             open_edges: Vec::new(),
             death_obj_flags: Vec::new(),
+            platform_obj_flags: Vec::new(),
             djump_field_ids: Vec::new(),
             player_obj_id: None,
             has_moving_warps: false,
@@ -7938,15 +8851,213 @@ mod tests {
         for grounded in [false, true] {
             for held_jump in [false, true] {
                 for has_djump in [false, true] {
-                    let actions = enumerate_beam_actions(grounded, held_jump, has_djump, true, true, true, true, true, true);
+                    let actions =
+                        enumerate_beam_actions(grounded, held_jump, has_djump, true, true, true, true, true, true, false);
                     assert!(!actions.is_empty());
                     assert!(
                         actions.iter().all(|&m| (m & MASK_JUMP_REPRESS) == 0),
-                        "beam solver must never emit same-frame MASK_JUMP_REPRESS"
+                        "beam solver must never emit same-frame MASK_JUMP_REPRESS when off platform"
                     );
                 }
             }
         }
+        let plat_held = enumerate_beam_actions(false, true, false, false, false, false, false, false, false, true);
+        assert!(
+            plat_held.contains(&MASK_JUMP_REPRESS),
+            "mid-air held_jump on platform must emit MASK_JUMP_REPRESS for platform jump"
+        );
+    }
+
+    #[test]
+    fn warp_and_mechanic_filters_reject_save_triggers_and_fade_overlays() {
+        assert!(is_warp_object_name("o_venuswarp"));
+        assert!(!is_warp_object_name("oloadingfadedoor"));
+        assert!(!is_warp_object_name("o_backtoexit"));
+        assert!(is_non_mechanic_object_name("o_venussave"));
+        assert!(is_mechanic_object_name("objbutton"));
+        assert!(!crate::game::recording::overlay::is_hazard_name("bulletblock"));
+    }
+
+    #[test]
+    fn surrogate_oneway_platform_allows_pass_through_and_side_touch_djump_refresh() {
+        let (rw, rh) = (128, 128);
+        let pw = (rw + 1) as usize;
+        let rel = [-5, -12, 5, 8];
+        let solid_px = vec![0u8; (rw * rh) as usize];
+        let mut hazard_px = vec![0u8; (rw * rh) as usize];
+        // One-way platform at [48, 64, 79, 79]
+        let plats = vec![[48, 64, 79, 79]];
+        let mut plat_px = vec![0u8; (rw * rh) as usize];
+        for py in 64..=79 {
+            for px in 48..=79 {
+                plat_px[(py * rw + px) as usize] = 1;
+            }
+        }
+        // Cover the entire top of the platform with spikes [48, 48, 79, 63] so standing on top is lethal,
+        // while side-brushing the lower side of the platform (y = 70, x = 42 -> right edge 47 touches 48!) is safe.
+        for py in 48..=63 {
+            for px in 48..=79 {
+                hazard_px[(py * rw + px) as usize] = 1;
+            }
+        }
+        let solid_pref = build_pref_map(&solid_px, rw as usize, rh as usize);
+        let hazard_pref = build_pref_map(&hazard_px, rw as usize, rh as usize);
+        let plat_pref = build_pref_map(&plat_px, rw as usize, rh as usize);
+        let phys = SurrogatePhysics {
+            max_speed: 3.0,
+            gravity: 0.4,
+            max_vspeed: 9.0,
+            jump1_v: -8.5,
+            jump2_v: -7.0,
+            vjump_mult: 0.45,
+            has_djump: true,
+            supports_cactus: true,
+        };
+
+        // (a) Rising from below passes through the one-way platform cleanly
+        let (_rx, ry, rv, _rdj, _rjh, rgr, _rop) = phys
+            .sim_with_params(
+                &solid_pref,
+                &hazard_pref,
+                Some(&plat_pref),
+                &plats,
+                pw,
+                rel,
+                rw,
+                rh,
+                20.0,
+                76.0,
+                -5.0,
+                true,
+                true,
+                MASK_JUMP | MASK_RIGHT,
+                None,
+            )
+            .expect("rising sideways/upwards near platform must not be blocked");
+        assert!(ry < 76.0 && rv < 0.0 && !rgr);
+
+        // (b) Falling onto an un-spiked platform from above lands on top (`stand_y = 64 - 1 - 8 = 55`)
+        let empty_haz = vec![0u32; pw * (rh as usize + 1)];
+        let (_lx, ly, lv, ldj, _ljh, lgr, _lop) = phys
+            .sim_with_params(
+                &solid_pref,
+                &empty_haz,
+                Some(&plat_pref),
+                &plats,
+                pw,
+                rel,
+                rw,
+                rh,
+                64.0,
+                54.0,
+                3.0,
+                false,
+                false,
+                0,
+                None,
+            )
+            .expect("falling onto platform top from above must land safely");
+        assert!((ly - 55.0).abs() < 1e-6 && lv.abs() < 1e-6 && lgr && ldj);
+
+        // (c) Side-brushing platform at x=43, y=85 (bbox [38, 73, 48, 93], overlapping platform [48..79, 64..79]
+        // while staying safely below spikes [48..79, 48..63]) with djump ALREADY spent (`dj = false`):
+        // pressing jump executes full jump1 (-8.5 + 0.4 = -8.1) and restores djump!
+        let (sx, _sy, sv, sdj, sjh, sgr, _sop) = phys
+            .sim_with_params(
+                &solid_pref,
+                &hazard_pref,
+                Some(&plat_pref),
+                &plats,
+                pw,
+                rel,
+                rw,
+                rh,
+                43.0,
+                85.0,
+                1.0,
+                false,
+                false,
+                MASK_RIGHT | MASK_JUMP,
+                None,
+            )
+            .expect("side-brushing spiked-top platform mid-air must survive and refresh djump");
+        assert!(sx > 43.0);
+        assert!((sv - (-8.1)).abs() < 1e-6, "expected full jump1_v + gravity = -8.1, got {}", sv);
+        assert!(sdj, "platform jump must restore double jump");
+        assert!(sjh && !sgr);
+    }
+
+    #[test]
+    fn surrogate_anti_zigzag_avoids_horizontal_wobble_on_vertical_climb() {
+        let (rw, rh) = (96, 160);
+        let pw = (rw + 1) as usize;
+        let rel = [-5, -12, 5, 8];
+        let mut solid_px = vec![0u8; (rw * rh) as usize];
+        // Bottom floor y=144..159
+        for py in 144..rh {
+            for px in 0..rw {
+                solid_px[(py * rw + px) as usize] = 1;
+            }
+        }
+        let hazard_px = vec![0u8; (rw * rh) as usize];
+        let solid_pref = build_pref_map(&solid_px, rw as usize, rh as usize);
+        let hazard_pref = build_pref_map(&hazard_px, rw as usize, rh as usize);
+        let phys = SurrogatePhysics {
+            max_speed: 3.0,
+            gravity: 0.4,
+            max_vspeed: 9.0,
+            jump1_v: -8.5,
+            jump2_v: -7.0,
+            vjump_mult: 0.45,
+            has_djump: true,
+            supports_cactus: true,
+        };
+        let goal_bboxes = vec![[40, 20, 56, 36]];
+        // Simple Euclidean-to-goal distance map on 1px grid
+        let mut dist1 = vec![u16::MAX; (rw * rh) as usize];
+        for py in 0..rh {
+            for px in 0..rw {
+                let d = (((px - 48_i32).pow(2) + (py - 28_i32).pow(2)) as f64).sqrt().round() as u16;
+                dist1[(py * rw + px) as usize] = d;
+            }
+        }
+        let (res_opt, _) = FastSurrogatePlanner::run_astar_core(
+            &phys,
+            rw,
+            rh,
+            pw,
+            rel,
+            &solid_pref,
+            &hazard_pref,
+            &[],
+            &[],
+            &[],
+            1,
+            &goal_bboxes,
+            &[(48.0, 135.0, 0.0, true, false, true)],
+            1,
+            &dist1,
+            1.4,
+            1.0,
+            8000,
+            90,
+            None,
+        );
+        let (_root_idx, seq, _ex, ey) = res_opt.expect("vertical climb A* must reach overhead goal");
+        assert!(ey <= 50.0, "expected end y near overhead goal, got {}", ey);
+
+        let mut reversals = 0usize;
+        let mut last_dir = 0i8;
+        for &m in &seq {
+            let d = mask_horiz_dir(m);
+            if d != 0 {
+                if last_dir != 0 && d != last_dir {
+                    reversals += 1;
+                }
+                last_dir = d;
+            }
+        }
+        assert_eq!(reversals, 0, "vertical climb must have zero zigzags, seq={:?}", seq);
     }
 
     #[test]
@@ -10317,11 +11428,30 @@ mod tests {
 
         match &sf.status {
             ShortcutStatus::Found(sol) => {
+                let mut reversals = 0usize;
+                let mut zigzags = 0usize;
+                let mut last_dir = 0i8;
+                let mut last_rev_frame: Option<usize> = None;
+                for (fi, &m) in sol.input_steps.iter().enumerate() {
+                    let d = mask_horiz_dir(m);
+                    if d != 0 {
+                        if last_dir != 0 && d != last_dir {
+                            reversals += 1;
+                            if last_rev_frame.is_some_and(|rf| fi - rf <= 12) {
+                                zigzags += 1;
+                            }
+                            last_rev_frame = Some(fi);
+                        }
+                        last_dir = d;
+                    }
+                }
                 println!(
-                    "FOUND SOLUTION in {:.2}s! frames={} ({:.2}s) goal='{}' min_haz={:?} traj_len={} mech={}",
+                    "FOUND SOLUTION in {:.2}s! frames={} ({:.2}s) reversals={} zigzags={} goal='{}' min_haz={:?} traj_len={} mech={}",
                     t0.elapsed().as_secs_f32(),
                     sol.total_frames,
                     sol.total_frames as f64 / f64::from(sol.room_speed.max(1)),
+                    reversals,
+                    zigzags,
                     sol.goal_label,
                     sol.min_hazard_px,
                     sol.trajectory.len(),
@@ -10332,6 +11462,506 @@ mod tests {
                 panic!("NotFound after {} bursts: {}", explored_nodes, reason);
             },
             _ => panic!("Scan did not finish in 90s"),
+        }
+
+        drop(game);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(cwd) = orig_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured2_rvenus1() {
+        use std::path::PathBuf;
+        let exe_path = PathBuf::from(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe");
+        let save_path = PathBuf::from(r"C:\TAS Emulator\projects\I wanna get cultured 2\save6.bin");
+        if !exe_path.exists() || !save_path.exists() {
+            println!("MISSING FILES: exe={} save={}", exe_path.exists(), save_path.exists());
+            return;
+        }
+        let orig_cwd = std::env::current_dir().ok();
+        let temp_dir = std::env::temp_dir().join("opengmk_diag_cultured2");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut exe_bytes = std::fs::read(&exe_path).expect("read exe");
+        let assets = gm8exe::reader::from_exe(&mut exe_bytes, None::<fn(&str)>, false, true).expect("parse exe");
+        let mut game = crate::game::Game::launch(
+            assets,
+            exe_path,
+            Vec::new(),
+            Some(temp_dir.clone()),
+            encoding_rs::SHIFT_JIS,
+            false,
+            0,
+            None,
+            crate::game::PlayType::Record,
+        )
+        .expect("launch game");
+
+        let save = crate::game::savestate::SaveState::from_file(
+            &save_path,
+            &mut crate::game::savestate::Buffer::new(),
+        )
+        .expect("load save1.bin");
+        let (rep, game_renderer_state) = save.load_into(&mut game);
+        let ui_renderer_state = game.renderer.state();
+
+        let record_settings = RecordSettings::load_or_default(std::path::Path::new(r"C:\TAS Emulator"));
+        let mut proj_cfg = ProjectConfig::from_file_or_default(&temp_dir.join("project.cfg"));
+        proj_cfg.current_frame = rep.frame_count();
+        let mut classifier = ObjectClassifier::new();
+        let mut sf = ShortcutFinderState::new();
+
+        sf.start_scan(
+            &mut game,
+            &game_renderer_state,
+            &ui_renderer_state,
+            &proj_cfg,
+            &mut classifier,
+            &record_settings,
+            false,
+            Language::English,
+        );
+
+        if let Some(an) = &sf.last_analysis {
+            println!(
+                "ANALYSIS: room_id={} room_name='{}' size={}x{} start={:?} bbox_rel={:?} moving_haz={} moving_solid={} has_moving_warps={} static_solids={} static_platforms={} standable_ledges={} open_edges={:?}",
+                an.room_id,
+                an.room_name,
+                an.room_w,
+                an.room_h,
+                an.player_start,
+                an.player_bbox_rel,
+                an.moving_hazard_count,
+                an.moving_solid_count,
+                an.has_moving_warps,
+                an.static_solids.len(),
+                an.static_platforms.len(),
+                an.standable_ledges.len(),
+                an.open_edges,
+            );
+            println!("WARPS ({}):", an.warps_and_exits.len());
+            for w in &an.warps_and_exits {
+                println!("  warp oid={} name='{}' bbox={:?}", w.object_index, w.name, w.bbox);
+            }
+            println!("MECHANICS ({}):", an.mechanics.len());
+            for m in &an.mechanics {
+                println!("  mech oid={} name='{}' bbox={:?}", m.object_index, m.name, m.bbox);
+            }
+            println!("MOVING INSTANCES (baseline_ids={}):", an.baseline_moving_ids.len());
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                let iid = inst.id.get();
+                let hs = inst.hspeed.get().into_inner();
+                let vs = inst.vspeed.get().into_inner();
+                if an.baseline_moving_ids.contains(&iid) || hs.abs() > 1e-4 || vs.abs() > 1e-4 {
+                    let oid = inst.object_index.get();
+                    let name = game
+                        .assets
+                        .objects
+                        .get_asset(oid)
+                        .map(|o| o.name.decode(game.encoding).into_owned())
+                        .unwrap_or_else(|| format!("obj_{}", oid));
+                    let cat = classifier.category_of(oid);
+                    let mask_id = {
+                        let m = inst.mask_index.get();
+                        if m >= 0 { m } else { inst.sprite_index.get() }
+                    };
+                    let spr = game.assets.sprites.get_asset(mask_id).map(|s| s.as_ref());
+                    let bb = compute_gm8_bbox_i32(inst, spr);
+                    println!(
+                        "  moving iid={} oid={} name='{}' cat={:?} solid={} hs={:.4} vs={:.4} bbox={:?}",
+                        iid,
+                        oid,
+                        name,
+                        cat,
+                        inst.solid.get(),
+                        hs,
+                        vs,
+                        bb
+                    );
+                }
+            }
+        } else {
+            println!("ANALYSIS IS NONE!");
+        }
+
+        if let Some(s) = &sf.active_search {
+            println!(
+                "SEARCH INIT: initial_heur={:.1} beam_platforms={} surrogate_some={}",
+                s.initial_heur_px,
+                s.platforms.len(),
+                s.surrogate_planner.is_some(),
+            );
+            if let Some(sp) = &s.surrogate_planner {
+                println!(
+                    "SURROGATE SOME: exact_plats={} start_plat={} d1_start={}",
+                    sp.exact_plats.len(),
+                    sp.start_plat,
+                    sp.min_dist1_goal[sp.start_plat]
+                );
+                for (pi, ep) in sp.exact_plats.iter().enumerate() {
+                    println!(
+                        "  EP {:2}: x=[{}..{}] y={} sy_i={} d1_goal={}",
+                        pi, ep.safe_x0, ep.safe_x1, ep.y, ep.sy_i, sp.min_dist1_goal[pi]
+                    );
+                }
+            } else if let Some(an) = &sf.last_analysis {
+                let reason = if an.room_w <= 0 || an.room_h <= 0 || an.room_w > 2048 || an.room_h > 2048 {
+                    "room dimensions out of bounds"
+                } else if an.moving_hazard_count > 0 || an.moving_solid_count > 0 || !an.mechanics.is_empty() || an.has_moving_warps {
+                    "blocked by moving_haz/moving_solid/mechanics/moving_warps"
+                } else if an.warps_and_exits.is_empty() {
+                    "empty goal_bboxes (no warps_and_exits)"
+                } else {
+                    "SurrogatePhysics::probe or start_plat lookup failed (e.g. player mid-air / crouch / custom speed / blocked probe dir)"
+                };
+                let pphys = inspect_player_physics(&game, &classifier, record_settings.player_mask_override);
+                println!("SURROGATE NONE reason: {} | start_phys={:?}", reason, pphys.as_ref().map(|p| (p.x, p.y, p.hspeed, p.vspeed, p.gravity, p.djump, p.solid_clear)));
+            }
+        } else {
+            println!("ACTIVE SEARCH IS NONE! status={:?}", std::mem::discriminant(&sf.status));
+        }
+
+        let t0 = Instant::now();
+        let mut next_log_s = 2.0f32;
+        while sf.is_scanning() {
+            sf.tick_search(
+                &mut game,
+                &game_renderer_state,
+                &ui_renderer_state,
+                &mut classifier,
+                &record_settings,
+                35_000,
+                Language::English,
+            );
+            let elapsed_s = t0.elapsed().as_secs_f32();
+            if elapsed_s >= next_log_s {
+                next_log_s += 2.0;
+                if let Some(s) = &sf.active_search {
+                    let g_cells = s.archive.values().filter(|c| c.grounded).count();
+                    let min_heur = s.archive.values().map(|c| c.heur_px).fold(f32::INFINITY, f32::min);
+                    println!(
+                        "[{:.1}s] cells={} (grounded={}) bursts={} sim={} best_frontier_heur={:.1} min_cell_heur={:.1} surrogate={}",
+                        elapsed_s,
+                        s.archive.len(),
+                        g_cells,
+                        s.rollouts_run,
+                        s.simulated_frames,
+                        s.best_frontier_heur,
+                        min_heur,
+                        s.surrogate_planner.is_some(),
+                    );
+                }
+            }
+            if elapsed_s >= 30.0 {
+                println!("DIAG 30s cap reached.");
+                break;
+            }
+        }
+
+        match &sf.status {
+            ShortcutStatus::Found(sol) => {
+                let mut reversals = 0usize;
+                let mut zigzags = 0usize;
+                let mut last_dir = 0i8;
+                let mut last_rev_frame: Option<usize> = None;
+                for (fi, &m) in sol.input_steps.iter().enumerate() {
+                    let d = mask_horiz_dir(m);
+                    if d != 0 {
+                        if last_dir != 0 && d != last_dir {
+                            reversals += 1;
+                            if last_rev_frame.is_some_and(|rf| fi - rf <= 12) {
+                                zigzags += 1;
+                            }
+                            last_rev_frame = Some(fi);
+                        }
+                        last_dir = d;
+                    }
+                }
+                println!(
+                    "FOUND SOLUTION in {:.2}s! frames={} ({:.2}s) reversals={} zigzags={} goal='{}' min_haz={:?} traj_len={} mech={}",
+                    t0.elapsed().as_secs_f32(),
+                    sol.total_frames,
+                    sol.total_frames as f64 / f64::from(sol.room_speed.max(1)),
+                    reversals,
+                    zigzags,
+                    sol.goal_label,
+                    sol.min_hazard_px,
+                    sol.trajectory.len(),
+                    sol.mechanics_triggered,
+                );
+                assert!(
+                    sol.goal_label.to_ascii_lowercase().contains("venuswarp"),
+                    "expected real warp o_venusWarp, got '{}'",
+                    sol.goal_label
+                );
+            },
+            ShortcutStatus::NotFound { reason, explored_nodes, .. } => {
+                panic!("DIAG STATUS: NotFound ({}): {}", explored_nodes, reason);
+            },
+            ShortcutStatus::Scanning { .. } => {
+                panic!("DIAG STATUS: Still scanning at 30s.");
+            },
+            other => {
+                panic!("DIAG STATUS: {:?}", std::mem::discriminant(other));
+            },
+        }
+
+        drop(game);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(cwd) = orig_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured2_rkale2() {
+        use std::path::PathBuf;
+        let exe_path = PathBuf::from(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe");
+        let save_path = PathBuf::from(r"C:\TAS Emulator\projects\I wanna get cultured 2\save9.bin");
+        if !exe_path.exists() || !save_path.exists() {
+            println!("MISSING FILES: exe={} save={}", exe_path.exists(), save_path.exists());
+            return;
+        }
+        let orig_cwd = std::env::current_dir().ok();
+        let temp_dir = std::env::temp_dir().join("opengmk_diag_rkale2");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut exe_bytes = std::fs::read(&exe_path).expect("read exe");
+        let assets = gm8exe::reader::from_exe(&mut exe_bytes, None::<fn(&str)>, false, true).expect("parse exe");
+        let mut game = crate::game::Game::launch(
+            assets,
+            exe_path,
+            Vec::new(),
+            Some(temp_dir.clone()),
+            encoding_rs::SHIFT_JIS,
+            false,
+            0,
+            None,
+            crate::game::PlayType::Record,
+        )
+        .expect("launch game");
+
+        let save = crate::game::savestate::SaveState::from_file(
+            &save_path,
+            &mut crate::game::savestate::Buffer::new(),
+        )
+        .expect("load save9.bin");
+        let (rep, game_renderer_state) = save.load_into(&mut game);
+        let ui_renderer_state = game.renderer.state();
+
+        let record_settings = RecordSettings::load_or_default(std::path::Path::new(r"C:\TAS Emulator"));
+        let mut proj_cfg = ProjectConfig::from_file_or_default(&temp_dir.join("project.cfg"));
+        proj_cfg.current_frame = rep.frame_count();
+        let mut classifier = ObjectClassifier::new();
+        let mut sf = ShortcutFinderState::new();
+
+        sf.start_scan(
+            &mut game,
+            &game_renderer_state,
+            &ui_renderer_state,
+            &proj_cfg,
+            &mut classifier,
+            &record_settings,
+            false,
+            Language::English,
+        );
+
+        if let Some(an) = &sf.last_analysis {
+            println!(
+                "ANALYSIS: room_id={} room_name='{}' size={}x{} start={:?} bbox_rel={:?} moving_haz={} moving_solid={} has_moving_warps={} static_solids={} static_platforms={} standable_ledges={} open_edges={:?}",
+                an.room_id,
+                an.room_name,
+                an.room_w,
+                an.room_h,
+                an.player_start,
+                an.player_bbox_rel,
+                an.moving_hazard_count,
+                an.moving_solid_count,
+                an.has_moving_warps,
+                an.static_solids.len(),
+                an.static_platforms.len(),
+                an.standable_ledges.len(),
+                an.open_edges,
+            );
+            println!("WARPS ({}):", an.warps_and_exits.len());
+            for w in &an.warps_and_exits {
+                println!("  warp oid={} name='{}' bbox={:?}", w.object_index, w.name, w.bbox);
+            }
+            println!("MECHANICS ({}):", an.mechanics.len());
+            for m in &an.mechanics {
+                println!("  mech oid={} name='{}' bbox={:?}", m.object_index, m.name, m.bbox);
+            }
+        }
+
+        // Dump all unique object types present in the room
+        {
+            #[allow(clippy::type_complexity)]
+            let mut by_oid: std::collections::BTreeMap<i32, (String, HitboxCategory, bool, bool, bool, usize, Vec<[i32; 4]>)> =
+                std::collections::BTreeMap::new();
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                let oid = inst.object_index.get();
+                let name = game
+                    .assets
+                    .objects
+                    .get_asset(oid)
+                    .map(|o| o.name.decode(game.encoding).into_owned())
+                    .unwrap_or_else(|| format!("obj_{}", oid));
+                let cat = classifier.category_of(oid);
+                let solid = inst.solid.get();
+                let vis = inst.visible.get();
+                let pers = inst.persistent.get();
+                let mask_id = {
+                    let m = inst.mask_index.get();
+                    if m >= 0 { m } else { inst.sprite_index.get() }
+                };
+                let spr = game.assets.sprites.get_asset(mask_id).map(|s| s.as_ref());
+                let bb = compute_gm8_bbox_i32(inst, spr);
+                let entry = by_oid
+                    .entry(oid)
+                    .or_insert_with(|| (name, cat, solid, vis, pers, 0, Vec::new()));
+                entry.5 += 1;
+                if let Some(b) = bb {
+                    if entry.6.len() < 3 {
+                        entry.6.push(b);
+                    }
+                }
+            }
+            println!("UNIQUE OBJECTS IN ROOM ({}):", by_oid.len());
+            for (oid, (name, cat, solid, vis, pers, cnt, bbs)) in &by_oid {
+                println!(
+                    "  oid={:4} cnt={:3} cat={:<7?} solid={:<5} vis={:<5} pers={:<5} name='{}' sample_bb={:?}",
+                    oid, cnt, cat, solid, vis, pers, name, bbs
+                );
+            }
+        }
+
+        if let Some(s) = &sf.active_search {
+            println!(
+                "SEARCH INIT: initial_heur={:.1} beam_platforms={} surrogate_some={}",
+                s.initial_heur_px,
+                s.platforms.len(),
+                s.surrogate_planner.is_some(),
+            );
+            if let Some(sp) = &s.surrogate_planner {
+                println!(
+                    "SURROGATE SOME: exact_plats={} start_plat={} d1_start={}",
+                    sp.exact_plats.len(),
+                    sp.start_plat,
+                    sp.min_dist1_goal[sp.start_plat]
+                );
+                for (pi, ep) in sp.exact_plats.iter().enumerate() {
+                    println!(
+                        "  EP {:2}: x=[{}..{}] y={} sy_i={} d1_goal={}",
+                        pi, ep.safe_x0, ep.safe_x1, ep.y, ep.sy_i, sp.min_dist1_goal[pi]
+                    );
+                }
+            } else if let Some(an) = &sf.last_analysis {
+                let pphys = inspect_player_physics(&game, &classifier, record_settings.player_mask_override);
+                println!(
+                    "SURROGATE NONE: moving_haz={} moving_solid={} mech={} moving_warps={} warps={} start_phys={:?}",
+                    an.moving_hazard_count,
+                    an.moving_solid_count,
+                    an.mechanics.len(),
+                    an.has_moving_warps,
+                    an.warps_and_exits.len(),
+                    pphys.as_ref().map(|p| (p.x, p.y, p.hspeed, p.vspeed, p.gravity, p.djump, p.solid_clear)),
+                );
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut next_log_s = 2.0f32;
+        while sf.is_scanning() {
+            sf.tick_search(
+                &mut game,
+                &game_renderer_state,
+                &ui_renderer_state,
+                &mut classifier,
+                &record_settings,
+                35_000,
+                Language::English,
+            );
+            let elapsed_s = t0.elapsed().as_secs_f32();
+            if elapsed_s >= next_log_s {
+                next_log_s += 2.0;
+                if let Some(s) = &sf.active_search {
+                    let g_cells = s.archive.values().filter(|c| c.grounded).count();
+                    let min_heur = s.archive.values().map(|c| c.heur_px).fold(f32::INFINITY, f32::min);
+                    println!(
+                        "[{:.1}s] cells={} (grounded={}) bursts={} sim={} best_frontier_heur={:.1} min_cell_heur={:.1} surrogate={}",
+                        elapsed_s,
+                        s.archive.len(),
+                        g_cells,
+                        s.rollouts_run,
+                        s.simulated_frames,
+                        s.best_frontier_heur,
+                        min_heur,
+                        s.surrogate_planner.is_some(),
+                    );
+                }
+            }
+            if elapsed_s >= 30.0 {
+                println!("DIAG 30s cap reached.");
+                break;
+            }
+        }
+
+        match &sf.status {
+            ShortcutStatus::Found(sol) => {
+                let mut reversals = 0usize;
+                let mut zigzags = 0usize;
+                let mut last_dir = 0i8;
+                let mut last_rev_frame: Option<usize> = None;
+                for (fi, &m) in sol.input_steps.iter().enumerate() {
+                    let d = mask_horiz_dir(m);
+                    if d != 0 {
+                        if last_dir != 0 && d != last_dir {
+                            reversals += 1;
+                            if last_rev_frame.is_some_and(|rf| fi - rf <= 12) {
+                                zigzags += 1;
+                            }
+                            last_rev_frame = Some(fi);
+                        }
+                        last_dir = d;
+                    }
+                }
+                println!(
+                    "FOUND SOLUTION in {:.2}s! frames={} ({:.2}s) reversals={} zigzags={} goal='{}' min_haz={:?} traj_len={} mech={}",
+                    t0.elapsed().as_secs_f32(),
+                    sol.total_frames,
+                    sol.total_frames as f64 / f64::from(sol.room_speed.max(1)),
+                    reversals,
+                    zigzags,
+                    sol.goal_label,
+                    sol.min_hazard_px,
+                    sol.trajectory.len(),
+                    sol.mechanics_triggered,
+                );
+                assert!(
+                    sol.goal_label.to_ascii_lowercase().contains("owarp"),
+                    "expected warp oWarp, got '{}'",
+                    sol.goal_label
+                );
+            },
+            ShortcutStatus::NotFound { reason, explored_nodes, .. } => {
+                panic!("DIAG STATUS: NotFound ({}): {}", explored_nodes, reason);
+            },
+            ShortcutStatus::Scanning { .. } => {
+                panic!("DIAG STATUS: Still scanning at 30s.");
+            },
+            other => {
+                panic!("DIAG STATUS: {:?}", std::mem::discriminant(other));
+            },
         }
 
         drop(game);

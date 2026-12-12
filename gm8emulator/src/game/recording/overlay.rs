@@ -1175,6 +1175,16 @@ fn is_ignored_name(name: &str) -> bool {
 }
 
 pub fn is_hazard_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("bulletblock")
+        || lower.contains("bullet_block")
+        || lower.contains("bulletblocker")
+        || lower.contains("shotblock")
+        || lower.contains("shot_block")
+        || lower.contains("saveblocker")
+    {
+        return false;
+    }
     const HAZARDS: &[&str] = &[
         "killer", "cherry", "boss", "enemy", "hazard", "spike", "needle", "thorn", "saw", "blade", "laser", "beam",
         "proj", "missile", "rocket", "fireball", "flame", "lava", "explosion", "blast", "bomb", "knife", "kunai",
@@ -1182,7 +1192,6 @@ pub fn is_hazard_name(name: &str) -> bool {
         "pellet", "fang", "claw", "lightning", "thunder", "shock", "poison", "acid", "bullet", "orb", "star", "shot",
         "skull", "apple", "fruit", "ghost", "bat", "skeleton", "turret", "cannon", "trap",
     ];
-    let lower = name.to_ascii_lowercase();
     HAZARDS.iter().any(|kw| lower.contains(kw))
 }
 
@@ -1226,8 +1235,19 @@ pub fn is_trigger_name(name: &str) -> bool {
 }
 
 fn is_solid_name(name: &str) -> bool {
-    const SOLIDS: &[&str] = &["block", "wall", "floor", "ground", "solid", "platform", "tile", "brick", "slope"];
     let lower = name.to_ascii_lowercase();
+    if lower.contains("bulletblock")
+        || lower.contains("bullet_block")
+        || lower.contains("bulletblocker")
+        || lower.contains("shotblock")
+        || lower.contains("shot_block")
+        || lower.contains("saveblocker")
+        || lower.contains("background")
+        || lower.contains("foreground")
+    {
+        return false;
+    }
+    const SOLIDS: &[&str] = &["block", "wall", "floor", "ground", "solid", "platform", "tile", "brick", "slope"];
     SOLIDS.iter().any(|kw| lower.contains(kw))
 }
 
