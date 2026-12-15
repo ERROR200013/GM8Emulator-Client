@@ -147,6 +147,26 @@ impl<T> ChunkList<T> {
             }
             chunk.vacant = CHUNK_SIZE;
         }
+        self.shrink_trailing_empty();
+    }
+
+    fn shrink_trailing_empty(&mut self) {
+        while self.0.len() > 1 && self.0.last().is_some_and(|c| c.vacant == CHUNK_SIZE) {
+            self.0.pop();
+        }
+    }
+}
+
+impl<T: Clone> ChunkList<T> {
+    fn clone_compact(&self) -> Self {
+        let keep_len = self
+            .0
+            .iter()
+            .rposition(|c| c.vacant < CHUNK_SIZE)
+            .map(|idx| idx + 1)
+            .unwrap_or(1)
+            .min(self.0.len());
+        Self(self.0[..keep_len].to_vec())
     }
 }
 
@@ -395,6 +415,7 @@ impl InstanceList {
     pub fn remove_with(&mut self, f: impl Fn(&Instance) -> bool) {
         if self.chunks.remove_with(f) > 0 {
             self.draw_order.retain(|idx| self.chunks.get(*idx).is_some());
+            self.chunks.shrink_trailing_empty();
             self.refresh_maps();
         }
     }
@@ -403,9 +424,28 @@ impl InstanceList {
         let instances = self.chunks.remove_as_vec(f);
         if instances.len() > 0 {
             self.draw_order.retain(|idx| self.chunks.get(*idx).is_some());
+            self.chunks.shrink_trailing_empty();
             self.refresh_maps();
         }
         instances
+    }
+
+    pub fn clone_compact(&self) -> Self {
+        Self {
+            chunks: self.chunks.clone_compact(),
+            draw_order: self.draw_order.clone(),
+            object_id_map: self.object_id_map.clone(),
+            object_id_map_inherit: self.object_id_map_inherit.clone(),
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        let chunk_heap = std::mem::size_of::<Chunk<Instance>>() + CHUNK_SIZE * std::mem::size_of::<Option<Instance>>();
+        let occupied: usize = self.chunks.0.iter().map(|c| CHUNK_SIZE - c.vacant).sum();
+        self.chunks.0.len() * chunk_heap
+            + occupied * 96
+            + self.draw_order.capacity() * std::mem::size_of::<usize>()
+            + (self.object_id_map.capacity() + self.object_id_map_inherit.capacity()) * 48
     }
 }
 
@@ -633,5 +673,27 @@ mod tests {
         assert_eq!(list.count(10), 2);
         list.activate(h1);
         assert_eq!(list.count(10), 3);
+    }
+
+    #[test]
+    fn instance_list_clone_compact_drops_trailing_empty_chunks() {
+        let mut list = InstanceList::new();
+        let mut handles = Vec::new();
+        for i in 0..300 {
+            let inst = Instance::new_dummy(None);
+            inst.id.set(1000 + i);
+            handles.push(list.insert(inst));
+        }
+        assert!(list.chunks.0.len() >= 2);
+        let full_bytes = list.approx_bytes();
+        // Mark the second chunk's instances as Deleted and remove them.
+        for &h in &handles[CHUNK_SIZE..] {
+            list.mark_deleted(h);
+        }
+        list.remove_with(|inst| inst.state.get() == InstanceState::Deleted);
+        assert_eq!(list.chunks.0.len(), 1);
+        let compact = list.clone_compact();
+        assert_eq!(compact.chunks.0.len(), 1);
+        assert!(compact.approx_bytes() > 0 && compact.approx_bytes() < full_bytes);
     }
 }

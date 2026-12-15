@@ -6,8 +6,11 @@ use super::{
     SoundParams,
 };
 use crate::{game::external::dll, gml};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -44,6 +47,13 @@ pub enum CachedExtPlayer {
 const MAX_DECODED_AUDIO_ENTRIES: usize = 8;
 const MAX_DECODED_AUDIO_BYTES: usize = 192 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug)]
+struct ExtAudioMeta {
+    duration_ns: u128,
+    sample_rate: u32,
+    channels: u16,
+}
+
 pub struct CachedExtAudio {
     pub player: CachedExtPlayer,
     pub duration_ns: u128,
@@ -52,7 +62,7 @@ pub struct CachedExtAudio {
     pub approx_bytes: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ExtSound {
     pub id: i32,
     pub path_key: String,
@@ -87,6 +97,35 @@ pub struct ExtInstance {
     pub pitch: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtInstanceSaved {
+    pub inst_id: i32,
+    pub sound_id: i32,
+    pub mixer_id: i32,
+    pub volume: f32,
+    pub paused: bool,
+    pub muted: bool,
+    pub looping: bool,
+    pub start_time_ns: u128,
+    pub pause_offset_ns: u128,
+    pub end_time_ns: Option<u128>,
+    pub group: i32,
+    pub pitch: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExtAudioSavedState {
+    sounds: HashMap<i32, ExtSound>,
+    instances: HashMap<i32, ExtInstanceSaved>,
+    ss_instances: HashMap<i32, i32>,
+    group_volumes: HashMap<i32, f32>,
+    group_paused: HashMap<i32, bool>,
+    group_muted: HashMap<i32, bool>,
+    master_volume: f32,
+    next_sound_id: i32,
+    next_instance_id: i32,
+}
+
 #[derive(Clone)]
 pub struct ExtAudioSnapshot {
     sounds: HashMap<i32, ExtSound>,
@@ -100,7 +139,89 @@ pub struct ExtAudioSnapshot {
     next_instance_id: i32,
 }
 
+impl ExtAudioSnapshot {
+    pub fn to_saved(&self) -> ExtAudioSavedState {
+        let instances = self
+            .instances
+            .iter()
+            .map(|(&id, inst)| {
+                (
+                    id,
+                    ExtInstanceSaved {
+                        inst_id: inst.inst_id,
+                        sound_id: inst.sound_id,
+                        mixer_id: inst.mixer_id,
+                        volume: inst.volume,
+                        paused: inst.paused,
+                        muted: inst.muted,
+                        looping: inst.looping,
+                        start_time_ns: inst.start_time_ns,
+                        pause_offset_ns: inst.pause_offset_ns,
+                        end_time_ns: inst.end_time_ns,
+                        group: inst.group,
+                        pitch: inst.pitch,
+                    },
+                )
+            })
+            .collect();
+        ExtAudioSavedState {
+            sounds: self.sounds.clone(),
+            instances,
+            ss_instances: self.ss_instances.clone(),
+            group_volumes: self.group_volumes.clone(),
+            group_paused: self.group_paused.clone(),
+            group_muted: self.group_muted.clone(),
+            master_volume: self.master_volume,
+            next_sound_id: self.next_sound_id,
+            next_instance_id: self.next_instance_id,
+        }
+    }
+}
+
+impl ExtAudioSavedState {
+    pub fn into_snapshot(self) -> ExtAudioSnapshot {
+        let instances = self
+            .instances
+            .into_iter()
+            .map(|(id, saved)| {
+                (
+                    id,
+                    ExtInstance {
+                        inst_id: saved.inst_id,
+                        sound_id: saved.sound_id,
+                        mixer_id: saved.mixer_id,
+                        params: Arc::new(SoundParams {
+                            volume: AtomicU32::new(1.0f32.to_bits()),
+                        }),
+                        volume: saved.volume,
+                        paused: saved.paused,
+                        muted: saved.muted,
+                        looping: saved.looping,
+                        start_time_ns: saved.start_time_ns,
+                        pause_offset_ns: saved.pause_offset_ns,
+                        end_time_ns: saved.end_time_ns,
+                        group: saved.group,
+                        pitch: saved.pitch,
+                    },
+                )
+            })
+            .collect();
+        ExtAudioSnapshot {
+            sounds: self.sounds,
+            instances,
+            ss_instances: self.ss_instances,
+            group_volumes: self.group_volumes,
+            group_paused: self.group_paused,
+            group_muted: self.group_muted,
+            master_volume: self.master_volume,
+            next_sound_id: self.next_sound_id,
+            next_instance_id: self.next_instance_id,
+        }
+    }
+}
+
 pub struct ExtAudioManager {
+    metadata_cache: HashMap<String, ExtAudioMeta>,
     decoded_cache: HashMap<String, Arc<CachedExtAudio>>,
     decoded_lru: VecDeque<String>,
     decoded_bytes: usize,
@@ -118,6 +239,7 @@ pub struct ExtAudioManager {
 impl ExtAudioManager {
     pub fn new() -> Self {
         Self {
+            metadata_cache: HashMap::new(),
             decoded_cache: HashMap::new(),
             decoded_lru: VecDeque::new(),
             decoded_bytes: 0,
@@ -260,30 +382,76 @@ impl ExtAudioManager {
         Some(arc)
     }
 
-    fn ensure_decoded_for_sound(&mut self, sound_id: i32) -> Option<Arc<CachedExtAudio>> {
-        let path_key = self.sounds.get(&sound_id)?.path_key.clone();
-        let arc = self.decode_from_path(&path_key, Path::new(&path_key))?;
+    fn apply_meta_to_sound(&mut self, sound_id: i32, meta: ExtAudioMeta) {
         if let Some(s) = self.sounds.get_mut(&sound_id) {
-            s.duration_ns = arc.duration_ns;
-            s.sample_rate = arc.sample_rate;
-            s.channels = arc.channels;
             if !s.metadata_loaded {
-                s.frequency = arc.sample_rate as f32;
+                s.duration_ns = meta.duration_ns;
+                s.sample_rate = meta.sample_rate;
+                s.channels = meta.channels;
+                s.frequency = meta.sample_rate as f32;
                 s.metadata_loaded = true;
             }
         }
+    }
+
+    fn ensure_decoded_for_sound(&mut self, sound_id: i32) -> Option<Arc<CachedExtAudio>> {
+        let path_key = self.sounds.get(&sound_id)?.path_key.clone();
+        let arc = self.decode_from_path(&path_key, Path::new(&path_key))?;
+        let meta = ExtAudioMeta {
+            duration_ns: arc.duration_ns,
+            sample_rate: arc.sample_rate,
+            channels: arc.channels,
+        };
+        self.metadata_cache.entry(path_key).or_insert(meta);
+        self.apply_meta_to_sound(sound_id, meta);
         Some(arc)
     }
 
-    fn sound_duration_ns(&mut self, sound_id: i32, allow_decode: bool) -> u128 {
-        if let Some(s) = self.sounds.get(&sound_id) {
-            if s.metadata_loaded || !allow_decode {
-                return s.duration_ns;
+    fn ensure_metadata_for_sound(&mut self, sound_id: i32) -> Option<ExtAudioMeta> {
+        let path_key = {
+            let s = self.sounds.get(&sound_id)?;
+            if s.metadata_loaded {
+                return Some(ExtAudioMeta {
+                    duration_ns: s.duration_ns,
+                    sample_rate: s.sample_rate,
+                    channels: s.channels,
+                });
             }
-        } else {
-            return 0;
+            s.path_key.clone()
+        };
+
+        if let Some(&meta) = self.metadata_cache.get(&path_key) {
+            self.apply_meta_to_sound(sound_id, meta);
+            return Some(meta);
         }
-        self.ensure_decoded_for_sound(sound_id).map(|a| a.duration_ns).unwrap_or(0)
+
+        if let Some(cached) = self.decoded_cache.get(&path_key) {
+            let meta = ExtAudioMeta {
+                duration_ns: cached.duration_ns,
+                sample_rate: cached.sample_rate,
+                channels: cached.channels,
+            };
+            self.metadata_cache.insert(path_key, meta);
+            self.apply_meta_to_sound(sound_id, meta);
+            return Some(meta);
+        }
+
+        if let Some(meta) = probe_audio_metadata(Path::new(&path_key)) {
+            self.metadata_cache.insert(path_key, meta);
+            self.apply_meta_to_sound(sound_id, meta);
+            return Some(meta);
+        }
+
+        let arc = self.ensure_decoded_for_sound(sound_id)?;
+        Some(ExtAudioMeta {
+            duration_ns: arc.duration_ns,
+            sample_rate: arc.sample_rate,
+            channels: arc.channels,
+        })
+    }
+
+    fn sound_duration_ns(&mut self, sound_id: i32) -> u128 {
+        self.ensure_metadata_for_sound(sound_id).map(|m| m.duration_ns).unwrap_or(0)
     }
 
     fn emit_instance(&mut self, inst: &ExtInstance, emit_ctx: &MixerEmitCtx<'_>, skip_ns: u128) {
@@ -359,7 +527,7 @@ impl ExtAudioManager {
                 finished.push(inst_id);
                 continue;
             }
-            let dur_ns = self.sound_duration_ns(inst.sound_id, true);
+            let dur_ns = self.sound_duration_ns(inst.sound_id);
             let g_paused = self.group_paused.get(&inst.group).copied().unwrap_or(false);
             if inst.paused || g_paused {
                 continue;
@@ -454,7 +622,7 @@ impl ExtAudioManager {
         let inst_id = self.next_instance_id;
         self.next_instance_id += 1;
         let mixer_id = -(1000 + inst_id);
-        let dur_ns = self.sound_duration_ns(sound_id, emit_ctx.should_emit);
+        let dur_ns = self.sound_duration_ns(sound_id);
         let end_time_ns = if looping || start_paused {
             None
         } else {
@@ -528,7 +696,7 @@ impl ExtAudioManager {
         if inst.paused == paused {
             return true;
         }
-        let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
+        let dur_ns = self.sound_duration_ns(inst.sound_id);
 
         if paused {
             let elapsed = current_time_ns.saturating_sub(inst.start_time_ns);
@@ -706,13 +874,11 @@ impl ExtAudioManager {
             },
             "fmodsoundgetlength" => {
                 let sid = arg_i32(0, 0);
-                self.sound_duration_ns(sid, emit_ctx.should_emit) as f64 / 1_000_000.0
+                self.sound_duration_ns(sid) as f64 / 1_000_000.0
             },
             "fmodsoundgetnumchannels" => {
                 let sid = arg_i32(0, 0);
-                if emit_ctx.should_emit && self.sounds.get(&sid).map(|s| !s.metadata_loaded).unwrap_or(false) {
-                    let _ = self.ensure_decoded_for_sound(sid);
-                }
+                let _ = self.ensure_metadata_for_sound(sid);
                 self.sounds.get(&sid).map(|s| f64::from(s.channels)).unwrap_or(0.0)
             },
             "fmodsoundplay" | "fmodsoundplay3d" => {
@@ -794,7 +960,7 @@ impl ExtAudioManager {
                 let iid = arg_i32(0, 0);
                 let pos = arg_f64(1, 0.0).clamp(0.0, 1.0);
                 if let Some(mut inst) = self.instances.get(&iid).cloned() {
-                    let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
+                    let dur_ns = self.sound_duration_ns(inst.sound_id);
                     let offset_ns = (pos * dur_ns as f64).round() as u128;
                     if inst.paused {
                         inst.pause_offset_ns = offset_ns;
@@ -817,7 +983,7 @@ impl ExtAudioManager {
             "fmodinstancegetposition" => {
                 let iid = arg_i32(0, 0);
                 if let Some(inst) = self.instances.get(&iid).cloned() {
-                    let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
+                    let dur_ns = self.sound_duration_ns(inst.sound_id);
                     if dur_ns == 0 {
                         0.0
                     } else {
@@ -903,7 +1069,7 @@ impl ExtAudioManager {
                                 let _ = emit_ctx.handle.stop(inst.mixer_id);
                             }
                         } else if !inst.paused {
-                            let dur_ns = self.sound_duration_ns(inst.sound_id, emit_ctx.should_emit);
+                            let dur_ns = self.sound_duration_ns(inst.sound_id);
                             let elapsed = current_time_ns.saturating_sub(inst.start_time_ns);
                             let skip_ns = if inst.looping && dur_ns > 0 { elapsed % dur_ns } else { elapsed };
                             self.emit_instance(&inst, emit_ctx, skip_ns);
@@ -1064,7 +1230,7 @@ impl ExtAudioManager {
                 let pos_ms = arg_f64(1, 0.0).max(0.0);
                 if let Some(&iid) = self.ss_instances.get(&sid) {
                     if let Some(mut inst) = self.instances.get(&iid).cloned() {
-                        let dur_ns = self.sound_duration_ns(sid, emit_ctx.should_emit);
+                        let dur_ns = self.sound_duration_ns(sid);
                         let offset_ns = ((pos_ms * 1_000_000.0) as u128).min(dur_ns);
                         if inst.paused {
                             inst.pause_offset_ns = offset_ns;
@@ -1102,7 +1268,7 @@ impl ExtAudioManager {
             },
             "ss_getsoundlength" => {
                 let sid = arg_i32(0, 0);
-                self.sound_duration_ns(sid, emit_ctx.should_emit) as f64 / 1_000_000.0
+                self.sound_duration_ns(sid) as f64 / 1_000_000.0
             },
             "ss_setsoundfreq" => {
                 let sid = arg_i32(0, 0);
@@ -1297,6 +1463,158 @@ fn args_opt_vol(v: f64) -> Option<f32> {
     } else {
         Some((v as f32).clamp(0.0, 1.0))
     }
+}
+
+fn probe_wav_metadata(path: &Path) -> Option<ExtAudioMeta> {
+    let mut file = File::open(path).ok()?;
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut format_tag: u16 = 0;
+    let mut data_size: u64 = 0;
+
+    let mut chunk_hdr = [0u8; 8];
+    while file.read_exact(&mut chunk_hdr).is_ok() {
+        let id = &chunk_hdr[0..4];
+        let size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]);
+        if id == b"fmt " && size >= 16 {
+            let read_len = (size as usize).min(64);
+            let mut fmt_buf = vec![0u8; read_len];
+            file.read_exact(&mut fmt_buf).ok()?;
+            format_tag = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+            channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+            sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+            let remaining = (size as i64) - (read_len as i64) + i64::from(size & 1);
+            if remaining > 0 {
+                file.seek(SeekFrom::Current(remaining)).ok()?;
+            }
+        } else if id == b"data" {
+            data_size = u64::from(size);
+            break;
+        } else {
+            let skip = i64::from(size) + i64::from(size & 1);
+            file.seek(SeekFrom::Current(skip)).ok()?;
+        }
+    }
+
+    if !matches!(format_tag, 1 | 3)
+        || channels == 0
+        || sample_rate == 0
+        || bits_per_sample < 8
+        || bits_per_sample % 8 != 0
+        || data_size == 0
+    {
+        return None;
+    }
+
+    let bytes_per_sample = u64::from(bits_per_sample / 8);
+    let sample_count = usize::try_from(data_size / bytes_per_sample).ok()?;
+    let duration_ns = super::length_to_ns(sample_count, sample_rate, channels);
+    Some(ExtAudioMeta {
+        duration_ns,
+        sample_rate,
+        channels,
+    })
+}
+
+fn probe_ogg_vorbis_metadata(path: &Path) -> Option<ExtAudioMeta> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 58 {
+        return None;
+    }
+
+    let head_len = (file_len as usize).min(8192);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head).ok()?;
+    if head.get(0..4)? != b"OggS" || *head.get(4)? != 0 {
+        return None;
+    }
+    let serial: [u8; 4] = head.get(14..18)?.try_into().ok()?;
+
+    let vorbis_pos = head.windows(7).position(|w| w == b"\x01vorbis")?;
+    let id_hdr = head.get(vorbis_pos..vorbis_pos + 16)?;
+    let channels = u16::from(id_hdr[11]);
+    let sample_rate = u32::from_le_bytes([id_hdr[12], id_hdr[13], id_hdr[14], id_hdr[15]]);
+    if channels == 0 || sample_rate == 0 {
+        return None;
+    }
+
+    let tail_start = file_len.saturating_sub(65536);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = Vec::with_capacity((file_len - tail_start) as usize);
+    file.read_to_end(&mut tail).ok()?;
+
+    let mut pos = tail.len();
+    while pos >= 27 {
+        let Some(rel) = tail[..pos].windows(5).rposition(|w| w == b"OggS\0") else {
+            break;
+        };
+        let segs = *tail.get(rel + 26)? as usize;
+        if rel + 27 + segs <= tail.len() && tail[rel + 14..rel + 18] == serial {
+            let granule = u64::from_le_bytes(tail[rel + 6..rel + 14].try_into().ok()?);
+            if granule != u64::MAX && granule > 0 {
+                let duration_ns = (u128::from(granule) * 1_000_000_000) / u128::from(sample_rate);
+                return Some(ExtAudioMeta {
+                    duration_ns,
+                    sample_rate,
+                    channels,
+                });
+            }
+        }
+        if rel == 0 {
+            break;
+        }
+        pos = rel + 4;
+    }
+
+    None
+}
+
+fn probe_audio_metadata(path: &Path) -> Option<ExtAudioMeta> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 12];
+    let n = file.read(&mut magic).ok()?;
+    if n >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+        if let Some(meta) = probe_wav_metadata(path) {
+            return Some(meta);
+        }
+    }
+    if n >= 4 && &magic[0..4] == b"OggS" {
+        if let Some(meta) = probe_ogg_vorbis_metadata(path) {
+            return Some(meta);
+        }
+    }
+    let is_mp3_ext = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(|s| s.eq_ignore_ascii_case("mp3"))
+        .unwrap_or(false);
+    let looks_like_mp3 = (n >= 3 && &magic[0..3] == b"ID3")
+        || (n >= 2 && magic[0] == 0xFF && (magic[1] & 0xE0) == 0xE0);
+    if is_mp3_ext || looks_like_mp3 {
+        drop(file);
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(mp3) = Mp3Player::new(bytes.into_boxed_slice()) {
+                let sample_rate = mp3.sample_rate().get();
+                let channels = mp3.channel_count().get();
+                let duration_ns = super::length_to_ns(mp3.length(), sample_rate, 1);
+                return Some(ExtAudioMeta {
+                    duration_ns,
+                    sample_rate,
+                    channels,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn decode_audio_bytes_or_ffmpeg(ext_bytes: &[u8], data: Box<[u8]>, resolved_path: &Path) -> Option<CachedExtAudio> {
@@ -1497,6 +1815,247 @@ mod tests {
         assert!(iid > 0);
         assert!(mgr.sounds[&sid].metadata_loaded);
         assert_eq!(mgr.decoded_cache.len(), MAX_DECODED_AUDIO_ENTRIES);
+        let _ = std::fs::remove_file(&tmp_wav);
+    }
+
+    #[test]
+    fn fmod_queries_are_deterministic_when_muted_and_unmuted() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_wav = std::env::temp_dir().join(format!("opengmk_ext_det_{}.wav", nanos));
+        let sample_count = 4410u32; // 100 ms at 44100 Hz mono 16-bit
+        let data_size = sample_count * 2;
+        let mut wav_bytes = Vec::with_capacity(44 + data_size as usize);
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36u32 + data_size).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&44100u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_size.to_le_bytes());
+        wav_bytes.resize(44 + data_size as usize, 0);
+        std::fs::write(&tmp_wav, &wav_bytes).unwrap();
+
+        let (_mixer, handle) = Mixer::new(
+            SampleRate::new(44100).unwrap(),
+            ChannelCount::new(2).unwrap(),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        let muted_ctx = MixerEmitCtx {
+            handle: &handle,
+            sample_rate: SampleRate::new(44100).unwrap(),
+            channel_count: ChannelCount::new(2).unwrap(),
+            should_emit: false,
+        };
+        let unmuted_ctx = MixerEmitCtx {
+            handle: &handle,
+            sample_rate: SampleRate::new(44100).unwrap(),
+            channel_count: ChannelCount::new(2).unwrap(),
+            should_emit: true,
+        };
+
+        let key_str = tmp_wav.to_string_lossy().to_string();
+        let decode_fn = |_: &crate::gml::String| unreachable!();
+
+        let run_seq = |emit_ctx: &MixerEmitCtx<'_>, defer_decode: bool| -> (ExtAudioManager, Vec<f64>) {
+            let mut mgr = ExtAudioManager::new();
+            let sid = mgr.register_sound(&key_str, &[], defer_decode).unwrap();
+            let args_sid = [crate::gml::Value::Real(f64::from(sid).into())];
+            let len_ms = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODSoundGetLength",
+                crate::game::external::dll::ValueType::Real,
+                &args_sid,
+                &decode_fn,
+                &[],
+                0,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            let chans = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODSoundGetNumChannels",
+                crate::game::external::dll::ValueType::Real,
+                &args_sid,
+                &decode_fn,
+                &[],
+                0,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            let iid = mgr.start_instance(sid, false, false, None, 10_000_000, emit_ctx);
+            let args_iid = [crate::gml::Value::Real(f64::from(iid).into())];
+            let playing_mid = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODInstanceIsPlaying",
+                crate::game::external::dll::ValueType::Real,
+                &args_iid,
+                &decode_fn,
+                &[],
+                60_000_000,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            let pos_mid = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODInstanceGetPosition",
+                crate::game::external::dll::ValueType::Real,
+                &args_iid,
+                &decode_fn,
+                &[],
+                60_000_000,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            let set_args = [
+                crate::gml::Value::Real(f64::from(iid).into()),
+                crate::gml::Value::Real(0.25.into()),
+            ];
+            let _ = mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODInstanceSetPosition",
+                crate::game::external::dll::ValueType::Real,
+                &set_args,
+                &decode_fn,
+                &[],
+                60_000_000,
+                defer_decode,
+                emit_ctx,
+            );
+            let pos_after_set = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODInstanceGetPosition",
+                crate::game::external::dll::ValueType::Real,
+                &args_iid,
+                &decode_fn,
+                &[],
+                85_000_000,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            let playing_end = match mgr.call(
+                super::ExtAudioDll::GmFmodSimple,
+                "FMODInstanceIsPlaying",
+                crate::game::external::dll::ValueType::Real,
+                &args_iid,
+                &decode_fn,
+                &[],
+                150_000_000,
+                defer_decode,
+                emit_ctx,
+            ) {
+                crate::gml::Value::Real(r) => f64::from(r),
+                _ => -1.0,
+            };
+            (mgr, vec![len_ms, chans, playing_mid, pos_mid, pos_after_set, playing_end])
+        };
+
+        let (muted_mgr, muted_vals) = run_seq(&muted_ctx, true);
+        let (_unmuted_mgr, unmuted_vals) = run_seq(&unmuted_ctx, false);
+        assert_eq!(muted_vals, unmuted_vals);
+        assert!((muted_vals[0] - 100.0).abs() < 1e-6);
+        assert_eq!(muted_vals[1], 1.0);
+        assert_eq!(muted_vals[2], 1.0);
+        assert!((muted_vals[3] - 0.5).abs() < 1e-6);
+        assert!((muted_vals[4] - 0.5).abs() < 1e-6);
+        assert_eq!(muted_vals[5], 0.0);
+        assert!(muted_mgr.decoded_cache.is_empty());
+
+        let _ = std::fs::remove_file(&tmp_wav);
+    }
+
+    #[test]
+    fn ogg_vorbis_metadata_probe_reads_header_and_granule() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_ogg = std::env::temp_dir().join(format!("opengmk_ext_ogg_{}.ogg", nanos));
+
+        let mut ogg = Vec::new();
+        // Page 1: header with \x01vorbis, channels=2, sample_rate=48000, serial=0x12345678
+        ogg.extend_from_slice(b"OggS\0\x02");
+        ogg.extend_from_slice(&0u64.to_le_bytes()); // granule
+        ogg.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // serial
+        ogg.extend_from_slice(&0u32.to_le_bytes()); // seq
+        ogg.extend_from_slice(&0u32.to_le_bytes()); // crc
+        ogg.push(1); // 1 segment
+        ogg.push(30); // segment len
+        ogg.extend_from_slice(b"\x01vorbis");
+        ogg.extend_from_slice(&0u32.to_le_bytes()); // vorbis version
+        ogg.push(2); // channels
+        ogg.extend_from_slice(&48000u32.to_le_bytes()); // sample_rate
+        ogg.resize(ogg.len() + 14, 0);
+
+        // Page 2: audio packet ending at granule 96000 (2.0 seconds)
+        ogg.extend_from_slice(b"OggS\0\x04");
+        ogg.extend_from_slice(&96000u64.to_le_bytes());
+        ogg.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        ogg.extend_from_slice(&1u32.to_le_bytes());
+        ogg.extend_from_slice(&0u32.to_le_bytes());
+        ogg.push(1);
+        ogg.push(4);
+        ogg.extend_from_slice(&[1, 2, 3, 4]);
+
+        std::fs::write(&tmp_ogg, &ogg).unwrap();
+        let meta = super::probe_audio_metadata(&tmp_ogg).expect("probe ogg metadata");
+        assert_eq!(meta.channels, 2);
+        assert_eq!(meta.sample_rate, 48000);
+        assert_eq!(meta.duration_ns, 2_000_000_000);
+        let _ = std::fs::remove_file(&tmp_ogg);
+    }
+
+    #[test]
+    fn ext_audio_saved_state_roundtrip() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_wav = std::env::temp_dir().join(format!("opengmk_ext_save_{}.wav", nanos));
+        std::fs::write(&tmp_wav, make_dummy_wav_bytes()).unwrap();
+
+        let (_mixer, handle) = Mixer::new(
+            SampleRate::new(44100).unwrap(),
+            ChannelCount::new(2).unwrap(),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        let muted_ctx = MixerEmitCtx {
+            handle: &handle,
+            sample_rate: SampleRate::new(44100).unwrap(),
+            channel_count: ChannelCount::new(2).unwrap(),
+            should_emit: false,
+        };
+
+        let mut mgr = ExtAudioManager::new();
+        let sid = mgr.register_sound(&tmp_wav.to_string_lossy(), &[], true).unwrap();
+        let iid = mgr.start_instance(sid, true, false, Some(0.5), 123_456, &muted_ctx);
+        assert!(iid > 0);
+
+        let saved = mgr.snapshot().to_saved();
+        let bytes = bincode::serialize(&saved).unwrap();
+        let loaded: super::ExtAudioSavedState = bincode::deserialize(&bytes).unwrap();
+
+        let mut mgr2 = ExtAudioManager::new();
+        mgr2.restore_snapshot(loaded.into_snapshot());
+        assert_eq!(mgr2.sounds.len(), 1);
+        assert_eq!(mgr2.instances.len(), 1);
+        assert_eq!(mgr2.instances[&iid].sound_id, sid);
+        assert!(mgr2.instances[&iid].looping);
+        assert!((mgr2.instances[&iid].volume - 0.5).abs() < 1e-6);
+
         let _ = std::fs::remove_file(&tmp_wav);
     }
 }

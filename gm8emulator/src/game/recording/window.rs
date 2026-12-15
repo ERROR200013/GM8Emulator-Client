@@ -78,6 +78,7 @@ pub struct EmulatorContext<'a> {
     pub tas_assist: &'a mut TasAssistState,
     pub shortcut_finder: &'a mut crate::game::recording::shortcut_finder::ShortcutFinderState,
     pub savestate_meta: &'a mut SaveStateMetaStore,
+    pub watch_store: &'a mut crate::game::recording::watch_window::WatchStore,
     pub frame_stepper_req: &'a mut FrameStepperRequest,
     pub stepped_this_frame: &'a mut bool,
     pub replay_edit_rev: &'a mut u64,

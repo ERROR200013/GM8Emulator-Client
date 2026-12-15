@@ -4,7 +4,7 @@ use crate::{
         recording::overlay::{find_primary_player_position, ColliderMeshCache, ObjectClassifier, OverlayHudInfo, TrajectoryPoint},
         recording::replay_settings::{ReplaySettings, ReplaySettingsWindow},
         replay::{self, Frame, Replay},
-        savestate::{self, SaveState, SimSnapshot},
+        savestate::{self, CompressedSimSnapshot, SaveState, SimSnapshot},
         Game, GameClock, SceneChange,
     },
     imgui_utils::*,
@@ -44,7 +44,10 @@ struct ScanProgress {
 enum ReplayCheckpoint {
     Full(Rc<SaveState>),
     Sim(Rc<SimSnapshot>),
+    CompressedSim(Rc<CompressedSimSnapshot>),
 }
+
+const MAX_REPLAY_KEYFRAME_BYTES: usize = 128 * 1024 * 1024;
 
 struct ReplayGameViewData {
     renderer: *mut Renderer,
@@ -375,7 +378,7 @@ impl ReplayPlayerState {
         let cur_sim = Rc::new(SimSnapshot::capture(game, renderer_state.clone()));
         if !init_from_start_save {
             self.base_sim_snapshot = Some(Rc::clone(&cur_sim));
-            self.keyframes.push((0, ReplayCheckpoint::Sim(Rc::clone(&cur_sim))));
+            self.keyframes.push((0, ReplayCheckpoint::CompressedSim(Rc::new(cur_sim.compress()))));
         }
         self.keyframes.sort_by_key(|(f, _)| *f);
         self.near_checkpoints
@@ -548,11 +551,38 @@ impl ReplayPlayerState {
         }
     }
 
+    fn keyframe_compressed_bytes(ckpt: &ReplayCheckpoint) -> usize {
+        match ckpt {
+            ReplayCheckpoint::CompressedSim(cs) => cs.compressed_bytes(),
+            ReplayCheckpoint::Sim(_) => 64 * 1024,
+            ReplayCheckpoint::Full(_) => 256 * 1024,
+        }
+    }
+
     fn push_keyframe(&mut self, frame_idx: usize, ckpt: ReplayCheckpoint) {
         let out_of_order = self.keyframes.last().map(|(lf, _)| *lf > frame_idx).unwrap_or(false);
         self.keyframes.push((frame_idx, ckpt));
         if out_of_order {
             self.keyframes.sort_by_key(|(f, _)| *f);
+        }
+        let mut total_bytes: usize = self.keyframes.iter().map(|(_, c)| Self::keyframe_compressed_bytes(c)).sum();
+        while total_bytes > MAX_REPLAY_KEYFRAME_BYTES && self.keyframes.len() > 2 {
+            // Evict intermediate keyframe with smallest spacing between neighbors
+            let mut best_idx = None;
+            let mut best_gap = usize::MAX;
+            for i in 1..(self.keyframes.len() - 1) {
+                let gap = self.keyframes[i + 1].0.saturating_sub(self.keyframes[i - 1].0);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_idx = Some(i);
+                }
+            }
+            if let Some(idx) = best_idx {
+                let (_, removed) = self.keyframes.remove(idx);
+                total_bytes = total_bytes.saturating_sub(Self::keyframe_compressed_bytes(&removed));
+            } else {
+                break;
+            }
         }
     }
 
@@ -575,7 +605,7 @@ impl ReplayPlayerState {
         let ren = renderer_state.cloned().unwrap_or_else(|| game.renderer.state());
         let snap = Rc::new(SimSnapshot::capture(game, ren));
         if need_kf {
-            self.push_keyframe(frame_idx, ReplayCheckpoint::Sim(Rc::clone(&snap)));
+            self.push_keyframe(frame_idx, ReplayCheckpoint::CompressedSim(Rc::new(snap.compress())));
         }
         if need_near {
             if self.near_checkpoints.len() >= 12 {
@@ -624,7 +654,7 @@ impl ReplayPlayerState {
 
         for (f, st) in self.keyframes.iter().chain(self.near_checkpoints.iter()) {
             if *f <= target && *f > best_frame {
-                if !allow_sim && matches!(st, ReplayCheckpoint::Sim(_)) {
+                if !allow_sim && matches!(st, ReplayCheckpoint::Sim(_) | ReplayCheckpoint::CompressedSim(_)) {
                     continue;
                 }
                 best_frame = *f;
@@ -662,6 +692,7 @@ impl ReplayPlayerState {
                     (ren, true)
                 },
                 ReplayCheckpoint::Sim(snap) => (snap.restore(game), false),
+                ReplayCheckpoint::CompressedSim(cs) => (cs.restore(game), false),
             };
             *renderer_state = ren;
             self.current_frame = best_frame;
@@ -1058,7 +1089,7 @@ impl ReplayPlayerState {
             return;
         };
 
-        game.audio.set_output_enabled(self.audio_enabled);
+        game.audio.set_output_enabled(self.audio_enabled && !settings.unlimited_fps);
         if let Some(err) = step_replay_frame(
             game,
             &frame_data,
@@ -1090,6 +1121,134 @@ impl ReplayPlayerState {
         }
 
         if self.current_frame >= total {
+            if self.loop_playback && total > 0 {
+                self.seek_to_frame(
+                    0,
+                    game,
+                    renderer_state,
+                    ui_renderer_state,
+                    ui_width,
+                    ui_height,
+                    classifier,
+                    settings,
+                );
+            } else {
+                self.playing = false;
+                game.audio.set_output_enabled(false);
+            }
+        }
+    }
+
+    fn advance_unlimited_playback_batch(
+        &mut self,
+        game: &mut Game,
+        renderer_state: &mut RendererState,
+        ui_renderer_state: &RendererState,
+        ui_width: u16,
+        ui_height: u16,
+        classifier: &mut ObjectClassifier,
+        settings: &ReplaySettings,
+    ) {
+        let total = self.active_replay.frame_count();
+        if self.current_frame >= total {
+            if self.loop_playback && total > 0 {
+                self.seek_to_frame(
+                    0,
+                    game,
+                    renderer_state,
+                    ui_renderer_state,
+                    ui_width,
+                    ui_height,
+                    classifier,
+                    settings,
+                );
+            } else {
+                self.playing = false;
+                game.audio.set_output_enabled(false);
+            }
+            return;
+        }
+
+        if game.audio.output_enabled() {
+            game.audio.set_output_enabled(false);
+        }
+
+        let batch_start = Instant::now();
+        let mut steps = 0usize;
+        let mut batch_open = false;
+        let mut added_traj = false;
+        let mut reached_end = false;
+
+        while self.playing
+            && self.current_frame < total
+            && (steps == 0 || (steps < 32 && batch_start.elapsed() < Duration::from_millis(12)))
+        {
+            if !batch_open {
+                begin_replay_batch(game, renderer_state);
+                batch_open = true;
+            }
+            let step_err = {
+                let Some(frame_data) = self.active_replay.get_frame(self.current_frame) else {
+                    self.playing = false;
+                    break;
+                };
+                step_replay_frame_in_batch(game, frame_data, false)
+            };
+            if let Some(err) = step_err {
+                end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+                batch_open = false;
+                self.err_string = Some(err);
+                self.playing = false;
+                break;
+            }
+
+            steps += 1;
+            self.current_frame += 1;
+            if self.try_record_trajectory_point(self.current_frame, game, classifier, settings) {
+                added_traj = true;
+            }
+
+            if self.current_frame >= total {
+                reached_end = true;
+            }
+
+            let needs_full_ckpt =
+                (!game.room.show_colour || !game.auto_draw) && self.will_store_checkpoint(self.current_frame, true);
+            if needs_full_ckpt || reached_end {
+                if batch_open {
+                    end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+                    batch_open = false;
+                }
+                self.maybe_store_checkpoint(self.current_frame, game, renderer_state);
+                if reached_end {
+                    break;
+                }
+            } else if game.room.show_colour && game.auto_draw {
+                self.store_sim_checkpoint(self.current_frame, game, None, true);
+            }
+        }
+
+        if batch_open {
+            end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
+        }
+        if added_traj {
+            self.trajectory_version = self.trajectory_version.wrapping_add(1);
+        }
+
+        if steps > 0 {
+            let batch_dt = batch_start.elapsed().as_secs_f32();
+            if batch_dt > 1e-5 && batch_dt < 1.0 {
+                let inst_fps = steps as f32 / batch_dt;
+                self.measured_fps = if self.measured_fps <= 0.1 {
+                    inst_fps
+                } else {
+                    self.measured_fps * 0.8 + inst_fps * 0.2
+                };
+            }
+            self.last_step_instant = Instant::now();
+        }
+
+        if reached_end {
             if self.loop_playback && total > 0 {
                 self.seek_to_frame(
                     0,
@@ -1156,8 +1315,8 @@ impl ReplayPlayerState {
             }
 
             if next_f % interval == 0 && !self.keyframes.iter().any(|(f, _)| *f == next_f) {
-                let snap = Rc::new(SimSnapshot::capture(game, game.renderer.state()));
-                self.push_keyframe(next_f, ReplayCheckpoint::Sim(snap));
+                let snap = SimSnapshot::capture(game, game.renderer.state());
+                self.push_keyframe(next_f, ReplayCheckpoint::CompressedSim(Rc::new(snap.compress())));
             }
         }
 
@@ -1244,12 +1403,9 @@ impl ReplayPlayerState {
         let eff_fps = settings.effective_playback_fps(game.room.speed);
 
         if self.playing && self.has_loaded_replay {
-            self.playback_accumulator += elapsed.min(0.25);
-            let step_dt = 1.0 / f64::from(eff_fps);
-            let mut steps = 0usize;
-            while self.playback_accumulator >= step_dt && steps < 8 && self.playing {
-                self.playback_accumulator -= step_dt;
-                self.advance_one_playback_frame(
+            if settings.unlimited_fps {
+                self.playback_accumulator = 0.0;
+                self.advance_unlimited_playback_batch(
                     game,
                     renderer_state,
                     ui_renderer_state,
@@ -1258,14 +1414,34 @@ impl ReplayPlayerState {
                     classifier,
                     settings,
                 );
-                steps += 1;
-            }
-            if steps >= 8 {
-                self.playback_accumulator = 0.0;
+            } else {
+                if self.audio_enabled && !game.audio.output_enabled() {
+                    game.audio.set_output_enabled(true);
+                    game.sync_audio_to_mixer();
+                }
+                self.playback_accumulator += elapsed.min(0.25);
+                let step_dt = 1.0 / f64::from(eff_fps);
+                let mut steps = 0usize;
+                while self.playback_accumulator >= step_dt && steps < 8 && self.playing {
+                    self.playback_accumulator -= step_dt;
+                    self.advance_one_playback_frame(
+                        game,
+                        renderer_state,
+                        ui_renderer_state,
+                        ui_width,
+                        ui_height,
+                        classifier,
+                        settings,
+                    );
+                    steps += 1;
+                }
+                if steps >= 8 {
+                    self.playback_accumulator = 0.0;
+                }
             }
         } else {
             self.playback_accumulator = 0.0;
-            self.measured_fps = eff_fps;
+            self.measured_fps = if settings.unlimited_fps { 0.0 } else { eff_fps };
         }
 
         // Keyboard shortcuts when not typing in any text box
@@ -1279,7 +1455,7 @@ impl ReplayPlayerState {
                 }
                 self.playing = !self.playing;
                 self.last_step_instant = Instant::now();
-                let should_play_audio = self.audio_enabled && self.playing;
+                let should_play_audio = self.audio_enabled && self.playing && !settings.unlimited_fps;
                 let was_enabled = game.audio.output_enabled();
                 game.audio.set_output_enabled(should_play_audio);
                 if should_play_audio && !was_enabled {
@@ -1436,15 +1612,23 @@ impl ReplayPlayerState {
 
                 let cur_time = format_timecode(self.current_frame, target_fps);
                 let tot_time = format_timecode(total, target_fps);
+                let rate_label = if settings.unlimited_fps {
+                    if self.playing && self.measured_fps > 0.1 {
+                        format!("(Unlimited @ {:.0} fps)", self.measured_fps)
+                    } else {
+                        "(Unlimited)".to_owned()
+                    }
+                } else {
+                    format!("({:.2}x @ {:.0} fps)", settings.playback_speed, target_fps)
+                };
                 frame.text(&format!(
-                    "{}: {} / {}   |   {} / {}   ({:.2}x @ {:.0} fps)",
+                    "{}: {} / {}   |   {} / {}   {}",
                     tr(lang, "Frame", "Кадр"),
                     self.current_frame,
                     total,
                     cur_time,
                     tot_time,
-                    settings.playback_speed,
-                    target_fps
+                    rate_label
                 ));
 
                 // Timeline Scrubber
@@ -1511,7 +1695,7 @@ impl ReplayPlayerState {
                     }
                     self.playing = !self.playing;
                     self.last_step_instant = Instant::now();
-                    let should_play_audio = self.audio_enabled && self.playing;
+                    let should_play_audio = self.audio_enabled && self.playing && !settings.unlimited_fps;
                     let was_enabled = game.audio.output_enabled();
                     game.audio.set_output_enabled(should_play_audio);
                     if should_play_audio && !was_enabled {
@@ -1546,12 +1730,33 @@ impl ReplayPlayerState {
                 frame.checkbox(format!("{}##rp_loop", tr(lang, "Loop", "Повтор")), &mut self.loop_playback);
                 frame.same_line();
                 if frame.checkbox(format!("{}##rp_audio", tr(lang, "Audio", "Звук")), &mut self.audio_enabled) {
-                    let should_play_audio = self.audio_enabled && self.playing;
+                    let should_play_audio = self.audio_enabled && self.playing && !settings.unlimited_fps;
                     let was_enabled = game.audio.output_enabled();
                     game.audio.set_output_enabled(should_play_audio);
                     if should_play_audio && !was_enabled {
                         game.sync_audio_to_mixer();
                     }
+                }
+                frame.same_line();
+                if frame.checkbox(
+                    format!("{}##rp_unlim_fps", tr(lang, "Unlimited FPS", "Без лимита FPS")),
+                    &mut settings.unlimited_fps,
+                ) {
+                    settings.mark_dirty();
+                    settings.save();
+                    let should_play_audio = self.audio_enabled && self.playing && !settings.unlimited_fps;
+                    let was_enabled = game.audio.output_enabled();
+                    game.audio.set_output_enabled(should_play_audio);
+                    if should_play_audio && !was_enabled {
+                        game.sync_audio_to_mixer();
+                    }
+                }
+                if frame.is_item_hovered() {
+                    frame.tooltip_text(tr(
+                        lang,
+                        "Removes all FPS limits for Replay playback & video recording and bypasses VSync completely (swap interval 0, no frame sleep).",
+                        "Полностью снимает ограничения FPS для воспроизведения и записи видео реплея и не привязан к VSync (отключает swap interval и задержку кадра).",
+                    ));
                 }
                 frame.same_line();
                 if frame.small_button(format!("{}###btn_rp_rescan", tr(lang, "Re-scan Path", "Обновить путь")))

@@ -7,7 +7,7 @@ use crate::{
             replay_settings::{HitboxShapeMode, ObjectOverride},
         },
         replay::Replay,
-        savestate::{SaveState, SimSnapshot},
+        savestate::{CompressedSaveState, CompressedSimSnapshot, SaveState, SimSnapshot},
         Game, GetAsset, ScreenVisualFilter,
     },
     imgui_utils::TableColumnSetupCustomFunction,
@@ -195,6 +195,10 @@ pub struct RecordSettings {
 
     // Movement & Game input remapping
     pub game_key_map: [imgui::Key; 8],
+
+    // Greenzone (LZ4 compressed frame history)
+    pub greenzone_max_mb: u32,
+    pub greenzone_interval: u32,
 }
 
 impl RecordSettings {
@@ -244,6 +248,8 @@ impl RecordSettings {
             bullet_prediction_dots: true,
             bullet_prediction_danger_markers: true,
             game_key_map: default_game_key_map(),
+            greenzone_max_mb: 256,
+            greenzone_interval: 60,
         }
     }
 
@@ -425,6 +431,14 @@ impl RecordSettings {
                     }
                 }
             }
+            if let Some(sec) = ini.section(Some("greenzone")) {
+                if let Some(v) = sec.get("max_mb").and_then(|x| x.parse::<u32>().ok()) {
+                    s.greenzone_max_mb = v.clamp(16, 4096);
+                }
+                if let Some(v) = sec.get("interval").and_then(|x| x.parse::<u32>().ok()) {
+                    s.greenzone_interval = v.clamp(10, 600);
+                }
+            }
         }
 
         s
@@ -538,6 +552,10 @@ impl RecordSettings {
                 sec.set(name, ovr.as_str());
             }
         }
+
+        ini.with_section(Some("greenzone"))
+            .set("max_mb", self.greenzone_max_mb.clamp(16, 4096).to_string())
+            .set("interval", self.greenzone_interval.clamp(10, 600).to_string());
 
         let _ = ini.write_to_file(&self.settings_path);
     }
@@ -1423,47 +1441,122 @@ fn push_sparse_capped<T>(sparse: &mut Vec<(usize, u64, T)>, frame: usize, hash: 
     sparse.sort_by_key(|(f, _, _)| *f);
 }
 
+#[derive(Clone)]
+struct GreenzoneSlot {
+    frame: usize,
+    prefix_hash: u64,
+    snap: Rc<CompressedSimSnapshot>,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GreenzoneStats {
+    pub dense_count: usize,
+    pub greenzone_count: usize,
+    pub full_count: usize,
+    pub compressed_bytes: usize,
+    pub raw_bytes: usize,
+    pub max_bytes: usize,
+    pub interval: usize,
+}
+
 pub struct RecordFrameHistory {
     dense: VecDeque<(usize, u64, Rc<SimSnapshot>)>,
-    medium: VecDeque<(usize, u64, Rc<SimSnapshot>)>,
-    sparse: Vec<(usize, u64, Rc<SimSnapshot>)>,
-    full_fallback: Vec<(usize, u64, Rc<SaveState>)>,
+    greenzone: Vec<GreenzoneSlot>,
+    full_fallback: Vec<(usize, u64, CompressedSaveState, usize)>,
+    total_greenzone_bytes: usize,
+    total_greenzone_raw_bytes: usize,
+    max_greenzone_bytes: usize,
+    greenzone_interval: usize,
 }
 
 impl RecordFrameHistory {
     const DENSE_INTERVAL: usize = 2;
-    const MEDIUM_INTERVAL: usize = 16;
-    const SPARSE_INTERVAL: usize = 120;
-    const MAX_DENSE: usize = 40;
-    const MAX_MEDIUM: usize = 32;
-    const MAX_SPARSE: usize = 48;
+    const FULL_INTERVAL: usize = 120;
+    const MAX_DENSE: usize = 24;
     const MAX_FULL: usize = 8;
+    const DEFAULT_GREENZONE_MB: u32 = 256;
+    const DEFAULT_GREENZONE_INTERVAL: u32 = 60;
 
     pub fn new() -> Self {
         Self {
             dense: VecDeque::new(),
-            medium: VecDeque::new(),
-            sparse: Vec::new(),
+            greenzone: Vec::new(),
             full_fallback: Vec::new(),
+            total_greenzone_bytes: 0,
+            total_greenzone_raw_bytes: 0,
+            max_greenzone_bytes: (Self::DEFAULT_GREENZONE_MB as usize) * 1024 * 1024,
+            greenzone_interval: Self::DEFAULT_GREENZONE_INTERVAL as usize,
         }
+    }
+
+    pub fn apply_settings(&mut self, max_mb: u32, interval: u32) {
+        self.max_greenzone_bytes = (max_mb.clamp(16, 4096) as usize) * 1024 * 1024;
+        self.greenzone_interval = interval.clamp(10, 600) as usize;
+        self.enforce_greenzone_budget();
+    }
+
+    pub fn greenzone_interval(&self) -> usize {
+        self.greenzone_interval
     }
 
     pub fn clear(&mut self) {
         self.dense.clear();
-        self.medium.clear();
-        self.sparse.clear();
+        self.greenzone.clear();
         self.full_fallback.clear();
+        self.total_greenzone_bytes = 0;
+        self.total_greenzone_raw_bytes = 0;
+    }
+
+    pub fn stats(&self) -> GreenzoneStats {
+        let full_bytes: usize = self.full_fallback.iter().map(|(_, _, _, b)| *b).sum();
+        GreenzoneStats {
+            dense_count: self.dense.len(),
+            greenzone_count: self.greenzone.len(),
+            full_count: self.full_fallback.len(),
+            compressed_bytes: self.total_greenzone_bytes + full_bytes,
+            raw_bytes: self.total_greenzone_raw_bytes,
+            max_bytes: self.max_greenzone_bytes,
+            interval: self.greenzone_interval,
+        }
+    }
+
+    pub fn max_verified_frame(&self, active_replay: &Replay) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (f, h, _) in &self.dense {
+            if active_replay.prefix_hash(*f) == *h {
+                best = Some(best.map_or(*f, |b| b.max(*f)));
+            }
+        }
+        for slot in &self.greenzone {
+            if active_replay.prefix_hash(slot.frame) == slot.prefix_hash {
+                best = Some(best.map_or(slot.frame, |b| b.max(slot.frame)));
+            }
+        }
+        for (f, h, _, _) in &self.full_fallback {
+            if active_replay.prefix_hash(*f) == *h {
+                best = Some(best.map_or(*f, |b| b.max(*f)));
+            }
+        }
+        best
+    }
+
+    pub fn has_checkpoint_at(&self, frame: usize) -> bool {
+        self.dense.iter().any(|(f, _, _)| *f == frame)
+            || self.greenzone.binary_search_by_key(&frame, |s| s.frame).is_ok()
     }
 
     pub fn will_record_sim_checkpoint(&self, frame: usize) -> bool {
         frame == 0
             || frame % Self::DENSE_INTERVAL == 0
-            || frame % Self::MEDIUM_INTERVAL == 0
-            || (frame % Self::SPARSE_INTERVAL == 0 && !self.sparse.iter().any(|(f, _, _)| *f == frame))
+            || (frame % self.greenzone_interval == 0
+                && self.greenzone.binary_search_by_key(&frame, |s| s.frame).is_err())
     }
 
     pub fn seed_full(&mut self, frame: usize, prefix_hash: u64, full_state: SaveState, sim_snap: Rc<SimSnapshot>) {
-        push_sparse_capped(&mut self.full_fallback, frame, prefix_hash, Rc::new(full_state), Self::MAX_FULL);
+        let cstate = CompressedSaveState::compress(&full_state);
+        let cbytes = cstate.compressed_bytes();
+        push_sparse_capped_full(&mut self.full_fallback, frame, prefix_hash, (cstate, cbytes), Self::MAX_FULL);
         self.push_sim_snapshot(frame, prefix_hash, sim_snap);
     }
 
@@ -1475,15 +1568,44 @@ impl RecordFrameHistory {
             }
             self.dense.push_back((frame, prefix_hash, Rc::clone(&snap)));
         }
-        if frame % Self::MEDIUM_INTERVAL == 0 {
-            self.medium.retain(|(f, _, _)| *f != frame);
-            while self.medium.len() >= Self::MAX_MEDIUM {
-                self.medium.pop_front();
+        if frame == 0 || frame % self.greenzone_interval == 0 {
+            if let Ok(idx) = self.greenzone.binary_search_by_key(&frame, |s| s.frame) {
+                if self.greenzone[idx].prefix_hash == prefix_hash {
+                    return;
+                }
+                let removed = self.greenzone.remove(idx);
+                self.total_greenzone_bytes = self.total_greenzone_bytes.saturating_sub(removed.bytes);
+                self.total_greenzone_raw_bytes =
+                    self.total_greenzone_raw_bytes.saturating_sub(removed.snap.raw_bytes());
             }
-            self.medium.push_back((frame, prefix_hash, Rc::clone(&snap)));
+            let compressed = Rc::new(snap.compress());
+            let bytes = compressed.compressed_bytes();
+            let raw_bytes = compressed.raw_bytes();
+            let pos = self.greenzone.partition_point(|s| s.frame < frame);
+            self.greenzone.insert(
+                pos,
+                GreenzoneSlot { frame, prefix_hash, snap: compressed, bytes },
+            );
+            self.total_greenzone_bytes += bytes;
+            self.total_greenzone_raw_bytes += raw_bytes;
+            self.enforce_greenzone_budget();
         }
-        if frame == 0 || (frame % Self::SPARSE_INTERVAL == 0 && !self.sparse.iter().any(|(f, _, _)| *f == frame)) {
-            push_sparse_capped(&mut self.sparse, frame, prefix_hash, snap, Self::MAX_SPARSE);
+    }
+
+    fn enforce_greenzone_budget(&mut self) {
+        while self.total_greenzone_bytes > self.max_greenzone_bytes && self.greenzone.len() > 2 {
+            let mut best_idx = 1usize;
+            let mut best_gap = usize::MAX;
+            for i in 1..(self.greenzone.len() - 1) {
+                let gap = self.greenzone[i + 1].frame.saturating_sub(self.greenzone[i - 1].frame);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best_idx = i;
+                }
+            }
+            let removed = self.greenzone.remove(best_idx);
+            self.total_greenzone_bytes = self.total_greenzone_bytes.saturating_sub(removed.bytes);
+            self.total_greenzone_raw_bytes = self.total_greenzone_raw_bytes.saturating_sub(removed.snap.raw_bytes());
         }
     }
 
@@ -1502,53 +1624,88 @@ impl RecordFrameHistory {
     where
         F: FnOnce() -> SaveState,
     {
-        if frame == 0 || (frame % Self::MEDIUM_INTERVAL == 0 && !self.full_fallback.iter().any(|(f, _, _)| *f == frame))
+        if frame == 0
+            || (frame % Self::FULL_INTERVAL == 0 && !self.full_fallback.iter().any(|(f, _, _, _)| *f == frame))
         {
-            push_sparse_capped(&mut self.full_fallback, frame, prefix_hash, Rc::new(build_state()), Self::MAX_FULL);
+            let cstate = CompressedSaveState::compress(&build_state());
+            let cbytes = cstate.compressed_bytes();
+            push_sparse_capped_full(&mut self.full_fallback, frame, prefix_hash, (cstate, cbytes), Self::MAX_FULL);
         }
     }
 
     pub fn truncate_after(&mut self, frame: usize) {
         self.dense.retain(|(f, _, _)| *f <= frame);
-        self.medium.retain(|(f, _, _)| *f <= frame);
-        self.sparse.retain(|(f, _, _)| *f <= frame);
-        self.full_fallback.retain(|(f, _, _)| *f <= frame);
+        self.greenzone.retain(|s| s.frame <= frame);
+        self.total_greenzone_bytes = self.greenzone.iter().map(|s| s.bytes).sum();
+        self.total_greenzone_raw_bytes = self.greenzone.iter().map(|s| s.snap.raw_bytes()).sum();
+        self.full_fallback.retain(|(f, _, _, _)| *f <= frame);
     }
 
     pub fn best_sim_checkpoint_before(&self, target: usize, active_replay: &Replay) -> Option<(usize, Rc<SimSnapshot>)> {
-        let mut candidates: Vec<(usize, u64, &Rc<SimSnapshot>)> = self
+        let mut dense_cands: Vec<(usize, u64, &Rc<SimSnapshot>)> = self
             .dense
             .iter()
-            .chain(self.medium.iter())
-            .chain(self.sparse.iter())
             .filter(|(f, _, _)| *f <= target)
             .map(|(f, h, st)| (*f, *h, st))
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
-        candidates.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        for (f, h, st) in candidates {
-            if active_replay.prefix_hash(f) == h {
-                return Some((f, Rc::clone(st)));
-            }
+        dense_cands.sort_by(|a, b| b.0.cmp(&a.0));
+        let best_dense = dense_cands
+            .into_iter()
+            .find(|(f, h, _)| active_replay.prefix_hash(*f) == *h);
+
+        let best_gz = self
+            .greenzone
+            .iter()
+            .rev()
+            .find(|slot| slot.frame <= target && active_replay.prefix_hash(slot.frame) == slot.prefix_hash);
+
+        match (best_dense, best_gz) {
+            (Some((df, _, ds)), Some(gz)) if df >= gz.frame => Some((df, Rc::clone(ds))),
+            (Some((df, _, ds)), None) => Some((df, Rc::clone(ds))),
+            (_, Some(gz)) => Some((gz.frame, Rc::new(gz.snap.decompress()))),
+            (None, None) => None,
         }
-        None
     }
 
     pub fn best_full_checkpoint_before(&self, target: usize, active_replay: &Replay) -> Option<(usize, Rc<SaveState>)> {
-        let mut candidates: Vec<(usize, u64, &Rc<SaveState>)> = self
+        let mut candidates: Vec<(usize, u64, &CompressedSaveState)> = self
             .full_fallback
             .iter()
-            .filter(|(f, _, _)| *f <= target)
-            .map(|(f, h, st)| (*f, *h, st))
+            .filter(|(f, _, _, _)| *f <= target)
+            .map(|(f, h, st, _)| (*f, *h, st))
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (f, h, st) in candidates {
             if active_replay.prefix_hash(f) == h {
-                return Some((f, Rc::clone(st)));
+                return Some((f, Rc::new(st.decompress())));
             }
         }
         None
     }
+}
+
+fn push_sparse_capped_full(
+    sparse: &mut Vec<(usize, u64, CompressedSaveState, usize)>,
+    frame: usize,
+    hash: u64,
+    state: (CompressedSaveState, usize),
+    max_sparse: usize,
+) {
+    sparse.retain(|(f, _, _, _)| *f != frame);
+    if sparse.len() >= max_sparse {
+        let keep_from = sparse.len() / 2;
+        let mut idx = 0usize;
+        sparse.retain(|_| {
+            let keep = idx == 0 || idx >= keep_from || idx % 2 == 0;
+            idx += 1;
+            keep
+        });
+        while sparse.len() >= max_sparse && sparse.len() > 1 {
+            sparse.remove(1);
+        }
+    }
+    sparse.push((frame, hash, state.0, state.1));
+    sparse.sort_by_key(|(f, _, _, _)| *f);
 }
 
 #[cfg(test)]
@@ -1592,6 +1749,8 @@ mod tests {
         cfg.player_mask_override = Some(-2);
         cfg.game_key_map[GameKeySlot::Left as usize] = imgui::Key::A;
         cfg.game_key_map[GameKeySlot::Jump as usize] = imgui::Key::K;
+        cfg.greenzone_max_mb = 512;
+        cfg.greenzone_interval = 45;
         cfg.save();
 
         let loaded = RecordSettings::load_or_default(&dir);
@@ -1624,6 +1783,8 @@ mod tests {
         assert_eq!(loaded.player_mask_override, Some(-2));
         assert_eq!(loaded.game_key_map[GameKeySlot::Left as usize], imgui::Key::A);
         assert_eq!(loaded.game_key_map[GameKeySlot::Jump as usize], imgui::Key::K);
+        assert_eq!(loaded.greenzone_max_mb, 512);
+        assert_eq!(loaded.greenzone_interval, 45);
 
         let vf = loaded.to_visual_filter();
         assert_eq!(
@@ -1644,8 +1805,8 @@ mod tests {
     fn record_frame_history_caps_sparse_and_recent_memory() {
         let mut sparse = Vec::new();
         for i in 0..80 {
-            push_sparse_capped(&mut sparse, i * 120, i as u64, i, RecordFrameHistory::MAX_SPARSE);
-            assert!(sparse.len() <= RecordFrameHistory::MAX_SPARSE);
+            push_sparse_capped(&mut sparse, i * 120, i as u64, i, 48);
+            assert!(sparse.len() <= 48);
         }
         assert_eq!(sparse[0].0, 0);
         assert!(sparse.iter().any(|(f, _, _)| *f == 79 * 120));
@@ -1657,7 +1818,7 @@ mod tests {
         assert!(history.will_record_sim_checkpoint(0));
         assert!(history.will_record_sim_checkpoint(2));
         assert!(!history.will_record_sim_checkpoint(1));
-        assert!(history.will_record_sim_checkpoint(16));
+        assert!(history.will_record_sim_checkpoint(60));
         assert!(history.will_record_sim_checkpoint(120));
 
         let mut sparse = Vec::new();
@@ -1666,5 +1827,21 @@ mod tests {
         }
         sparse.retain(|(f, _, _)| *f <= 32);
         assert_eq!(sparse.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(), vec![0, 16, 32]);
+    }
+
+    #[test]
+    fn greenzone_budget_thinning_and_truncation() {
+        let mut cfg = RecordSettings::default_with_path(std::env::temp_dir().join("gz_test.ini"));
+        cfg.greenzone_max_mb = 64;
+        cfg.greenzone_interval = 75;
+        let mut h = RecordFrameHistory::new();
+        h.apply_settings(cfg.greenzone_max_mb, cfg.greenzone_interval);
+        let st = h.stats();
+        assert_eq!(st.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(st.interval, 75);
+        assert!(!h.will_record_sim_checkpoint(51));
+        assert!(h.will_record_sim_checkpoint(75));
+        h.truncate_after(20);
+        assert_eq!(h.stats().greenzone_count, 0);
     }
 }

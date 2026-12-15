@@ -2,7 +2,8 @@ use crate::{
     client_settings::tr,
     game::recording::{
         console::ConsoleWindow, input_edit::InputEditWindow, keybinds::KeybindWindow, macro_window::MacroWindow,
-        replay_player::WorkspaceTab, replay_settings::ReplaySettingsWindow, window::Openable, UIState,
+        replay_player::WorkspaceTab, replay_settings::ReplaySettingsWindow, watch_window::WatchWindow,
+        window::Openable, UIState,
     },
 };
 use imgui::StyleColor;
@@ -111,6 +112,7 @@ impl UIState<'_> {
                             single KeybindWindow,
                             single InputEditWindow,
                             single ReplaySettingsWindow,
+                            single WatchWindow,
                             multi ConsoleWindow,
                         }
                         if frame.menu_item(tr(lang, "TAS Macros", "Макросы TAS")) {

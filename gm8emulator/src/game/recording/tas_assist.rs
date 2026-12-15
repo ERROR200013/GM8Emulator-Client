@@ -1888,17 +1888,13 @@ impl TasAssistState {
                                             tr(lang, "Use", "Взять"),
                                             res.increment
                                         )) {
-                                            pending_rng = Some(res.increment);
+                                            pending_rng = Some(res.resulting_seed);
                                         }
                                     }
                                     tbl.end();
                                 }
-                                if let Some(inc) = pending_rng {
-                                    *info.new_rand = if inc == 0 {
-                                        None
-                                    } else {
-                                        Some(FrameRng::Increment(inc))
-                                    };
+                                if let Some(target_seed) = pending_rng {
+                                    *info.new_rand = Some(FrameRng::Override(target_seed));
                                     self.invalidate_preview();
                                 }
                             }

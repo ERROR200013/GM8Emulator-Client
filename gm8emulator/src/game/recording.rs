@@ -16,6 +16,7 @@ mod savestate_window;
 mod set_mouse_dialog;
 pub mod shortcut_finder;
 pub mod tas_assist;
+pub mod watch_window;
 mod window;
 pub mod window_trick;
 
@@ -272,6 +273,7 @@ struct UIState<'g> {
     tas_assist: tas_assist::TasAssistState,
     shortcut_finder: shortcut_finder::ShortcutFinderState,
     savestate_meta: savestate_window::SaveStateMetaStore,
+    watch_store: watch_window::WatchStore,
     frame_stepper_req: FrameStepperRequest,
     stepped_this_frame: bool,
     replay_edit_rev: u64,
@@ -913,6 +915,7 @@ impl Game {
         let mut savestate;
         let mut renderer_state;
 
+        let mut pause_loaded_backup = false;
         macro_rules! load_backup_recording {
             () => {
                 let mut backup_path = project_path.clone();
@@ -926,6 +929,11 @@ impl Game {
                                 self.clock = GameClock::SpoofedNanos(backup_replay.start_time);
                                 replay.start_seed = backup_replay.start_seed;
                                 replay.start_time = backup_replay.start_time;
+                                replay.startup_events = backup_replay.startup_events.clone();
+                                #[allow(unused_assignments)]
+                                {
+                                    pause_loaded_backup = true;
+                                }
                             }
 
                             if backup_replay.contains_part(&replay) {
@@ -959,6 +967,10 @@ impl Game {
             renderer_state = ui_renderer_state.clone();
             savestate = pre_init_state.clone();
         } else if !save_paths[config.quicksave_slot].exists() || (pause && start_save_path.is_none()) {
+            if pause_loaded_backup {
+                self.stored_events.extend(replay.startup_events.iter().cloned());
+                self.replay_consume_events = true;
+            }
             if let Err(e) = match self.init() {
                 Ok(()) => match self.scene_change {
                     Some(SceneChange::Room(id)) => self.load_room(id),
@@ -982,8 +994,11 @@ impl Game {
                 startup_successful = false;
                 err_string = Some(format!("(Fatal) Game crashed during startup: {}", e));
             }
-            for ev in self.stored_events.iter() {
-                replay.startup_events.push(ev.clone());
+            self.replay_consume_events = false;
+            if !pause_loaded_backup {
+                for ev in self.stored_events.iter() {
+                    replay.startup_events.push(ev.clone());
+                }
             }
             self.stored_events.clear();
 
@@ -1049,6 +1064,8 @@ impl Game {
                                     replay = rep
                                 },
                             }
+                        } else {
+                            replay = rep;
                         }
                     } else {
                         replay = rep;
@@ -1113,10 +1130,12 @@ impl Game {
         let record_settings = RecordSettings::load_or_default(exe_dir);
         let record_settings_window = RecordSettingsWindow::new();
         let mut record_history = RecordFrameHistory::new();
+        record_history.apply_settings(record_settings.greenzone_max_mb, record_settings.greenzone_interval);
         let mut object_classifier = ObjectClassifier::new();
         let mesh_cache = ColliderMeshCache::new();
         let mut savestate_meta =
             savestate_window::SaveStateMetaStore::load_or_default(&project_path, 16, persist_record_project);
+        let watch_store = watch_window::WatchStore::load_or_default(&project_path, persist_record_project);
         self.render_filter = if initial_tab == WorkspaceTab::Record {
             record_settings.to_visual_filter()
         } else {
@@ -1365,6 +1384,7 @@ impl Game {
             tas_assist: tas_assist::TasAssistState::new(),
             shortcut_finder: shortcut_finder::ShortcutFinderState::new(),
             savestate_meta,
+            watch_store,
             frame_stepper_req: FrameStepperRequest::None,
             stepped_this_frame: false,
             replay_edit_rev: 1,
@@ -1564,8 +1584,15 @@ impl UIState<'_> {
             };
             let busy = is_busy_now(&self);
 
-            let (pause_render, min_sleep) =
-                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy, 66);
+            let replay_unlimited_active = self.active_tab == WorkspaceTab::Replay
+                && self.replay_settings.unlimited_fps
+                && self.replay_player.playing
+                && self.replay_player.has_loaded_replay;
+            let (pause_render, min_sleep) = if replay_unlimited_active {
+                (false, Duration::ZERO)
+            } else {
+                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy, 66)
+            };
             if pause_render {
                 crate::gml::datetime::sleep_relaxed(min_sleep);
                 context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
@@ -1602,8 +1629,15 @@ impl UIState<'_> {
             self.render_ui_frame(context);
 
             let busy_after = is_busy_now(&self);
-            let (_, target_dur) =
-                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy_after, 66);
+            let replay_unlimited_after = self.active_tab == WorkspaceTab::Replay
+                && self.replay_settings.unlimited_fps
+                && self.replay_player.playing
+                && self.replay_player.has_loaded_replay;
+            let (_, target_dur) = if replay_unlimited_after {
+                (false, Duration::ZERO)
+            } else {
+                self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy_after, 66)
+            };
             let elapsed = time_start.elapsed();
             if elapsed < target_dur {
                 crate::gml::datetime::sleep_relaxed(target_dur - elapsed);
@@ -1716,8 +1750,7 @@ impl UIState<'_> {
                 self.game.audio.set_output_enabled(false);
                 self.game.render_filter = self.record_settings.to_visual_filter();
                 self.replay_resume_vfs = Some(self.game.vfs_files.clone());
-                self.game.virtual_fs = false;
-                self.game.vfs_files = Shared::new(HashMap::new());
+                self.game.virtual_fs = true;
                 if self.replay_player.has_loaded_replay {
                     let mut rep = self.replay_player.active_replay.clone();
                     rep.truncate_frames(self.replay_player.current_frame);
@@ -1859,9 +1892,7 @@ impl UIState<'_> {
         self.window_trick.hold_start = None;
         self.game.render_filter = self.record_settings.to_visual_filter();
 
-        self.game.flush_vfs_to_disk();
-        self.game.virtual_fs = false;
-        self.game.vfs_files = Shared::new(HashMap::new());
+        self.game.virtual_fs = true;
         self.replay_resume_vfs = None;
 
         self.persist_record_project = true;
@@ -2026,13 +2057,15 @@ impl UIState<'_> {
         #[cfg(not(target_os = "windows"))]
         let replay_arg = resolved_replay;
 
-        if let Err(e) = std::process::Command::new(cur_exe)
-            .arg(&self.game.game_exe_path)
+        let mut cmd = std::process::Command::new(cur_exe);
+        cmd.arg(&self.game.game_exe_path)
             .arg("-f")
             .arg(&replay_arg)
-            .arg("--ingame-replay")
-            .spawn()
-        {
+            .arg("--ingame-replay");
+        if self.replay_settings.unlimited_fps {
+            cmd.arg("-l");
+        }
+        if let Err(e) = cmd.spawn() {
             set_err(self, format!("Failed to launch in-game replay window: {}", e));
         }
     }
@@ -2180,15 +2213,16 @@ impl UIState<'_> {
         #[cfg(not(target_os = "windows"))]
         let replay_arg = resolved_replay;
 
-        match std::process::Command::new(&cur_exe)
-            .arg(&self.game.game_exe_path)
+        let mut cmd = std::process::Command::new(&cur_exe);
+        cmd.arg(&self.game.game_exe_path)
             .arg("-f")
             .arg(&replay_arg)
             .arg("-V")
-            .arg(&chosen_video)
-            .arg("-l")
-            .spawn()
-        {
+            .arg(&chosen_video);
+        if self.replay_settings.unlimited_fps {
+            cmd.arg("-l");
+        }
+        match cmd.spawn() {
             Ok(_) => {
                 self.replay_player.last_backup_notice = Some(format!(
                     "{}: {}",
@@ -2205,6 +2239,18 @@ impl UIState<'_> {
                     self.err_string = Some(msg);
                 }
             },
+        }
+    }
+
+    fn sync_ui_vsync(&mut self, force: bool) {
+        let desired_ui_vsync = if self.active_tab == WorkspaceTab::Replay && self.replay_settings.unlimited_fps {
+            false
+        } else {
+            self.client_settings.effective_vsync()
+        };
+        if force || self.ui_renderer_state.vsync != desired_ui_vsync {
+            self.ui_renderer_state.vsync = desired_ui_vsync;
+            self.game.renderer.set_vsync(desired_ui_vsync);
         }
     }
 
@@ -2469,14 +2515,11 @@ impl UIState<'_> {
         if cs_events.discord_changed {
             self.rpc_dirty = true;
         }
-        if cs_events.fps_changed {
-            self.ui_renderer_state.vsync = self.client_settings.effective_vsync();
-            self.game.renderer.set_vsync(self.ui_renderer_state.vsync);
-        }
+        self.sync_ui_vsync(cs_events.fps_changed);
 
         if self.active_tab == WorkspaceTab::Replay {
             let proj_rep = if self.replay.frame_count() > 0 { Some(&self.replay) } else { None };
-            match self.replay_player.tick_and_show(
+            let action = self.replay_player.tick_and_show(
                 frame,
                 self.game,
                 &mut self.game_renderer_state,
@@ -2491,7 +2534,9 @@ impl UIState<'_> {
                 &mut self.object_classifier,
                 &mut self.mesh_cache,
                 &mut self.client_settings,
-            ) {
+            );
+            self.sync_ui_vsync(false);
+            match action {
                 ReplayUiAction::RequestContinueTas => {
                     self.confirm_continue_tas_open = true;
                 },
@@ -2608,6 +2653,7 @@ impl UIState<'_> {
                         tas_assist: &mut self.tas_assist,
                         shortcut_finder: &mut self.shortcut_finder,
                         savestate_meta: &mut self.savestate_meta,
+                        watch_store: &mut self.watch_store,
                         frame_stepper_req: &mut self.frame_stepper_req,
                         stepped_this_frame: &mut self.stepped_this_frame,
                         replay_edit_rev: &mut self.replay_edit_rev,
@@ -3596,7 +3642,7 @@ impl UIState<'_> {
 
             if self.game.room.show_colour
                 && self.game.auto_draw
-                && (near_end || next_f % 120 == 0)
+                && (near_end || next_f % self.record_history.greenzone_interval() == 0)
                 && self.record_history.will_record_sim_checkpoint(next_f)
             {
                 let p_hash = self.replay.prefix_hash(next_f);

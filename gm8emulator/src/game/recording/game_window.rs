@@ -211,6 +211,17 @@ impl GameWindow {
                     info.client_settings.language,
                 );
 
+                crate::game::recording::watch_window::draw_hud_overlay(
+                    info.frame,
+                    info.game,
+                    [self.callback_data.x as f32, self.callback_data.y as f32],
+                    [w as f32, h as f32],
+                    info.watch_store,
+                    info.object_classifier,
+                    info.record_settings,
+                    info.config.current_frame,
+                );
+
                 if *info.setting_mouse_pos && !info.config.set_mouse_using_textbox {
                     let Vec2(mouse_x, mouse_y) = info.frame.mouse_pos();
                     let position =
@@ -226,7 +237,10 @@ impl GameWindow {
                     }
                 }
 
-                if info.frame.is_window_hovered() && info.frame.is_mouse_clicked(imgui::MouseButton::Right) {
+                if info.frame.is_window_hovered()
+                    && info.shortcut_finder.pick_mode == crate::game::recording::shortcut_finder::ShortcutPickMode::None
+                    && info.frame.is_mouse_clicked(imgui::MouseButton::Right)
+                {
                     self.set_context_menu_instances(info);
                 }
             });

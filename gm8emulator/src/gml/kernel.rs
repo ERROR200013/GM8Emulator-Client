@@ -490,7 +490,8 @@ impl Game {
 
     pub fn set_synchronization(&mut self, args: &[Value]) -> gml::Result<Value> {
         let synchro = expect_args!(args, [bool])?;
-        self.renderer.set_vsync(synchro);
+        let effective = if !self.frame_limiter { false } else { synchro };
+        self.renderer.set_vsync(effective);
         Ok(Default::default())
     }
 
@@ -505,7 +506,7 @@ impl Game {
         self.draw()?;
         let (width, height) = self.window_inner_size;
         if self.play_type != PlayType::Record {
-            self.renderer.present(width, height, self.scaling);
+            self.present_or_flush_for_capture(width, height, self.scaling);
         }
         Ok(Default::default())
     }
@@ -514,7 +515,7 @@ impl Game {
         expect_args!(args, [])?;
         let (width, height) = self.window_inner_size;
         if self.play_type != PlayType::Record {
-            self.renderer.present(width, height, self.scaling);
+            self.present_or_flush_for_capture(width, height, self.scaling);
         }
         Ok(Default::default())
     }
@@ -5869,7 +5870,11 @@ impl Game {
                         self.process_window_events();
                     },
                     PlayType::Record => (),
-                    PlayType::Replay => datetime::sleep(duration),
+                    PlayType::Replay => {
+                        if self.frame_limiter {
+                            datetime::sleep(duration);
+                        }
+                    },
                 }
 
                 if let GameClock::SpoofedNanos(t) = &mut self.clock {
@@ -6098,6 +6103,7 @@ impl Game {
         if self.use_vfs() {
             let path = file::to_path(&filename);
             let key = file::speculative_key(path.as_ref());
+            self.vfs_write_file(key.clone(), Vec::new());
             return match self
                 .text_files
                 .add_from(|| Ok(file::TextHandle::open_scratch_bytes(Vec::new(), Some(key.clone()), false, true)))
@@ -6274,6 +6280,7 @@ impl Game {
         if self.use_vfs() {
             let path = file::to_path(&filename);
             let key = file::speculative_key(path.as_ref());
+            self.vfs_write_file(key.clone(), Vec::new());
             self.open_file.replace(file::TextHandle::open_scratch_bytes(Vec::new(), Some(key), false, true));
             return Ok(Default::default());
         }

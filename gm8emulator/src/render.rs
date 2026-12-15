@@ -362,6 +362,8 @@ pub trait RendererTrait {
     fn set_texture_repeat(&mut self, repeat: bool);
 
     fn get_pixels(&self, x: i32, y: i32, w: i32, h: i32) -> Box<[u8]>;
+    fn capture_pixels_async(&mut self, w: i32, h: i32, dst: &mut Vec<u8>) -> bool;
+    fn flush_capture_pixels(&mut self, dst: &mut Vec<u8>) -> bool;
     fn stored_pixels(&self) -> Box<[u8]>;
     fn stored_zbuffer(&self) -> Box<[f32]>;
     fn set_stored(&mut self, rgba: Box<[u8]>, zbuf: Box<[f32]>, fb_w: u32, fb_h: u32);
@@ -947,6 +949,14 @@ impl Renderer {
 
     pub fn get_pixels(&self, x: i32, y: i32, w: i32, h: i32) -> Box<[u8]> {
         self.0.get_pixels(x, y, w, h)
+    }
+
+    pub fn capture_pixels_async(&mut self, w: i32, h: i32, dst: &mut Vec<u8>) -> bool {
+        self.0.capture_pixels_async(w, h, dst)
+    }
+
+    pub fn flush_capture_pixels(&mut self, dst: &mut Vec<u8>) -> bool {
+        self.0.flush_capture_pixels(dst)
     }
 
     pub fn stored_pixels(&self) -> Box<[u8]> {

@@ -1174,7 +1174,46 @@ fn is_ignored_name(name: &str) -> bool {
     IGNORED.iter().any(|kw| lower.contains(kw))
 }
 
+pub fn is_jump_refresher_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("killer")
+        || lower.contains("spike")
+        || lower.contains("boss")
+        || lower.contains("controller")
+        || lower.contains("spawner")
+    {
+        return false;
+    }
+    lower.contains("jumpreset")
+        || lower.contains("jump_reset")
+        || lower.contains("djumpreset")
+        || lower.contains("djump_reset")
+        || lower.contains("jumprefresh")
+        || lower.contains("jump_refresh")
+        || lower.contains("djumprefresh")
+        || lower.contains("djump_refresh")
+        || lower.contains("refresher")
+        || lower.contains("jumporb")
+        || lower.contains("jump_orb")
+        || lower.contains("djumporb")
+        || lower.contains("djump_orb")
+        || lower.contains("refreshorb")
+        || lower.contains("refresh_orb")
+        || lower.contains("doublejump")
+        || lower.contains("double_jump")
+        || (lower.contains("djump")
+            && (lower.contains("reset")
+                || lower.contains("refresh")
+                || lower.contains("orb")
+                || lower.contains("add")
+                || lower.contains("gain")))
+        || (lower.contains("jump") && lower.contains("crystal"))
+}
+
 pub fn is_hazard_name(name: &str) -> bool {
+    if is_jump_refresher_name(name) {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     if lower.contains("bulletblock")
         || lower.contains("bullet_block")
@@ -1208,6 +1247,9 @@ fn is_player_projectile_name(name: &str) -> bool {
 }
 
 fn is_benign_collider_name(name: &str) -> bool {
+    if is_jump_refresher_name(name) {
+        return true;
+    }
     const BENIGN: &[&str] = &[
         "save", "warp", "portal", "door", "sign", "npc", "item", "coin", "pickup", "refresher", "water", "gravity",
         "vine", "ladder", "platform", "trigger", "checkpoint", "goal", "clear", "switch", "button", "block", "wall",
@@ -1218,6 +1260,9 @@ fn is_benign_collider_name(name: &str) -> bool {
 }
 
 pub fn is_trigger_name(name: &str) -> bool {
+    if is_jump_refresher_name(name) {
+        return true;
+    }
     const TRIGGERS: &[&str] = &[
         "trigger",
         "trg",
@@ -1333,6 +1378,38 @@ impl RoomViewport {
         let fb_x = (self.port_x + norm_x * self.port_w) as f32;
         let fb_y = (self.port_y + norm_y * self.port_h) as f32;
         [game_origin[0] + fb_x * scale_x, game_origin[1] + fb_y * scale_y]
+    }
+
+    pub fn screen_to_room(
+        &self,
+        sx: f32,
+        sy: f32,
+        game_origin: [f32; 2],
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Option<(f64, f64)> {
+        let (min, max) = self.clip_rect(game_origin, scale_x, scale_y);
+        if sx < min[0] || sx > max[0] || sy < min[1] || sy > max[1] {
+            return None;
+        }
+        let fb_x = f64::from(sx - game_origin[0]) / f64::from(scale_x).max(1e-6);
+        let fb_y = f64::from(sy - game_origin[1]) / f64::from(scale_y).max(1e-6);
+        let norm_x = (fb_x - self.port_x) / self.port_w.max(1.0);
+        let norm_y = (fb_y - self.port_y) / self.port_h.max(1.0);
+        let ux = self.src_x + norm_x * self.src_w.max(1.0);
+        let uy = self.src_y + norm_y * self.src_h.max(1.0);
+        if self.angle_deg == 0.0 {
+            Some((ux, uy))
+        } else {
+            let cx = self.src_x + self.src_w * 0.5;
+            let cy = self.src_y + self.src_h * 0.5;
+            let rad = self.angle_deg.to_radians();
+            let s = rad.sin();
+            let c = rad.cos();
+            let dux = ux - cx;
+            let duy = uy - cy;
+            Some((cx + dux * c - duy * s, cy + dux * s + duy * c))
+        }
     }
 
     pub fn clip_rect(&self, game_origin: [f32; 2], scale_x: f32, scale_y: f32) -> ([f32; 2], [f32; 2]) {
@@ -2996,16 +3073,19 @@ fn draw_fps_hud(
     settings: &ReplaySettings,
     hud: &OverlayHudInfo<'_>,
 ) {
-    let text = if hud.total_frames > 0 {
-        format!(
+    let text = match (settings.unlimited_fps, hud.total_frames > 0) {
+        (true, true) => {
+            format!("FPS: {:.1} (Unlimited) | Frame: {}/{}", hud.measured_fps, hud.current_frame, hud.total_frames)
+        },
+        (true, false) => format!("FPS: {:.1} (Unlimited) | Frame: {}", hud.measured_fps, hud.current_frame),
+        (false, true) => format!(
             "FPS: {:.1} (Target: {:.0}, {:.2}x) | Frame: {}/{}",
             hud.measured_fps, hud.target_fps, settings.playback_speed, hud.current_frame, hud.total_frames
-        )
-    } else {
-        format!(
+        ),
+        (false, false) => format!(
             "FPS: {:.1} (Target: {:.0}, {:.2}x) | Frame: {}",
             hud.measured_fps, hud.target_fps, settings.playback_speed, hud.current_frame
-        )
+        ),
     };
     let pos = [game_origin[0] + 8.0, game_origin[1] + 8.0];
     let bg_max = [
@@ -3125,6 +3205,31 @@ mod tests {
         let screen = vp.room_to_screen(f64::from(rx), f64::from(ry), [0.0, 0.0], 1.0, 1.0);
         assert!((screen[0] - 420.0).abs() <= 1.5, "got {}", screen[0]);
         assert!((screen[1] - 310.0).abs() <= 1.5, "got {}", screen[1]);
+    }
+
+    #[test]
+    fn room_viewport_screen_to_room_roundtrips_with_rotation() {
+        for angle in [0.0, 30.0] {
+            let vp = RoomViewport {
+                src_x: 100.0,
+                src_y: 50.0,
+                src_w: 400.0,
+                src_h: 300.0,
+                angle_deg: angle,
+                port_x: 20.0,
+                port_y: 10.0,
+                port_w: 800.0,
+                port_h: 600.0,
+            };
+            let origin = [40.0, 25.0];
+            let (sx_scale, sy_scale) = (1.25, 1.5);
+            let orig_r = (265.5, 192.25);
+            let scr = vp.room_to_screen(orig_r.0, orig_r.1, origin, sx_scale, sy_scale);
+            let back = vp.screen_to_room(scr[0], scr[1], origin, sx_scale, sy_scale).unwrap();
+            assert!((back.0 - orig_r.0).abs() < 1e-3, "angle={} x={}", angle, back.0);
+            assert!((back.1 - orig_r.1).abs() < 1e-3, "angle={} y={}", angle, back.1);
+            assert!(vp.screen_to_room(origin[0] - 5.0, scr[1], origin, sx_scale, sy_scale).is_none());
+        }
     }
 
     #[test]

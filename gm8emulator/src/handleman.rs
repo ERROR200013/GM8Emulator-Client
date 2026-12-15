@@ -56,6 +56,34 @@ impl<T> HandleList<T> {
     pub fn put(&mut self, handle: T) -> i32 {
         self.add(handle).unwrap()
     }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn occupied_ids(&self) -> Vec<i32> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().and(i32::try_from(idx).ok()))
+            .collect()
+    }
+
+    pub fn retain_ids_with<F: FnMut(i32, T)>(&mut self, keep_ids: &[i32], mut on_drop: F) {
+        for (idx, slot) in self.0.iter_mut().enumerate() {
+            let Ok(id) = i32::try_from(idx) else {
+                continue
+            };
+            if slot.is_some() && !keep_ids.contains(&id) {
+                if let Some(val) = slot.take() {
+                    on_drop(id, val);
+                }
+            }
+        }
+        while self.0.last().is_some_and(|s| s.is_none()) {
+            self.0.pop();
+        }
+    }
 }
 
 impl<T, const LEN: usize> HandleArray<T, LEN> {
@@ -151,5 +179,35 @@ mod private {
         {
             Err(Error::OutOfSlots)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_list_retain_ids_with_drops_extra_slots_and_preserves_baseline() {
+        let mut list = HandleList::new();
+        let id0 = list.put("keep0");
+        let id1 = list.put("temp1");
+        let id2 = list.put("keep2");
+        let _ = list.remove(id1);
+        let baseline = list.occupied_ids();
+        assert_eq!(baseline, vec![id0, id2]);
+
+        let id_extra1 = list.put("spec1");
+        let id_extra2 = list.put("spec2");
+        assert!(list.get(id_extra1).is_some());
+        assert!(list.get(id_extra2).is_some());
+
+        let mut dropped = Vec::new();
+        list.retain_ids_with(&baseline, |id, val| dropped.push((id, val)));
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(list.get(id0), Some(&"keep0"));
+        assert_eq!(list.get(id2), Some(&"keep2"));
+        assert_eq!(list.get(id_extra1), None);
+        assert_eq!(list.get(id_extra2), None);
+        assert_eq!(list.len(), (id2 as usize) + 1);
     }
 }

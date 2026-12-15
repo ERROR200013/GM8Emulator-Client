@@ -1028,11 +1028,18 @@ pub fn run_launcher(
                             if ui.checkbox(
                                 format!(
                                     "{}##chk_vid_unlock_fps",
-                                    tr(lang, "Unlock FPS during export", "Ускорить FPS при записи")
+                                    tr(lang, "Unlimited FPS (Uncapped)", "Unlimited FPS (Без лимита)")
                                 ),
                                 &mut cfg.video_unlock_fps,
                             ) {
                                 cfg.save();
+                            }
+                            if ui.is_item_hovered() {
+                                ui.tooltip_text(tr(
+                                    lang,
+                                    "Removes all FPS limits during Replay video recording and bypasses VSync completely (swap interval 0, no frame sleep).",
+                                    "Полностью снимает ограничения FPS при записи видео реплея и не привязан к VSync (отключает swap interval и задержку кадра).",
+                                ));
                             }
 
                             let avail_v = ui.content_region_avail()[0];

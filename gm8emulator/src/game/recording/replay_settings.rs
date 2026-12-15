@@ -83,6 +83,7 @@ pub struct ReplaySettings {
 
     // FPS & Playback speed
     pub show_fps_overlay: bool,
+    pub unlimited_fps: bool,
     pub use_custom_fps: bool,
     pub custom_fps: f32,
     pub playback_speed: f32,
@@ -120,6 +121,7 @@ impl ReplaySettings {
             bullet_prediction_all_moving: false,
             bullet_prediction_dots: true,
             show_fps_overlay: true,
+            unlimited_fps: false,
             use_custom_fps: false,
             custom_fps: 50.0,
             playback_speed: 1.0,
@@ -193,6 +195,9 @@ impl ReplaySettings {
             if let Some(sec) = ini.section(Some("fps")) {
                 if let Some(v) = sec.get("show_fps_overlay") {
                     settings.show_fps_overlay = parse_bool(v);
+                }
+                if let Some(v) = sec.get("unlimited_fps") {
+                    settings.unlimited_fps = parse_bool(v);
                 }
                 if let Some(v) = sec.get("use_custom_fps") {
                     settings.use_custom_fps = parse_bool(v);
@@ -284,6 +289,7 @@ impl ReplaySettings {
 
         ini.with_section(Some("fps"))
             .set("show_fps_overlay", b(self.show_fps_overlay))
+            .set("unlimited_fps", b(self.unlimited_fps))
             .set("use_custom_fps", b(self.use_custom_fps))
             .set("custom_fps", format!("{:.1}", self.custom_fps))
             .set("playback_speed", format!("{:.2}", self.playback_speed));
@@ -582,67 +588,93 @@ impl ReplaySettingsWindow {
                     );
                     changed |= frame.checkbox(
                         format!(
-                            "{}##chk_cust_fps",
-                            tr(lang, "Custom FPS (override room speed)", "Свой FPS (переопределить комнату)")
+                            "{}##chk_rep_unlim_fps",
+                            tr(lang, "Unlimited FPS (Uncapped)", "Unlimited FPS (Без лимита)")
                         ),
-                        &mut settings.use_custom_fps,
+                        &mut settings.unlimited_fps,
                     );
-                    if settings.use_custom_fps {
-                        changed |= frame
-                            .slider_config(format!("{}##sl_fps", tr(lang, "FPS", "FPS")), 1.0f32, 240.0f32)
-                            .display_format("%.0f fps")
-                            .build(&mut settings.custom_fps);
-                        for (idx, preset) in [30.0f32, 50.0, 60.0, 100.0, 120.0].iter().enumerate() {
-                            if idx > 0 {
-                                frame.same_line();
-                            }
-                            if frame.small_button(&format!("{}##fps_pre", *preset as i32)) {
-                                settings.custom_fps = *preset;
-                                changed = true;
-                            }
-                        }
-                    } else {
-                        frame.text_disabled(&format!(
-                            "{}: {} fps",
-                            tr(lang, "Room Speed", "Скорость комнаты"),
-                            game.room.speed
+                    if frame.is_item_hovered() {
+                        frame.tooltip_text(tr(
+                            lang,
+                            "Removes all FPS limits for Replay playback & video recording and bypasses VSync completely (swap interval 0, no frame sleep).",
+                            "Полностью снимает ограничения FPS для воспроизведения и записи видео реплея и не привязан к VSync (отключает swap interval и задержку кадра).",
                         ));
                     }
 
-                    changed |= frame
-                        .slider_config(
-                            format!("{}##sl_spd", tr(lang, "Playback Speed", "Скорость воспроизведения")),
-                            0.05f32,
-                            4.0f32,
-                        )
-                        .display_format("%.2fx")
-                        .build(&mut settings.playback_speed);
-
-                    for (idx, speed) in [0.1f32, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0].iter().enumerate() {
-                        if idx > 0 {
-                            frame.same_line();
-                        }
-                        let active = (settings.playback_speed - *speed).abs() < 0.01;
-                        let tok = if active {
-                            Some(frame.push_style_color(StyleColor::Button, [0.22, 0.52, 0.78, 1.0]))
+                    {
+                        let _disabled = frame.begin_disabled(settings.unlimited_fps);
+                        changed |= frame.checkbox(
+                            format!(
+                                "{}##chk_cust_fps",
+                                tr(lang, "Custom FPS (override room speed)", "Свой FPS (переопределить комнату)")
+                            ),
+                            &mut settings.use_custom_fps,
+                        );
+                        if settings.use_custom_fps {
+                            changed |= frame
+                                .slider_config(format!("{}##sl_fps", tr(lang, "FPS", "FPS")), 1.0f32, 240.0f32)
+                                .display_format("%.0f fps")
+                                .build(&mut settings.custom_fps);
+                            for (idx, preset) in [30.0f32, 50.0, 60.0, 100.0, 120.0].iter().enumerate() {
+                                if idx > 0 {
+                                    frame.same_line();
+                                }
+                                if frame.small_button(&format!("{}##fps_pre", *preset as i32)) {
+                                    settings.custom_fps = *preset;
+                                    changed = true;
+                                }
+                            }
                         } else {
-                            None
-                        };
-                        if frame.small_button(&format!("{}x##spd", speed)) {
-                            settings.playback_speed = *speed;
-                            changed = true;
+                            frame.text_disabled(&format!(
+                                "{}: {} fps",
+                                tr(lang, "Room Speed", "Скорость комнаты"),
+                                game.room.speed
+                            ));
                         }
-                        if let Some(t) = tok {
-                            t.end();
+
+                        changed |= frame
+                            .slider_config(
+                                format!("{}##sl_spd", tr(lang, "Playback Speed", "Скорость воспроизведения")),
+                                0.05f32,
+                                4.0f32,
+                            )
+                            .display_format("%.2fx")
+                            .build(&mut settings.playback_speed);
+
+                        for (idx, speed) in [0.1f32, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0].iter().enumerate() {
+                            if idx > 0 {
+                                frame.same_line();
+                            }
+                            let active = (settings.playback_speed - *speed).abs() < 0.01;
+                            let tok = if active {
+                                Some(frame.push_style_color(StyleColor::Button, [0.22, 0.52, 0.78, 1.0]))
+                            } else {
+                                None
+                            };
+                            if frame.small_button(&format!("{}x##spd", speed)) {
+                                settings.playback_speed = *speed;
+                                changed = true;
+                            }
+                            if let Some(t) = tok {
+                                t.end();
+                            }
                         }
                     }
 
-                    let eff = settings.effective_playback_fps(game.room.speed);
-                    frame.text(&format!(
-                        "{}: {:.1} fps",
-                        tr(lang, "Effective playback", "Итоговый FPS"),
-                        eff
-                    ));
+                    if settings.unlimited_fps {
+                        frame.text(tr(
+                            lang,
+                            "Effective playback: Unlimited (Uncapped)",
+                            "Итоговый FPS: Без лимита (Unlimited)",
+                        ));
+                    } else {
+                        let eff = settings.effective_playback_fps(game.room.speed);
+                        frame.text(&format!(
+                            "{}: {:.1} fps",
+                            tr(lang, "Effective playback", "Итоговый FPS"),
+                            eff
+                        ));
+                    }
                     frame.spacing();
                 }
 
@@ -933,6 +965,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut cfg = ReplaySettings::default_with_path(dir.join("replay_settings.ini"));
+        assert!(!cfg.unlimited_fps);
         cfg.show_trajectory = false;
         cfg.trajectory_show_path = false;
         cfg.trajectory_show_gm_paths = true;
@@ -940,6 +973,7 @@ mod tests {
         cfg.bullet_prediction_frames = 35;
         cfg.bullet_prediction_all_moving = true;
         cfg.bullet_prediction_dots = false;
+        cfg.unlimited_fps = true;
         cfg.player_object_override = Some(3);
         cfg.player_mask_override = Some(42);
         cfg.save();
@@ -952,8 +986,15 @@ mod tests {
         assert_eq!(loaded.bullet_prediction_frames, 35);
         assert!(loaded.bullet_prediction_all_moving);
         assert!(!loaded.bullet_prediction_dots);
+        assert!(loaded.unlimited_fps);
         assert_eq!(loaded.player_object_override, Some(3));
         assert_eq!(loaded.player_mask_override, Some(42));
+
+        let mut cfg_off = loaded;
+        cfg_off.unlimited_fps = false;
+        cfg_off.save();
+        let reloaded = ReplaySettings::load_or_default(&dir);
+        assert!(!reloaded.unlimited_fps);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

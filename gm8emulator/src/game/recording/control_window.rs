@@ -26,6 +26,7 @@ pub struct ControlWindow {
     playing_tas: bool,
     playback_accum: f64,
     last_tick: std::time::Instant,
+    export_notice: Option<(String, std::time::Instant)>,
 }
 
 impl Window for ControlWindow {
@@ -348,19 +349,43 @@ impl Window for ControlWindow {
             if info.frame.button_with_size(&exp_lbl, [content_width, 20.0])
                 || info.keybind_pressed(Binding::ExportGmtas)
             {
-                let mut filepath = info.project_path.clone();
-                filepath.push("save.gmtas");
-                match info.replay.to_file(&filepath) {
-                    Ok(()) => (),
-                    Err(replay::WriteError::IOErr(err)) => {
-                        *info.err_string = Some(format!("Failed to write save.gmtas: {}", err))
-                    },
-                    Err(replay::WriteError::CompressErr(err)) => {
-                        *info.err_string = Some(format!("Failed to compress save.gmtas: {}", err))
-                    },
-                    Err(replay::WriteError::SerializeErr(err)) => {
-                        *info.err_string = Some(format!("Failed to serialize save.gmtas: {}", err))
-                    },
+                if info.replay.frame_count() == 0 {
+                    *info.err_string = Some(
+                        tr(lang, "No recorded TAS frames to export.", "Нет записанных кадров TAS для экспорта.")
+                            .to_owned(),
+                    );
+                } else {
+                    let mut filepath = info.project_path.clone();
+                    filepath.push("save.gmtas");
+                    match info.replay.to_file(&filepath) {
+                        Ok(()) => {
+                            self.export_notice = Some((
+                                format!(
+                                    "{} ({} {})",
+                                    tr(lang, "Exported save.gmtas", "Экспортирован save.gmtas"),
+                                    info.replay.frame_count(),
+                                    tr(lang, "frames", "кадров")
+                                ),
+                                std::time::Instant::now(),
+                            ));
+                        },
+                        Err(replay::WriteError::IOErr(err)) => {
+                            *info.err_string = Some(format!("Failed to write save.gmtas: {}", err))
+                        },
+                        Err(replay::WriteError::CompressErr(err)) => {
+                            *info.err_string = Some(format!("Failed to compress save.gmtas: {}", err))
+                        },
+                        Err(replay::WriteError::SerializeErr(err)) => {
+                            *info.err_string = Some(format!("Failed to serialize save.gmtas: {}", err))
+                        },
+                    }
+                }
+            }
+            if let Some((msg, at)) = &self.export_notice {
+                if at.elapsed() < std::time::Duration::from_secs(4) {
+                    info.frame.text_colored([0.35, 0.90, 0.50, 1.0], msg);
+                } else {
+                    self.export_notice = None;
                 }
             }
 
@@ -507,6 +532,8 @@ impl Window for ControlWindow {
         let current_increment = if let Some(FrameRng::Increment(amount)) = info.new_rand { *amount } else { 0 };
         *info.new_rand = if info.new_rand.is_some() && info.frame.menu_item(tr(lang, "Reset", "Сбросить")) {
             None
+        } else if info.frame.menu_item(tr(lang, "Lock current seed", "Зафиксировать текущий сид")) {
+            Some(FrameRng::Override(info.game.rand.seed()))
         } else if info.frame.menu_item(tr(lang, "+1 RNG call", "+1 сдвиг RNG")) {
             Some(FrameRng::Increment(current_increment + 1))
         } else if info.frame.menu_item(tr(lang, "+5 RNG calls", "+5 сдвигов RNG")) {
@@ -554,6 +581,7 @@ impl ControlWindow {
             playing_tas: false,
             playback_accum: 0.0,
             last_tick: std::time::Instant::now(),
+            export_notice: None,
         }
     }
 
@@ -578,10 +606,7 @@ impl ControlWindow {
                     format!("{}: +{} ({})", tr(lang, "Seed", "Сид"), self.seed_base.1, self.seed_base.2)
                 },
                 FrameRng::Override(new_seed) => {
-                    if new_seed == info.game.rand.seed() {
-                        *info.new_rand = None; // Unset new seed if the game's seed is already set to it
-                    }
-                    format!("{}: {}", tr(lang, "Seed", "Сид"), new_seed)
+                    format!("{} [LOCK]: {}", tr(lang, "Seed", "Сид"), new_seed)
                 },
             }
         } else {
@@ -640,9 +665,7 @@ impl ControlWindow {
                 new_frame.mouse_y = y;
             }
 
-            if let Some(rand) = &*info.new_rand {
-                new_frame.new_seed = Some(rand.clone());
-            }
+            new_frame.new_seed = resolve_frame_rng_for_record(info.new_rand.as_ref(), &info.game.rand);
 
             if let Some(delta_ms) = *info.new_time_delta_ms {
                 new_frame.new_time = super::window_trick::compute_window_trick_target_time(
@@ -839,5 +862,50 @@ impl ControlWindow {
         } else {
             None
         }
+    }
+}
+
+fn resolve_frame_rng_for_record(
+    new_rand: Option<&FrameRng>,
+    current_rand: &crate::gml::rand::Random,
+) -> Option<FrameRng> {
+    new_rand.and_then(|rand| match *rand {
+        FrameRng::Override(seed) => Some(FrameRng::Override(seed)),
+        FrameRng::Increment(amount) if amount > 0 => {
+            let mut rng = current_rand.clone();
+            for _ in 0..amount {
+                rng.cycle();
+            }
+            Some(FrameRng::Override(rng.seed()))
+        },
+        FrameRng::Increment(_) => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_frame_rng_for_record;
+    use crate::{game::replay::FrameRng, gml::rand::Random};
+
+    #[test]
+    fn resolve_frame_rng_for_record_pins_exact_seed() {
+        let mut rng = Random::new();
+        rng.set_seed(12345);
+        let cur_seed = rng.seed();
+
+        let mut expected = rng.clone();
+        for _ in 0..63 {
+            expected.cycle();
+        }
+        assert_eq!(
+            resolve_frame_rng_for_record(Some(&FrameRng::Increment(63)), &rng),
+            Some(FrameRng::Override(expected.seed()))
+        );
+        assert_eq!(
+            resolve_frame_rng_for_record(Some(&FrameRng::Override(cur_seed)), &rng),
+            Some(FrameRng::Override(cur_seed))
+        );
+        assert_eq!(resolve_frame_rng_for_record(Some(&FrameRng::Increment(0)), &rng), None);
+        assert_eq!(resolve_frame_rng_for_record(None, &rng), None);
     }
 }

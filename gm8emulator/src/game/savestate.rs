@@ -1,6 +1,9 @@
 use crate::{
     game::{
-        audio::{ext_audio::ExtAudioSnapshot, AudioState},
+        audio::{
+            ext_audio::{ExtAudioSavedState, ExtAudioSnapshot},
+            AudioState,
+        },
         draw, external, includedfile::IncludedFile, model::Model, particle,
         pathfinding::{MpGrid, PotentialStepSettings}, replay::Event as ReplayEvent, surface::Surface,
         transition::UserTransition, Assets, Game, GameClock, Replay, RoomState, Version, View,
@@ -24,9 +27,104 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
+
+const SAVESTATE_EXT_MAGIC: &[u8; 8] = b"OGMKEXT1";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SaveStateExt {
+    ext_audio: ExtAudioSavedState,
+    mpgrids: HandleList<MpGrid>,
+    vfs_files: HashMap<PathBuf, Option<Vec<u8>>>,
+    open_ini: Option<(String, gml::String)>,
+    swap_creation_events: bool,
+    window_caption: String,
+    window_border: bool,
+    window_cursor_gml: i32,
+    keyboard_lastchar: gml::String,
+    keyboard_string: gml::String,
+}
+
+impl SaveStateExt {
+    fn from_game(game: &Game) -> Self {
+        let open_ini = game.open_ini.as_ref().and_then(|(ini, path)| {
+            let mut buf = Vec::new();
+            ini.write_to(&mut buf).ok()?;
+            Some((String::from_utf8_lossy(&buf).into_owned(), path.clone()))
+        });
+        Self {
+            ext_audio: game.audio.ext_audio_snapshot().to_saved(),
+            mpgrids: game.mpgrids.clone(),
+            vfs_files: (*game.vfs_files).clone(),
+            open_ini,
+            swap_creation_events: game.swap_creation_events,
+            window_caption: game.window_caption.clone(),
+            window_border: game.window_border,
+            window_cursor_gml: game.window_cursor_gml,
+            keyboard_lastchar: game.keyboard_lastchar.clone(),
+            keyboard_string: game.keyboard_string.clone(),
+        }
+    }
+}
+
+fn rebase_vfs_files_with_dirs(
+    files: HashMap<PathBuf, Option<Vec<u8>>>,
+    old_prog_dir: &Path,
+    new_prog_dir: Option<&Path>,
+) -> HashMap<PathBuf, Option<Vec<u8>>> {
+    if files.is_empty() || old_prog_dir.as_os_str().is_empty() {
+        return files;
+    }
+    let old_key = gml::file::speculative_key(&old_prog_dir.to_string_lossy());
+    let Some(new_base) = new_prog_dir else {
+        return files;
+    };
+    let new_key = gml::file::speculative_key(&new_base.to_string_lossy());
+    if old_key.as_os_str().is_empty() || old_key == new_key {
+        return files;
+    }
+
+    let mut out = HashMap::with_capacity(files.len());
+    for (k, v) in files {
+        let k_norm = {
+            #[cfg(windows)]
+            {
+                PathBuf::from(k.to_string_lossy().to_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                k.clone()
+            }
+        };
+        if let Ok(rel) = k_norm.strip_prefix(&old_key) {
+            let joined = new_key.join(rel);
+            let final_key = {
+                #[cfg(windows)]
+                {
+                    PathBuf::from(joined.to_string_lossy().to_lowercase())
+                }
+                #[cfg(not(windows))]
+                {
+                    joined
+                }
+            };
+            out.insert(final_key, v);
+        } else {
+            out.insert(k, v);
+        }
+    }
+    out
+}
+
+fn rebase_vfs_files(
+    files: HashMap<PathBuf, Option<Vec<u8>>>,
+    old_prog_dir: &Path,
+) -> HashMap<PathBuf, Option<Vec<u8>>> {
+    let cwd = std::env::current_dir().ok();
+    rebase_vfs_files_with_dirs(files, old_prog_dir, cwd.as_deref())
+}
 
 /// Represents a savestate. Very similar to the Game struct, but without things which aren't serialized.
 #[derive(Clone, Serialize, Deserialize)]
@@ -123,6 +221,9 @@ pub struct SaveState {
     replay: Replay,
     screenshot: Box<[u8]>,
     zbuffer: Box<[f32]>,
+
+    #[serde(skip)]
+    ext: Option<SaveStateExt>,
 }
 
 impl SaveState {
@@ -208,6 +309,7 @@ impl SaveState {
             screenshot,
             zbuffer,
             clean_state,
+            ext: Some(SaveStateExt::from_game(game)),
         }
     }
 
@@ -292,11 +394,32 @@ impl SaveState {
         game.error_occurred = self.error_occurred;
         game.error_last = self.error_last;
         game.game_id = self.game_id;
+        let encoding = match self.gm_version {
+            Version::GameMaker8_0 => encoding_rs::SHIFT_JIS,
+            Version::GameMaker8_1 => encoding_rs::UTF_8,
+        };
+        let old_prog_dir_str = self.program_directory.decode(encoding).into_owned();
         game.program_directory = self.program_directory;
         game.included_files = Shared::new(self.included_files);
         game.gm_version = self.gm_version;
         game.clock = self.clock;
         game.audio.set_state(self.audio_state);
+        if let Some(ext) = self.ext {
+            game.audio.restore_ext_audio_snapshot(ext.ext_audio.into_snapshot());
+            game.mpgrids = ext.mpgrids;
+            game.vfs_files = Shared::new(rebase_vfs_files(ext.vfs_files, Path::new(&old_prog_dir_str)));
+            game.open_ini = ext
+                .open_ini
+                .map(|(text, path)| (ini::Ini::load_from_str(&text).unwrap_or_default(), path));
+            game.swap_creation_events = ext.swap_creation_events;
+            game.window_caption = ext.window_caption;
+            game.window_border = ext.window_border;
+            game.window_cursor_gml = ext.window_cursor_gml;
+            game.keyboard_lastchar = ext.keyboard_lastchar;
+            game.keyboard_string = ext.keyboard_string;
+        } else {
+            game.vfs_files = Shared::new(HashMap::new());
+        }
         game.scaling = self.scaling;
         game.unscaled_width = self.unscaled_width;
         game.unscaled_height = self.unscaled_height;
@@ -337,8 +460,16 @@ impl SaveState {
                                 match lz4::decompress(block, buffer.bin_buf.as_mut_slice()) {
                                     Ok(len) => {
                                         unsafe { buffer.bin_buf.set_len(len) };
-                                        bincode::deserialize::<'_, SaveState>(buffer.bin_buf.as_slice())
-                                            .map_err(ReadError::DeserializeErr)
+                                        let mut cursor = io::Cursor::new(buffer.bin_buf.as_slice());
+                                        let mut state: SaveState = bincode::deserialize_from(&mut cursor)
+                                            .map_err(ReadError::DeserializeErr)?;
+                                        let tail = &buffer.bin_buf[cursor.position() as usize..];
+                                        if let Some(ext_bytes) = tail.strip_prefix(SAVESTATE_EXT_MAGIC) {
+                                            let ext: SaveStateExt = bincode::deserialize(ext_bytes)
+                                                .map_err(ReadError::DeserializeErr)?;
+                                            state.ext = Some(ext);
+                                        }
+                                        Ok(state)
                                     },
                                     Err(err) => Err(ReadError::DecompressErr(err)),
                                 }
@@ -359,23 +490,37 @@ impl SaveState {
     pub fn save_to_file(&self, path: &PathBuf, buffer: &mut Buffer) -> Result<(), WriteError> {
         buffer.bin_buf.clear();
         buffer.lz4_buf.clear();
-        match bincode::serialize_into(&mut buffer.bin_buf, self) {
-            Ok(()) => {
-                match lz4::compress_to_vec(buffer.bin_buf.as_slice(), buffer.lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT) {
-                    Ok(_length) => {
-                        match OpenOptions::new().create(true).write(true).truncate(true).open(path).and_then(|mut f| {
-                            f.write_u64::<LE>(buffer.bin_buf.len() as u64)
-                                .and_then(|_| f.write_all(buffer.lz4_buf.as_slice()))
-                        }) {
-                            Ok(()) => Ok(()),
-                            Err(e) => Err(WriteError::IOErr(e)),
-                        }
-                    },
-                    Err(err) => Err(WriteError::CompressErr(err)),
-                }
-            },
-            Err(err) => Err(WriteError::SerializeErr(err)),
+        bincode::serialize_into(&mut buffer.bin_buf, self).map_err(WriteError::SerializeErr)?;
+        if let Some(ext) = &self.ext {
+            buffer.bin_buf.extend_from_slice(SAVESTATE_EXT_MAGIC);
+            bincode::serialize_into(&mut buffer.bin_buf, ext).map_err(WriteError::SerializeErr)?;
         }
+        lz4::compress_to_vec(buffer.bin_buf.as_slice(), buffer.lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT)
+            .map_err(WriteError::CompressErr)?;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let write_res = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_u64::<LE>(buffer.bin_buf.len() as u64)?;
+                f.write_all(buffer.lz4_buf.as_slice())?;
+                f.flush()
+            });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(WriteError::IOErr(e));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(WriteError::IOErr(e));
+        }
+        Ok(())
     }
 }
 
@@ -626,6 +771,14 @@ impl SimSnapshot {
                 let _ = game.binary_files.remove(i as i32);
             }
         }
+        let sim_surfaces = self.surfaces.occupied_ids();
+        game.surfaces.retain_ids_with(&sim_surfaces, |id, surf| {
+            if game.surface_target == Some(id) {
+                game.renderer.reset_target();
+                game.surface_target = None;
+            }
+            game.renderer.delete_sprite(surf.atlas_ref);
+        });
 
         game.externals.restore_state_if_changed(&self.externals);
         game.surface_fix = self.surface_fix;
@@ -720,6 +873,360 @@ impl SimSnapshot {
 
         self.renderer_state.clone()
     }
+
+    pub fn compress(&self) -> CompressedSimSnapshot {
+        let payload = SimMutablePayload {
+            rand: self.rand.clone(),
+            input: self.input.clone(),
+            background_colour: self.background_colour,
+            externals: self.externals.clone(),
+            surface_fix: self.surface_fix,
+            view_current: self.view_current,
+            last_instance_id: self.last_instance_id,
+            last_tile_id: self.last_tile_id,
+            particles: self.particles.clone(),
+            room: self.room.clone(),
+            room_order: self.room_order.clone(),
+            user_transitions: self.user_transitions.clone(),
+            globals: self.globals.clone(),
+            globalvars: self.globalvars.clone(),
+            game_start: self.game_start,
+            stacks: self.stacks.clone(),
+            queues: self.queues.clone(),
+            lists: self.lists.clone(),
+            maps: self.maps.clone(),
+            priority_queues: self.priority_queues.clone(),
+            grids: self.grids.clone(),
+            mpgrids: self.mpgrids.clone(),
+            ds_precision: self.ds_precision,
+            draw_font_id: self.draw_font_id,
+            draw_colour: self.draw_colour,
+            draw_alpha: self.draw_alpha,
+            draw_halign: self.draw_halign,
+            draw_valign: self.draw_valign,
+            surfaces: self.surfaces.clone(),
+            surface_target: self.surface_target,
+            models: self.models.clone(),
+            model_matrix_stack: self.model_matrix_stack.clone(),
+            auto_draw: self.auto_draw,
+            uninit_fields_are_zero: self.uninit_fields_are_zero,
+            uninit_args_are_zero: self.uninit_args_are_zero,
+            swap_creation_events: self.swap_creation_events,
+            potential_step_settings: self.potential_step_settings,
+            fps: self.fps,
+            frame_counter: self.frame_counter,
+            transition_kind: self.transition_kind,
+            transition_steps: self.transition_steps,
+            cursor_sprite: self.cursor_sprite,
+            cursor_sprite_frame: self.cursor_sprite_frame,
+            score: self.score,
+            score_capt: self.score_capt.clone(),
+            score_capt_d: self.score_capt_d,
+            has_set_show_score: self.has_set_show_score,
+            lives: self.lives,
+            lives_capt: self.lives_capt.clone(),
+            lives_capt_d: self.lives_capt_d,
+            health: self.health,
+            health_capt: self.health_capt.clone(),
+            health_capt_d: self.health_capt_d,
+            error_occurred: self.error_occurred,
+            error_last: self.error_last.clone(),
+            game_id: self.game_id,
+            program_directory: self.program_directory.clone(),
+            gm_version: self.gm_version,
+            clock: self.clock.clone(),
+            scaling: self.scaling,
+            unscaled_width: self.unscaled_width,
+            unscaled_height: self.unscaled_height,
+            audio_state: self.audio_state.clone(),
+            audio_global_volume_bits: self.audio_global_volume_bits,
+            stored_events: self.stored_events.clone(),
+            replay_consume_events: self.replay_consume_events,
+            window_border: self.window_border,
+            window_caption: self.window_caption.clone(),
+            window_cursor_gml: self.window_cursor_gml,
+            window_inner_size: self.window_inner_size,
+            window_offset_spoof: self.window_offset_spoof,
+            window_sizeable: self.window_sizeable,
+            close_requested: self.close_requested,
+            keyboard_lastchar: self.keyboard_lastchar.clone(),
+            keyboard_string: self.keyboard_string.clone(),
+            occupied_text: self.occupied_text,
+            occupied_bin: self.occupied_bin,
+        };
+        let bin_buf = bincode::serialize(&payload).expect("serialize SimMutablePayload");
+        let raw_len = bin_buf.len();
+        let mut lz4_buf = Vec::new();
+        lz4::compress_to_vec(&bin_buf, &mut lz4_buf, lz4::ACC_LEVEL_DEFAULT).expect("lz4 compress SimSnapshot");
+
+        CompressedSimSnapshot {
+            compiler: self.compiler.clone(),
+            assets: self.assets.clone(),
+            event_holders: self.event_holders.clone(),
+            custom_draw_objects: self.custom_draw_objects.clone(),
+            dynamic_texture_id: self.dynamic_texture_id,
+            textures: self.textures.clone(),
+            stored_rooms: self.stored_rooms.clone(),
+            included_files: self.included_files.clone(),
+            renderer_state: self.renderer_state.clone(),
+            ext_audio_state: self.ext_audio_state.clone(),
+            open_ini: self.open_ini.clone(),
+            vfs_files: self.vfs_files.clone(),
+            lz4_payload: lz4_buf.into_boxed_slice(),
+            raw_len,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SimMutablePayload {
+    rand: Random,
+    input: Input,
+    background_colour: Colour,
+    externals: external::ExternalState,
+    surface_fix: bool,
+    view_current: usize,
+    last_instance_id: ID,
+    last_tile_id: ID,
+    particles: particle::Manager,
+    room: RoomState,
+    room_order: Box<[i32]>,
+    user_transitions: HashMap<i32, UserTransition>,
+    globals: DummyFieldHolder,
+    globalvars: HashSet<usize>,
+    game_start: bool,
+    stacks: HandleList<ds::Stack>,
+    queues: HandleList<ds::Queue>,
+    lists: HandleList<ds::List>,
+    maps: HandleList<ds::Map>,
+    priority_queues: HandleList<ds::Priority>,
+    grids: HandleList<ds::Grid>,
+    mpgrids: HandleList<MpGrid>,
+    ds_precision: Real,
+    draw_font_id: ID,
+    draw_colour: Colour,
+    draw_alpha: Real,
+    draw_halign: draw::Halign,
+    draw_valign: draw::Valign,
+    surfaces: HandleList<Surface>,
+    surface_target: Option<i32>,
+    models: HandleList<Model>,
+    model_matrix_stack: Vec<[f32; 16]>,
+    auto_draw: bool,
+    uninit_fields_are_zero: bool,
+    uninit_args_are_zero: bool,
+    swap_creation_events: bool,
+    potential_step_settings: PotentialStepSettings,
+    fps: u32,
+    frame_counter: u32,
+    transition_kind: i32,
+    transition_steps: i32,
+    cursor_sprite: i32,
+    cursor_sprite_frame: u32,
+    score: i32,
+    score_capt: gml::String,
+    score_capt_d: bool,
+    has_set_show_score: bool,
+    lives: i32,
+    lives_capt: gml::String,
+    lives_capt_d: bool,
+    health: Real,
+    health_capt: gml::String,
+    health_capt_d: bool,
+    error_occurred: bool,
+    error_last: gml::String,
+    game_id: i32,
+    program_directory: gml::String,
+    gm_version: Version,
+    clock: GameClock,
+    scaling: Scaling,
+    unscaled_width: u32,
+    unscaled_height: u32,
+    audio_state: AudioState,
+    audio_global_volume_bits: u32,
+    stored_events: VecDeque<ReplayEvent>,
+    replay_consume_events: bool,
+    window_border: bool,
+    window_caption: String,
+    window_cursor_gml: i32,
+    window_inner_size: (u32, u32),
+    window_offset_spoof: (i32, i32),
+    window_sizeable: bool,
+    close_requested: bool,
+    keyboard_lastchar: gml::String,
+    keyboard_string: gml::String,
+    occupied_text: [bool; 32],
+    occupied_bin: [bool; 32],
+}
+
+/// In-memory LZ4-compressed `SimSnapshot` with zero-copy shared handles for heavy immutable assets.
+#[derive(Clone)]
+pub struct CompressedSimSnapshot {
+    compiler: Shared<Compiler>,
+    assets: Assets,
+    event_holders: Shared<[IndexMap<u32, Rc<RefCell<Vec<ID>>>>; 12]>,
+    custom_draw_objects: Shared<HashSet<ID>>,
+    dynamic_texture_id: u64,
+    textures: DynamicTextureSnapshot,
+    stored_rooms: Shared<Vec<RoomState>>,
+    included_files: Shared<Vec<IncludedFile>>,
+    renderer_state: RendererState,
+    ext_audio_state: ExtAudioSnapshot,
+    open_ini: Option<(ini::Ini, gml::String)>,
+    vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
+    lz4_payload: Box<[u8]>,
+    raw_len: usize,
+}
+
+impl CompressedSimSnapshot {
+    pub fn compressed_bytes(&self) -> usize {
+        self.lz4_payload.len()
+    }
+
+    pub fn raw_bytes(&self) -> usize {
+        self.raw_len
+    }
+
+    pub fn decompress(&self) -> SimSnapshot {
+        let mut bin_buf = vec![0u8; self.raw_len];
+        let decomp_len = lz4::decompress(&self.lz4_payload, &mut bin_buf).expect("lz4 decompress SimSnapshot");
+        bin_buf.truncate(decomp_len);
+        let p: SimMutablePayload = bincode::deserialize(&bin_buf).expect("deserialize SimMutablePayload");
+        SimSnapshot {
+            compiler: self.compiler.clone(),
+            rand: p.rand,
+            input: p.input,
+            assets: self.assets.clone(),
+            event_holders: self.event_holders.clone(),
+            custom_draw_objects: self.custom_draw_objects.clone(),
+            background_colour: p.background_colour,
+            dynamic_texture_id: self.dynamic_texture_id,
+            textures: self.textures.clone(),
+            externals: p.externals,
+            surface_fix: p.surface_fix,
+            view_current: p.view_current,
+            last_instance_id: p.last_instance_id,
+            last_tile_id: p.last_tile_id,
+            particles: p.particles,
+            room: p.room,
+            stored_rooms: self.stored_rooms.clone(),
+            room_order: p.room_order,
+            user_transitions: p.user_transitions,
+            globals: p.globals,
+            globalvars: p.globalvars,
+            game_start: p.game_start,
+            stacks: p.stacks,
+            queues: p.queues,
+            lists: p.lists,
+            maps: p.maps,
+            priority_queues: p.priority_queues,
+            grids: p.grids,
+            mpgrids: p.mpgrids,
+            ds_precision: p.ds_precision,
+            draw_font_id: p.draw_font_id,
+            draw_colour: p.draw_colour,
+            draw_alpha: p.draw_alpha,
+            draw_halign: p.draw_halign,
+            draw_valign: p.draw_valign,
+            surfaces: p.surfaces,
+            surface_target: p.surface_target,
+            models: p.models,
+            model_matrix_stack: p.model_matrix_stack,
+            auto_draw: p.auto_draw,
+            renderer_state: self.renderer_state.clone(),
+            uninit_fields_are_zero: p.uninit_fields_are_zero,
+            uninit_args_are_zero: p.uninit_args_are_zero,
+            swap_creation_events: p.swap_creation_events,
+            potential_step_settings: p.potential_step_settings,
+            fps: p.fps,
+            frame_counter: p.frame_counter,
+            transition_kind: p.transition_kind,
+            transition_steps: p.transition_steps,
+            cursor_sprite: p.cursor_sprite,
+            cursor_sprite_frame: p.cursor_sprite_frame,
+            score: p.score,
+            score_capt: p.score_capt,
+            score_capt_d: p.score_capt_d,
+            has_set_show_score: p.has_set_show_score,
+            lives: p.lives,
+            lives_capt: p.lives_capt,
+            lives_capt_d: p.lives_capt_d,
+            health: p.health,
+            health_capt: p.health_capt,
+            health_capt_d: p.health_capt_d,
+            error_occurred: p.error_occurred,
+            error_last: p.error_last,
+            game_id: p.game_id,
+            program_directory: p.program_directory,
+            included_files: self.included_files.clone(),
+            gm_version: p.gm_version,
+            clock: p.clock,
+            scaling: p.scaling,
+            unscaled_width: p.unscaled_width,
+            unscaled_height: p.unscaled_height,
+            audio_state: p.audio_state,
+            audio_global_volume_bits: p.audio_global_volume_bits,
+            ext_audio_state: self.ext_audio_state.clone(),
+            open_ini: self.open_ini.clone(),
+            stored_events: p.stored_events,
+            replay_consume_events: p.replay_consume_events,
+            window_border: p.window_border,
+            window_caption: p.window_caption,
+            window_cursor_gml: p.window_cursor_gml,
+            window_inner_size: p.window_inner_size,
+            window_offset_spoof: p.window_offset_spoof,
+            window_sizeable: p.window_sizeable,
+            close_requested: p.close_requested,
+            keyboard_lastchar: p.keyboard_lastchar,
+            keyboard_string: p.keyboard_string,
+            occupied_text: p.occupied_text,
+            occupied_bin: p.occupied_bin,
+            vfs_files: self.vfs_files.clone(),
+        }
+    }
+
+    pub fn restore(&self, game: &mut Game) -> RendererState {
+        self.decompress().restore(game)
+    }
+}
+
+/// In-memory LZ4-compressed `SaveState` used to keep full fallback checkpoints lightweight.
+#[derive(Clone)]
+pub struct CompressedSaveState {
+    lz4_data: Box<[u8]>,
+    raw_len: usize,
+}
+
+impl CompressedSaveState {
+    pub fn compress(state: &SaveState) -> Self {
+        let mut bin_buf = Vec::new();
+        bincode::serialize_into(&mut bin_buf, state).expect("serialize SaveState");
+        if let Some(ext) = &state.ext {
+            bin_buf.extend_from_slice(SAVESTATE_EXT_MAGIC);
+            bincode::serialize_into(&mut bin_buf, ext).expect("serialize SaveStateExt");
+        }
+        let raw_len = bin_buf.len();
+        let mut lz4_buf = Vec::new();
+        lz4::compress_to_vec(&bin_buf, &mut lz4_buf, lz4::ACC_LEVEL_DEFAULT).expect("lz4 compress SaveState");
+        Self { lz4_data: lz4_buf.into_boxed_slice(), raw_len }
+    }
+
+    pub fn decompress(&self) -> SaveState {
+        let mut bin_buf = vec![0u8; self.raw_len];
+        let decomp_len = lz4::decompress(&self.lz4_data, &mut bin_buf).expect("lz4 decompress SaveState");
+        bin_buf.truncate(decomp_len);
+        let mut cursor = io::Cursor::new(bin_buf.as_slice());
+        let mut state: SaveState = bincode::deserialize_from(&mut cursor).expect("deserialize SaveState");
+        let pos = cursor.position() as usize;
+        if let Some(ext_bytes) = bin_buf[pos..].strip_prefix(SAVESTATE_EXT_MAGIC) {
+            state.ext = bincode::deserialize(ext_bytes).ok();
+        }
+        state
+    }
+
+    pub fn compressed_bytes(&self) -> usize {
+        self.lz4_data.len()
+    }
 }
 
 /// Ultra-lightweight in-memory snapshot dedicated to headless shortcut solver branches.
@@ -763,6 +1270,7 @@ pub struct FastSearchSnapshot {
     clock: GameClock,
     occupied_text: [bool; 32],
     occupied_bin: [bool; 32],
+    occupied_surfaces: Vec<i32>,
     vfs_files: Shared<HashMap<PathBuf, Option<Vec<u8>>>>,
 }
 
@@ -786,7 +1294,7 @@ impl FastSearchSnapshot {
             last_instance_id: game.last_instance_id,
             view_current: game.view_current,
             particles: game.particles.clone(),
-            instance_list: game.room.instance_list.clone(),
+            instance_list: game.room.instance_list.clone_compact(),
             room_id: game.room.id,
             room_width: game.room.width,
             room_height: game.room.height,
@@ -815,8 +1323,26 @@ impl FastSearchSnapshot {
             clock: game.clock.clone(),
             occupied_text,
             occupied_bin,
+            occupied_surfaces: game.surfaces.occupied_ids(),
             vfs_files: game.vfs_files.clone(),
         }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        let ds_slots = self.stacks.len()
+            + self.queues.len()
+            + self.lists.len()
+            + self.maps.len()
+            + self.priority_queues.len()
+            + self.grids.len()
+            + self.mpgrids.len();
+        let bytes = std::mem::size_of::<Self>()
+            + self.instance_list.approx_bytes()
+            + (self.globals.fields.capacity() + self.globals.vars.capacity()) * 64
+            + self.globalvars.capacity() * std::mem::size_of::<usize>()
+            + self.views.capacity() * std::mem::size_of::<View>()
+            + ds_slots * 512;
+        bytes.max(64 * 1024)
     }
 
     pub fn restore(&self, game: &mut Game) {
@@ -828,6 +1354,13 @@ impl FastSearchSnapshot {
                 let _ = game.binary_files.remove(i as i32);
             }
         }
+        game.surfaces.retain_ids_with(&self.occupied_surfaces, |id, surf| {
+            if game.surface_target == Some(id) {
+                game.renderer.reset_target();
+                game.surface_target = None;
+            }
+            game.renderer.delete_sprite(surf.atlas_ref);
+        });
         game.compiler = self.compiler.clone();
         game.rand = self.rand.clone();
         game.input = self.input.clone();
@@ -869,5 +1402,206 @@ impl FastSearchSnapshot {
         game.replay_consume_events = false;
         game.stored_events.clear();
         game.speculative_sim = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rebase_vfs_files_with_dirs, SaveStateExt, SAVESTATE_EXT_MAGIC};
+    use crate::{
+        game::audio::ext_audio::ExtAudioManager,
+        handleman::HandleManager,
+        types::ID,
+    };
+    use std::{
+        collections::{HashMap, HashSet},
+        path::{Path, PathBuf},
+    };
+
+    #[test]
+    fn savestate_ext_bincode_roundtrip_and_legacy_tail_parse() {
+        let mut mpgrids = crate::handleman::HandleList::new();
+        let gid = mpgrids.add(crate::game::pathfinding::MpGrid::new(0, 0, 4, 4, 32, 32)).unwrap();
+
+        let mut vfs_files = HashMap::new();
+        vfs_files.insert(PathBuf::from("c:/games/cultured2/save1"), Some(vec![1, 2, 3, 4]));
+
+        let ext = SaveStateExt {
+            ext_audio: ExtAudioManager::new().snapshot().to_saved(),
+            mpgrids,
+            vfs_files,
+            open_ini: Some(("[sec]\nkey=val\n".to_owned(), "settings.ini".to_owned().into())),
+            swap_creation_events: true,
+            window_caption: "Test Caption".to_owned(),
+            window_border: false,
+            window_cursor_gml: -1,
+            keyboard_lastchar: "A".to_owned().into(),
+            keyboard_string: "ABC".to_owned().into(),
+        };
+
+        let mut buf = Vec::new();
+        bincode::serialize_into(&mut buf, &42u32).unwrap();
+        let base_end = buf.len();
+        buf.extend_from_slice(SAVESTATE_EXT_MAGIC);
+        bincode::serialize_into(&mut buf, &ext).unwrap();
+
+        // Legacy payload (no trailing magic) yields None
+        assert!(!buf[..base_end].ends_with(SAVESTATE_EXT_MAGIC));
+
+        let tail = &buf[base_end..];
+        let ext_bytes = tail.strip_prefix(SAVESTATE_EXT_MAGIC).expect("magic present");
+        let decoded: SaveStateExt = bincode::deserialize(ext_bytes).unwrap();
+        assert_eq!(decoded.window_caption, "Test Caption");
+        assert!(!decoded.window_border);
+        assert!(decoded.swap_creation_events);
+        assert_eq!(decoded.window_cursor_gml, -1);
+        assert!(decoded.mpgrids.get(gid as ID).is_some());
+        assert_eq!(
+            decoded.vfs_files.get(&PathBuf::from("c:/games/cultured2/save1")).cloned().flatten(),
+            Some(vec![1, 2, 3, 4])
+        );
+        assert_eq!(decoded.open_ini.as_ref().map(|(s, _)| s.as_str()), Some("[sec]\nkey=val\n"));
+    }
+
+    #[test]
+    fn rebase_vfs_files_remaps_moved_game_directory() {
+        let mut files = HashMap::new();
+        let old_dir = Path::new("D:\\Fangames\\Cultured2");
+        let new_dir = Path::new("C:\\Temp\\TestCopy");
+        let save_key = crate::gml::file::speculative_key("D:\\Fangames\\Cultured2\\save1");
+        let other_key = crate::gml::file::speculative_key("Z:\\External\\other.dat");
+        files.insert(save_key, Some(vec![9, 8, 7]));
+        files.insert(other_key.clone(), Some(vec![1]));
+
+        let rebased = rebase_vfs_files_with_dirs(files, old_dir, Some(new_dir));
+        let expected_key = {
+            let joined = crate::gml::file::speculative_key(&new_dir.to_string_lossy()).join("save1");
+            #[cfg(windows)]
+            {
+                PathBuf::from(joined.to_string_lossy().to_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                joined
+            }
+        };
+        assert_eq!(rebased.get(&expected_key).cloned().flatten(), Some(vec![9, 8, 7]));
+        assert_eq!(rebased.get(&other_key).cloned().flatten(), Some(vec![1]));
+    }
+
+    #[test]
+    fn sim_mutable_payload_lz4_roundtrip_and_ratio() {
+        let mut mpgrids = crate::handleman::HandleList::new();
+        let gid = mpgrids.add(crate::game::pathfinding::MpGrid::new(0, 0, 32, 32, 16, 16)).unwrap();
+        let mut grids = crate::handleman::HandleList::new();
+        let grid_id = grids.add(crate::game::ds::Grid::new(24, 24)).unwrap();
+
+        let payload = super::SimMutablePayload {
+            rand: crate::gml::rand::Random::with_seed(123456),
+            input: crate::input::Input::new(),
+            background_colour: crate::types::Colour::new(0.0, 0.0, 0.0),
+            externals: crate::game::external::ExternalManager::new(true).save_state(),
+            surface_fix: true,
+            view_current: 0,
+            last_instance_id: 100500,
+            last_tile_id: 200000,
+            particles: crate::game::particle::Manager::new(Vec::new()),
+            room: crate::game::RoomState {
+                instance_list: crate::instancelist::InstanceList::new(),
+                tile_list: crate::instancelist::TileList::new(),
+                id: 1,
+                width: 800,
+                height: 608,
+                speed: 50,
+                colour: crate::types::Colour::new(0.0, 0.0, 0.0),
+                show_colour: true,
+                views_enabled: false,
+                views: Vec::new(),
+                backgrounds: Vec::new(),
+                caption: "TestRoom".to_owned().into(),
+                persistent: false,
+            },
+            room_order: vec![0, 1, 2].into_boxed_slice(),
+            user_transitions: HashMap::new(),
+            globals: Default::default(),
+            globalvars: HashSet::new(),
+            game_start: false,
+            stacks: crate::handleman::HandleList::new(),
+            queues: crate::handleman::HandleList::new(),
+            lists: crate::handleman::HandleList::new(),
+            maps: crate::handleman::HandleList::new(),
+            priority_queues: crate::handleman::HandleList::new(),
+            grids,
+            mpgrids,
+            ds_precision: Default::default(),
+            draw_font_id: 0,
+            draw_colour: crate::types::Colour::new(1.0, 1.0, 1.0),
+            draw_alpha: Default::default(),
+            draw_halign: crate::game::draw::Halign::Left,
+            draw_valign: crate::game::draw::Valign::Top,
+            surfaces: crate::handleman::HandleList::new(),
+            surface_target: None,
+            models: crate::handleman::HandleList::new(),
+            model_matrix_stack: Vec::new(),
+            auto_draw: true,
+            uninit_fields_are_zero: true,
+            uninit_args_are_zero: true,
+            swap_creation_events: false,
+            potential_step_settings: Default::default(),
+            fps: 50,
+            frame_counter: 12,
+            transition_kind: 0,
+            transition_steps: 40,
+            cursor_sprite: -1,
+            cursor_sprite_frame: 0,
+            score: 42,
+            score_capt: "Score:".to_owned().into(),
+            score_capt_d: true,
+            has_set_show_score: false,
+            lives: 3,
+            lives_capt: "Lives:".to_owned().into(),
+            lives_capt_d: true,
+            health: Default::default(),
+            health_capt: "Health:".to_owned().into(),
+            health_capt_d: true,
+            error_occurred: false,
+            error_last: String::new().into(),
+            game_id: 777,
+            program_directory: "D:\\Test".to_owned().into(),
+            gm_version: crate::game::Version::GameMaker8_0,
+            clock: crate::game::GameClock::SpoofedNanos(500_000_000),
+            scaling: crate::render::Scaling::Full,
+            unscaled_width: 800,
+            unscaled_height: 608,
+            audio_state: crate::game::audio::AudioManager::new(false, false, None).unwrap().state(),
+            audio_global_volume_bits: 1.0f32.to_bits(),
+            stored_events: Default::default(),
+            replay_consume_events: true,
+            window_border: true,
+            window_caption: "LZ4 Test".to_owned(),
+            window_cursor_gml: 0,
+            window_inner_size: (800, 608),
+            window_offset_spoof: (0, 0),
+            window_sizeable: false,
+            close_requested: false,
+            keyboard_lastchar: String::new().into(),
+            keyboard_string: String::new().into(),
+            occupied_text: [false; 32],
+            occupied_bin: [false; 32],
+        };
+
+        let raw = bincode::serialize(&payload).unwrap();
+        let mut comp = Vec::new();
+        super::lz4::compress_to_vec(&raw, &mut comp, super::lz4::ACC_LEVEL_DEFAULT).unwrap();
+        assert!(comp.len() * 2 < raw.len(), "expected >2x compression: raw={} comp={}", raw.len(), comp.len());
+
+        let mut decomp = vec![0u8; raw.len()];
+        let n = super::lz4::decompress(&comp, &mut decomp).unwrap();
+        let out: super::SimMutablePayload = bincode::deserialize(&decomp[..n]).unwrap();
+        assert_eq!(out.score, 42);
+        assert_eq!(out.fps, 50);
+        assert_eq!(out.window_caption, "LZ4 Test");
+        assert!(out.mpgrids.get(gid as ID).is_some());
+        assert!(out.grids.get(grid_id as ID).is_some());
     }
 }

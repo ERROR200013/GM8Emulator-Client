@@ -64,10 +64,11 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
-    io::Write,
+    io::{BufWriter, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
     rc::Rc,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -198,15 +199,118 @@ impl VideoCaptureConfig {
     }
 }
 
-pub fn build_video_encoder_args(cfg: &VideoCaptureConfig, width: u32, height: u32) -> Vec<std::ffi::OsString> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoEncoderBackend {
+    Libx264,
+    Nvenc,
+}
+
+fn append_video_codec_args(args: &mut Vec<std::ffi::OsString>, format: VideoFormat, backend: VideoEncoderBackend) {
+    use std::ffi::OsString;
+    match backend {
+        VideoEncoderBackend::Nvenc => {
+            args.extend([OsString::from("-c:v"), OsString::from("h264_nvenc")]);
+            match format {
+                VideoFormat::Mp4 => {
+                    args.extend([
+                        OsString::from("-profile:v"),
+                        OsString::from("high"),
+                        OsString::from("-preset"),
+                        OsString::from("p4"),
+                        OsString::from("-tune"),
+                        OsString::from("hq"),
+                        OsString::from("-rc"),
+                        OsString::from("vbr"),
+                        OsString::from("-cq"),
+                        OsString::from("12"),
+                        OsString::from("-b:v"),
+                        OsString::from("0"),
+                        OsString::from("-bf"),
+                        OsString::from("3"),
+                        OsString::from("-spatial-aq"),
+                        OsString::from("1"),
+                        OsString::from("-pix_fmt"),
+                        OsString::from("yuv420p"),
+                    ]);
+                },
+                VideoFormat::Mkv => {
+                    // NVENC does not support B-frames with YUV 4:4:4; omit -bf here.
+                    args.extend([
+                        OsString::from("-preset"),
+                        OsString::from("p4"),
+                        OsString::from("-tune"),
+                        OsString::from("hq"),
+                        OsString::from("-rc"),
+                        OsString::from("vbr"),
+                        OsString::from("-cq"),
+                        OsString::from("10"),
+                        OsString::from("-b:v"),
+                        OsString::from("0"),
+                        OsString::from("-spatial-aq"),
+                        OsString::from("1"),
+                        OsString::from("-pix_fmt"),
+                        OsString::from("yuv444p"),
+                    ]);
+                },
+            }
+        },
+        VideoEncoderBackend::Libx264 => {
+            args.extend([OsString::from("-c:v"), OsString::from("libx264")]);
+            match format {
+                VideoFormat::Mp4 => {
+                    args.extend([
+                        OsString::from("-profile:v"),
+                        OsString::from("high"),
+                        OsString::from("-preset"),
+                        OsString::from("veryfast"),
+                        OsString::from("-crf"),
+                        OsString::from("9"),
+                        OsString::from("-x264-params"),
+                        OsString::from("aq-mode=2:deblock=-1,-1"),
+                        OsString::from("-pix_fmt"),
+                        OsString::from("yuv420p"),
+                    ]);
+                },
+                VideoFormat::Mkv => {
+                    args.extend([
+                        OsString::from("-preset"),
+                        OsString::from("veryfast"),
+                        OsString::from("-crf"),
+                        OsString::from("7"),
+                        OsString::from("-x264-params"),
+                        OsString::from("aq-mode=2:deblock=-1,-1"),
+                        OsString::from("-pix_fmt"),
+                        OsString::from("yuv444p"),
+                    ]);
+                },
+            }
+        },
+    }
+}
+
+pub fn build_video_encoder_args_with_backend(
+    cfg: &VideoCaptureConfig,
+    width: u32,
+    height: u32,
+    backend: VideoEncoderBackend,
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let w = width.max(1);
     let h = height.max(1);
     let upscale_2x = w < 1280 && h < 1080;
-    let vf = if upscale_2x {
-        "scale=iw*2:ih*2:flags=neighbor,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd"
-    } else {
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd"
+    let vf = match (cfg.format, upscale_2x) {
+        (VideoFormat::Mp4, true) => {
+            "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd,format=yuv444p,scale=iw*2:ih*2:flags=neighbor,format=yuv420p"
+        },
+        (VideoFormat::Mp4, false) => {
+            "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd,format=yuv444p,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p"
+        },
+        (VideoFormat::Mkv, true) => {
+            "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd,format=yuv444p,scale=iw*2:ih*2:flags=neighbor"
+        },
+        (VideoFormat::Mkv, false) => {
+            "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=neighbor+full_chroma_int+accurate_rnd,format=yuv444p,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        },
     };
 
     let mut args: Vec<OsString> = vec![
@@ -222,6 +326,8 @@ pub fn build_video_encoder_args(cfg: &VideoCaptureConfig, width: u32, height: u3
         "-an".into(),
         "-i".into(),
         "-".into(),
+        "-filter_threads".into(),
+        "4".into(),
         "-vf".into(),
         vf.into(),
         "-sws_flags".into(),
@@ -234,41 +340,60 @@ pub fn build_video_encoder_args(cfg: &VideoCaptureConfig, width: u32, height: u3
         "bt709".into(),
         "-color_range".into(),
         "tv".into(),
-        "-c:v".into(),
-        "libx264".into(),
     ];
 
-    match cfg.format {
-        VideoFormat::Mp4 => {
-            args.extend([
-                OsString::from("-profile:v"),
-                OsString::from("high"),
-                OsString::from("-preset"),
-                OsString::from("medium"),
-                OsString::from("-crf"),
-                OsString::from("10"),
-                OsString::from("-x264-params"),
-                OsString::from("aq-mode=2:deblock=-1,-1"),
-                OsString::from("-pix_fmt"),
-                OsString::from("yuv420p"),
-            ]);
-        },
-        VideoFormat::Mkv => {
-            args.extend([
-                OsString::from("-preset"),
-                OsString::from("medium"),
-                OsString::from("-crf"),
-                OsString::from("8"),
-                OsString::from("-x264-params"),
-                OsString::from("aq-mode=2:deblock=-1,-1"),
-                OsString::from("-pix_fmt"),
-                OsString::from("yuv444p"),
-            ]);
-        },
-    }
-
+    append_video_codec_args(&mut args, cfg.format, backend);
     args.push(cfg.temp_video_path.as_os_str().to_os_string());
     args
+}
+
+#[allow(dead_code)]
+pub fn build_video_encoder_args(cfg: &VideoCaptureConfig, width: u32, height: u32) -> Vec<std::ffi::OsString> {
+    build_video_encoder_args_with_backend(cfg, width, height, VideoEncoderBackend::Libx264)
+}
+
+pub fn detect_best_video_encoder(cfg: &VideoCaptureConfig, width: u32, height: u32) -> VideoEncoderBackend {
+    use std::ffi::OsString;
+    let w = width.max(1);
+    let h = height.max(1);
+    let upscale_2x = w < 1280 && h < 1080;
+    let out_w = if upscale_2x { w * 2 } else { (w + 1) & !1 };
+    let out_h = if upscale_2x { h * 2 } else { (h + 1) & !1 };
+    if !(160..=4096).contains(&out_w) || !(128..=4096).contains(&out_h) {
+        return VideoEncoderBackend::Libx264;
+    }
+
+    let mut args: Vec<OsString> = vec![
+        "-y".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "color=c=black:s=160x128:r=50:d=0.04".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-an".into(),
+    ];
+    append_video_codec_args(&mut args, cfg.format, VideoEncoderBackend::Nvenc);
+    args.push("-f".into());
+    args.push("null".into());
+    args.push("-".into());
+
+    let mut cmd = Command::new(&cfg.ffmpeg_bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    if cmd.status().map(|s| s.success()).unwrap_or(false) {
+        VideoEncoderBackend::Nvenc
+    } else {
+        VideoEncoderBackend::Libx264
+    }
 }
 
 pub struct ActiveVideoRecorder {
@@ -276,6 +401,103 @@ pub struct ActiveVideoRecorder {
     pub child: Child,
     pub width: u32,
     pub height: u32,
+    pub backend: VideoEncoderBackend,
+    writer_tx: Option<mpsc::SyncSender<(Vec<u8>, u32)>>,
+    free_tx: mpsc::Sender<Vec<u8>>,
+    free_rx: mpsc::Receiver<Vec<u8>>,
+    writer_handle: Option<std::thread::JoinHandle<()>>,
+    pending_repeats: VecDeque<u32>,
+    last_preview_present: Instant,
+    last_title_update: Instant,
+}
+
+impl ActiveVideoRecorder {
+    fn spawn(cfg: VideoCaptureConfig, width: u32, height: u32) -> Result<Self, String> {
+        let backend = detect_best_video_encoder(&cfg, width, height);
+        println!(
+            "Video encoder: {} ({})",
+            match backend {
+                VideoEncoderBackend::Nvenc => "h264_nvenc",
+                VideoEncoderBackend::Libx264 => "libx264",
+            },
+            cfg.format.extension()
+        );
+        let mut cmd = Command::new(&cfg.ffmpeg_bin);
+        cmd.args(build_video_encoder_args_with_backend(&cfg, width, height, backend))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to start FFmpeg video encoder ({}): {}",
+                cfg.ffmpeg_bin.display(),
+                e
+            )
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to acquire FFmpeg video encoder stdin pipe".to_owned())?;
+
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<(Vec<u8>, u32)>(32);
+        let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+        let expected_bytes = (width as usize) * (height as usize) * 4;
+        for _ in 0..6 {
+            let _ = free_tx.send(Vec::with_capacity(expected_bytes));
+        }
+        let writer_free_tx = free_tx.clone();
+        let writer_handle = std::thread::Builder::new()
+            .name("opengmk-vid-writer".into())
+            .spawn(move || {
+                let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, stdin);
+                while let Ok((buf, repeat)) = writer_rx.recv() {
+                    let mut ok = true;
+                    for _ in 0..repeat {
+                        if writer.write_all(&buf).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    let _ = writer_free_tx.send(buf);
+                    if !ok {
+                        break;
+                    }
+                }
+                let _ = writer.flush();
+            })
+            .map_err(|e| format!("Failed to spawn video pipe writer thread: {}", e))?;
+
+        let now = Instant::now();
+        Ok(Self {
+            config: cfg,
+            child,
+            width,
+            height,
+            backend,
+            writer_tx: Some(writer_tx),
+            free_tx,
+            free_rx,
+            writer_handle: Some(writer_handle),
+            pending_repeats: VecDeque::with_capacity(4),
+            last_preview_present: now,
+            last_title_update: now,
+        })
+    }
+
+    fn abort_and_cleanup(&mut self) {
+        self.pending_repeats.clear();
+        drop(self.writer_tx.take());
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config.temp_video_path);
+    }
 }
 
 pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> {
@@ -863,7 +1085,7 @@ impl Game {
         // Set up a Renderer
         let options = RendererOptions {
             size: (room1_width, room1_height),
-            vsync: settings.vsync, // TODO: Overrideable
+            vsync: if !frame_limiter { false } else { settings.vsync }, // TODO: Overrideable
             interpolate_pixels: settings.interpolate_pixels,
             normalize_normals: gm_version == Version::GameMaker8_1,
             zbuf_24: gm_version == Version::GameMaker8_1, // TODO: set to true if surface fix is found
@@ -912,29 +1134,7 @@ impl Game {
         let window = builder.build()?;
         let window_drop_guard = util::WindowDropGuard::new(&window);
         let video_recorder = if let Some(cfg) = video_capture {
-            let mut cmd = Command::new(&cfg.ffmpeg_bin);
-            cmd.args(build_video_encoder_args(&cfg, width, height))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let child = cmd.spawn().map_err(|e| {
-                format!(
-                    "Failed to start FFmpeg video encoder ({}): {}",
-                    cfg.ffmpeg_bin.display(),
-                    e
-                )
-            })?;
-            Some(ActiveVideoRecorder {
-                config: cfg,
-                child,
-                width,
-                height,
-            })
+            Some(ActiveVideoRecorder::spawn(cfg, width, height)?)
         } else {
             None
         };
@@ -949,9 +1149,7 @@ impl Game {
             Ok(a) => a,
             Err(e) => {
                 if let Some(mut rec) = video_recorder {
-                    drop(rec.child.stdin.take());
-                    let _ = rec.child.wait();
-                    let _ = std::fs::remove_file(&rec.config.temp_video_path);
+                    rec.abort_and_cleanup();
                 }
                 return Err(e.into());
             },
@@ -1699,7 +1897,7 @@ impl Game {
             play_type,
             replay_consume_events: false,
             speculative_sim: false,
-            virtual_fs: false,
+            virtual_fs: !matches!(play_type, PlayType::Normal),
             vfs_files: Shared::new(HashMap::new()),
             render_filter: ScreenVisualFilter::default(),
             stored_events: VecDeque::new(),
@@ -1793,6 +1991,7 @@ impl Game {
         self.vfs_files.insert(key, None);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn flush_vfs_to_disk(&self) {
         for (path, entry) in self.vfs_files.iter() {
             match entry {
@@ -2171,11 +2370,13 @@ impl Game {
                         }
                         transition(self, trans_surf_old, trans_surf_new, width as _, height as _, progress)?;
                         if self.play_type != PlayType::Record {
-                            self.renderer.present(width, height, self.scaling);
+                            self.present_or_flush_for_capture(width, height, self.scaling);
                             self.capture_recording_frame(&mut current_frame_time, TRANSITION_FRAMERATE);
-                            let diff = current_time.elapsed();
-                            if let Some(dur) = FRAME_TIME.checked_sub(diff) {
-                                gml::datetime::sleep(dur);
+                            if self.frame_limiter {
+                                let diff = current_time.elapsed();
+                                if let Some(dur) = FRAME_TIME.checked_sub(diff) {
+                                    gml::datetime::sleep(dur);
+                                }
                             }
                         }
                         if let GameClock::SpoofedNanos(t) = &mut self.clock {
@@ -2463,7 +2664,7 @@ impl Game {
 
         // Tell renderer to finish the frame
         if self.auto_draw && self.scene_change.is_none() && self.play_type != PlayType::Record {
-            self.renderer.present(self.window_inner_size.0, self.window_inner_size.1, self.scaling);
+            self.present_or_flush_for_capture(self.window_inner_size.0, self.window_inner_size.1, self.scaling);
         }
 
         // Clear inputs for this frame
@@ -2838,15 +3039,48 @@ impl Game {
         }
     }
 
-    fn write_video_frame_pixels(&mut self) {
+    pub(crate) fn present_or_flush_for_capture(&mut self, width: u32, height: u32, scaling: Scaling) {
+        let throttle_preview = !self.frame_limiter
+            && self
+                .video_recorder
+                .as_mut()
+                .map(|rec| {
+                    if rec.last_preview_present.elapsed() >= Duration::from_millis(50) {
+                        rec.last_preview_present = Instant::now();
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(false);
+        if throttle_preview {
+            self.renderer.flush_queue();
+        } else {
+            self.renderer.present(width, height, scaling);
+        }
+    }
+
+    fn queue_video_frame(&mut self, repeat_count: u32) {
         if let Some(rec) = self.video_recorder.as_mut() {
             let w: i32 = rec.width.try_into().unwrap_or(0);
             let h: i32 = rec.height.try_into().unwrap_or(0);
             if w > 0 && h > 0 {
-                let pixels = self.renderer.get_pixels(0, 0, w, h);
-                if let Some(stdin) = rec.child.stdin.as_mut() {
-                    let _ = stdin.write_all(&pixels);
+                let expected = (w as usize) * (h as usize) * 4;
+                let mut buf = rec.free_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(expected));
+                let got_prev = self.renderer.capture_pixels_async(w, h, &mut buf);
+                if got_prev {
+                    let prev_rep = rec.pending_repeats.pop_front().unwrap_or(0);
+                    if prev_rep > 0 {
+                        if let Some(tx) = rec.writer_tx.as_ref() {
+                            let _ = tx.send((buf, prev_rep));
+                        }
+                    } else {
+                        let _ = rec.free_tx.send(buf);
+                    }
+                } else {
+                    let _ = rec.free_tx.send(buf);
                 }
+                rec.pending_repeats.push_back(repeat_count);
             }
         }
     }
@@ -2859,13 +3093,17 @@ impl Game {
     fn capture_recording_frame(&mut self, current_frame_time: &mut u32, game_speed: u32) {
         if self.video_recorder.is_some() {
             let speed = game_speed.max(1);
+            let mut repeat_count: u32 = 0;
             while *current_frame_time < 50 {
-                self.write_video_frame_pixels();
+                repeat_count += 1;
                 *current_frame_time += speed;
                 self.audio.capture_audio();
             }
 
             *current_frame_time -= 50;
+            if repeat_count > 0 {
+                self.queue_video_frame(repeat_count);
+            }
         }
     }
 
@@ -2912,6 +3150,7 @@ impl Game {
         discord_settings: &DiscordRpcSettings,
         display_title: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.virtual_fs = true;
         let mut frame_count: usize = 0;
         self.rand.set_seed(replay.start_seed);
         self.clock = GameClock::SpoofedNanos(replay.start_time);
@@ -2943,6 +3182,7 @@ impl Game {
                 },
             }
         } else {
+            self.vfs_files = Shared::new(HashMap::new());
             for ev in replay.startup_events.iter() {
                 self.stored_events.push_back(ev.clone());
             }
@@ -2952,6 +3192,8 @@ impl Game {
 
         let mut time_now = Instant::now();
         let mut finished_replay = false;
+        let mut rec_fps_last_frame = frame_count;
+        let mut rec_fps_last_instant = Instant::now();
         let effective_end_frame = self
             .video_recorder
             .as_ref()
@@ -3066,16 +3308,24 @@ impl Game {
                     last_rpc_sync = Instant::now();
                 }
             }
-            if self.video_recorder.is_some()
-                && !finished_replay
-                && effective_end_frame > 0
-                && frame_count % 10 == 0
-            {
-                let pct = (frame_count as f64 / effective_end_frame as f64 * 100.0).min(100.0);
-                self.window.set_title(&format!(
-                    "Recording Video ({:.0}% - {}/{}) - OpenGMK",
-                    pct, frame_count, effective_end_frame
-                ));
+            if !finished_replay && effective_end_frame > 0 {
+                let frame_limiter_off = !self.frame_limiter;
+                if let Some(rec) = self.video_recorder.as_mut() {
+                    let elapsed = rec_fps_last_instant.elapsed();
+                    if elapsed >= Duration::from_millis(200) && rec.last_title_update.elapsed() >= Duration::from_millis(200) {
+                        let df = frame_count.saturating_sub(rec_fps_last_frame);
+                        rec_fps_last_frame = frame_count;
+                        rec_fps_last_instant = Instant::now();
+                        let rec_measured_fps = df as f64 / elapsed.as_secs_f64().max(1e-6);
+                        rec.last_title_update = Instant::now();
+                        let pct = (frame_count as f64 / effective_end_frame as f64 * 100.0).min(100.0);
+                        let mode_tag = if frame_limiter_off { " Unlimited" } else { "" };
+                        self.window.set_title(&format!(
+                            "Recording Video ({:.0}% - {}/{} | {:.0} fps{}) - OpenGMK",
+                            pct, frame_count, effective_end_frame, rec_measured_fps, mode_tag
+                        ));
+                    }
+                }
             }
             if finished_replay || frame_count >= effective_end_frame {
                 if !finished_replay {
@@ -3111,12 +3361,14 @@ impl Game {
                 }
                 self.process_window_events();
             } else {
-                self.window.poll_events();
-                for event in self.window.events().into_iter().copied() {
-                    match event {
-                        Event::Resize((width, height)) => self.window_inner_size = (width as _, height as _),
-                        Event::CloseRequest => self.close_requested = true,
-                        _ => (),
+                if self.frame_limiter || (frame_count & 7 == 0) {
+                    self.window.poll_events();
+                    for event in self.window.events().into_iter().copied() {
+                        match event {
+                            Event::Resize((width, height)) => self.window_inner_size = (width as _, height as _),
+                            Event::CloseRequest => self.close_requested = true,
+                            _ => (),
+                        }
                     }
                 }
                 if self.close_requested {
@@ -3221,7 +3473,19 @@ impl Game {
     }
 
     fn stop_recording_capture(&mut self, mut recorder: ActiveVideoRecorder) -> Result<PathBuf, String> {
-        drop(recorder.child.stdin.take());
+        let expected = (recorder.width as usize) * (recorder.height as usize) * 4;
+        while let Some(rep) = recorder.pending_repeats.pop_front() {
+            let mut buf = recorder.free_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(expected));
+            if self.renderer.flush_capture_pixels(&mut buf) && rep > 0 {
+                if let Some(tx) = recorder.writer_tx.as_ref() {
+                    let _ = tx.send((buf, rep));
+                }
+            }
+        }
+        drop(recorder.writer_tx.take());
+        if let Some(handle) = recorder.writer_handle.take() {
+            let _ = handle.join();
+        }
         let status = recorder
             .child
             .wait()
@@ -3864,7 +4128,10 @@ impl<T> GetAsset<T> for Vec<Option<T>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_video_encoder_args, VideoCaptureConfig, VideoFormat, run_video_audio_mux};
+    use super::{
+        build_video_encoder_args, build_video_encoder_args_with_backend, detect_best_video_encoder,
+        run_video_audio_mux, VideoCaptureConfig, VideoEncoderBackend, VideoFormat,
+    };
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -3887,19 +4154,71 @@ mod tests {
 
         let mp4_small = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mp4, "mp4"), 800, 608));
         assert!(mp4_small.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
-        assert!(mp4_small.windows(2).any(|w| w == ["-crf", "10"]));
+        assert!(mp4_small.windows(2).any(|w| w == ["-filter_threads", "4"]));
+        assert!(mp4_small.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(mp4_small.windows(2).any(|w| w == ["-crf", "9"]));
         assert!(mp4_small.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
         assert!(mp4_small.iter().any(|s| s.contains("bt709")));
         assert!(mp4_small.iter().any(|s| s.contains("deblock=-1,-1")));
 
         let mkv_small = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mkv, "mkv"), 800, 608));
         assert!(mkv_small.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
-        assert!(mkv_small.windows(2).any(|w| w == ["-crf", "8"]));
+        assert!(mkv_small.windows(2).any(|w| w == ["-filter_threads", "4"]));
+        assert!(mkv_small.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(mkv_small.windows(2).any(|w| w == ["-crf", "7"]));
         assert!(mkv_small.windows(2).any(|w| w == ["-pix_fmt", "yuv444p"]));
         assert!(mkv_small.iter().any(|s| s.contains("bt709")));
 
         let mp4_hd = to_strings(build_video_encoder_args(&dummy_cfg(VideoFormat::Mp4, "mp4"), 1920, 1080));
         assert!(!mp4_hd.iter().any(|s| s.contains("scale=iw*2:ih*2")));
+    }
+
+    #[test]
+    fn video_encoder_args_nvenc_and_bounds_guard() {
+        let dummy_cfg = |fmt: VideoFormat, ext: &str| VideoCaptureConfig {
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            output_path: PathBuf::from(format!("out.{}", ext)),
+            temp_video_path: PathBuf::from(format!("tmp.{}", ext)),
+            temp_audio_path: PathBuf::from("tmp.m4a"),
+            format: fmt,
+            stop_at_frame: None,
+            auto_close_when_done: true,
+        };
+        let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+            args.into_iter().map(|s| s.to_string_lossy().into_owned()).collect()
+        };
+
+        let nv_mp4 = to_strings(build_video_encoder_args_with_backend(
+            &dummy_cfg(VideoFormat::Mp4, "mp4"),
+            800,
+            608,
+            VideoEncoderBackend::Nvenc,
+        ));
+        assert!(nv_mp4.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(nv_mp4.windows(2).any(|w| w == ["-cq", "12"]));
+        assert!(nv_mp4.windows(2).any(|w| w == ["-bf", "3"]));
+        assert!(nv_mp4.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(nv_mp4.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
+        assert!(nv_mp4.iter().any(|s| s.contains("bt709")));
+
+        let nv_mkv = to_strings(build_video_encoder_args_with_backend(
+            &dummy_cfg(VideoFormat::Mkv, "mkv"),
+            800,
+            608,
+            VideoEncoderBackend::Nvenc,
+        ));
+        assert!(nv_mkv.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(nv_mkv.windows(2).any(|w| w == ["-cq", "10"]));
+        assert!(!nv_mkv.iter().any(|s| s == "-bf"));
+        assert!(nv_mkv.windows(2).any(|w| w == ["-pix_fmt", "yuv444p"]));
+        assert!(nv_mkv.iter().any(|s| s.contains("scale=iw*2:ih*2:flags=neighbor")));
+        assert!(nv_mkv.iter().any(|s| s.contains("bt709")));
+
+        // Tiny resolutions upscale to < 160x128 so NVENC must not be selected.
+        assert_eq!(
+            detect_best_video_encoder(&dummy_cfg(VideoFormat::Mp4, "mp4"), 16, 16),
+            VideoEncoderBackend::Libx264
+        );
     }
 
     #[test]
@@ -3909,69 +4228,125 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         for format in [VideoFormat::Mp4, VideoFormat::Mkv] {
-            let out_path = root.join(format!("tas_recording.{}", format.extension()));
-            let cfg = VideoCaptureConfig::new(Path::new("."), &root, out_path.clone(), None, true)
-                .expect("FFmpeg must be resolvable for end-to-end video export test");
-            assert_eq!(cfg.format, format);
+            for (name, w, h, use_detected_backend) in [
+                ("tas_recording_cpu", 16u32, 16u32, false),
+                ("tas_recording_best", 320u32, 240u32, true),
+            ] {
+                let out_path = root.join(format!("{}.{}", name, format.extension()));
+                let cfg = VideoCaptureConfig::new(Path::new("."), &root, out_path.clone(), None, true)
+                    .expect("FFmpeg must be resolvable for end-to-end video export test");
+                assert_eq!(cfg.format, format);
 
-            let mut vcmd = Command::new(&cfg.ffmpeg_bin);
-            vcmd.args(build_video_encoder_args(&cfg, 16, 16))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let mut vchild = vcmd.spawn().expect("spawn video ffmpeg");
-            {
-                let stdin = vchild.stdin.as_mut().unwrap();
-                let frame = [255u8, 40, 40, 255].repeat(16 * 16);
-                for _ in 0..10 {
-                    stdin.write_all(&frame).unwrap();
+                let backend = if use_detected_backend {
+                    detect_best_video_encoder(&cfg, w, h)
+                } else {
+                    VideoEncoderBackend::Libx264
+                };
+
+                let mut vcmd = Command::new(&cfg.ffmpeg_bin);
+                vcmd.args(build_video_encoder_args_with_backend(&cfg, w, h, backend))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut vchild = vcmd.spawn().expect("spawn video ffmpeg");
+                {
+                    let stdin = vchild.stdin.as_mut().unwrap();
+                    let frame = [255u8, 40, 40, 255].repeat((w * h) as usize);
+                    for _ in 0..10 {
+                        stdin.write_all(&frame).unwrap();
+                    }
                 }
-            }
-            drop(vchild.stdin.take());
-            assert!(vchild.wait().unwrap().success());
+                drop(vchild.stdin.take());
+                assert!(vchild.wait().unwrap().success());
 
-            let mut acmd = Command::new(&cfg.ffmpeg_bin);
-            acmd.args([
-                "-y",
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-i",
-                "-",
-                "-vn",
-            ]);
-            match format {
-                VideoFormat::Mp4 => acmd.args(["-c:a", "aac", "-b:a", "320k"]),
-                VideoFormat::Mkv => acmd.args(["-c:a", "flac"]),
-            };
-            acmd.arg(&cfg.temp_audio_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let mut achild = acmd.spawn().expect("spawn audio ffmpeg");
-            {
-                let stdin = achild.stdin.as_mut().unwrap();
-                let pcm = vec![0u8; 10 * (48000 / 50) * 2 * 2];
-                stdin.write_all(&pcm).unwrap();
-            }
-            drop(achild.stdin.take());
-            assert!(achild.wait().unwrap().success());
+                let mut acmd = Command::new(&cfg.ffmpeg_bin);
+                acmd.args([
+                    "-y",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-i",
+                    "-",
+                    "-vn",
+                ]);
+                match format {
+                    VideoFormat::Mp4 => acmd.args(["-c:a", "aac", "-b:a", "320k"]),
+                    VideoFormat::Mkv => acmd.args(["-c:a", "flac", "-compression_level", "1"]),
+                };
+                acmd.arg(&cfg.temp_audio_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let mut achild = acmd.spawn().expect("spawn audio ffmpeg");
+                {
+                    let stdin = achild.stdin.as_mut().unwrap();
+                    let pcm = vec![0u8; 10 * (48000 / 50) * 2 * 2];
+                    stdin.write_all(&pcm).unwrap();
+                }
+                drop(achild.stdin.take());
+                assert!(achild.wait().unwrap().success());
 
-            let muxed = run_video_audio_mux(&cfg).expect("mux must succeed");
-            assert_eq!(muxed, out_path);
-            let data = std::fs::read(&out_path).expect("output video exists");
-            assert!(data.len() > 256, "video too small: {} bytes", data.len());
-            assert!(!cfg.temp_video_path.exists());
-            assert!(!cfg.temp_audio_path.exists());
-            match format {
-                VideoFormat::Mp4 => assert_eq!(&data[4..8], b"ftyp"),
-                VideoFormat::Mkv => assert_eq!(&data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]),
+                let muxed = run_video_audio_mux(&cfg).expect("mux must succeed");
+                assert_eq!(muxed, out_path);
+                let data = std::fs::read(&out_path).expect("output video exists");
+                assert!(data.len() > 256, "video too small: {} bytes", data.len());
+                assert!(!cfg.temp_video_path.exists());
+                assert!(!cfg.temp_audio_path.exists());
+                match format {
+                    VideoFormat::Mp4 => assert_eq!(&data[4..8], b"ftyp"),
+                    VideoFormat::Mkv => assert_eq!(&data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]),
+                }
             }
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn triple_pbo_ring_fifo_order_invariants() {
+        fn sim_sequence(frames: &[u32]) -> Vec<u32> {
+            let mut slots = [0u32; 3];
+            let mut write_idx = 0usize;
+            let mut queued = 0usize;
+            let mut pending_repeats = std::collections::VecDeque::new();
+            let mut out = Vec::new();
+
+            for &f in frames {
+                slots[write_idx] = f;
+                let drained = if queued >= 2 {
+                    let read_idx = (write_idx + 3 - queued) % 3;
+                    Some(slots[read_idx])
+                } else {
+                    None
+                };
+                if let Some(val) = drained {
+                    let rep = pending_repeats.pop_front().unwrap();
+                    out.push(val);
+                    assert_eq!(val, rep);
+                } else {
+                    queued += 1;
+                }
+                write_idx = (write_idx + 1) % 3;
+                pending_repeats.push_back(f);
+            }
+
+            while let Some(rep) = pending_repeats.pop_front() {
+                assert!(queued > 0);
+                let read_idx = (write_idx + 3 - queued) % 3;
+                let val = slots[read_idx];
+                queued -= 1;
+                out.push(val);
+                assert_eq!(val, rep);
+            }
+            assert_eq!(queued, 0);
+            out
+        }
+
+        assert_eq!(sim_sequence(&[10]), vec![10]);
+        assert_eq!(sim_sequence(&[10, 20]), vec![10, 20]);
+        assert_eq!(sim_sequence(&[1, 2, 3, 4, 5]), vec![1, 2, 3, 4, 5]);
     }
 }

@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::Write,
+    io::{BufWriter, Write},
     path::Path,
     process::{self, Child, Stdio},
     sync::{
@@ -77,6 +77,10 @@ pub struct AudioManager {
     multimedia_start_time: Option<(i32, u128)>,
     ext_audio: ExtAudioManager,
     audio_recorder: Option<Child>,
+    audio_writer_tx: Option<SyncSender<Vec<u8>>>,
+    audio_free_rx: Option<Receiver<Vec<u8>>>,
+    audio_writer_handle: Option<std::thread::JoinHandle<()>>,
+    capture_scratch: Vec<Sample>,
     capture_sample_rem: u32,
 }
 
@@ -151,7 +155,7 @@ impl AudioManager {
                 .arg("-");
             match cfg.format {
                 VideoFormat::Mkv => {
-                    cmd.arg("-c:a").arg("flac");
+                    cmd.arg("-c:a").arg("flac").arg("-compression_level").arg("1");
                 },
                 VideoFormat::Mp4 => {
                     cmd.arg("-c:a").arg("aac").arg("-b:a").arg("320k");
@@ -166,13 +170,33 @@ impl AudioManager {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000);
             }
-            let audio_recorder = cmd.spawn().map_err(|e| {
+            let mut audio_recorder = cmd.spawn().map_err(|e| {
                 format!(
                     "Failed to start FFmpeg audio encoder ({}): {}",
                     cfg.ffmpeg_bin.display(),
                     e
                 )
             })?;
+            let audio_stdin = audio_recorder
+                .stdin
+                .take()
+                .ok_or_else(|| "Failed to acquire FFmpeg audio encoder stdin pipe".to_owned())?;
+            let (audio_writer_tx, audio_writer_rx) = mpsc::sync_channel::<Vec<u8>>(32);
+            let (audio_free_tx, audio_free_rx) = mpsc::channel::<Vec<u8>>();
+            let audio_writer_handle = std::thread::Builder::new()
+                .name("opengmk-aud-writer".into())
+                .spawn(move || {
+                    let mut writer = BufWriter::with_capacity(256 * 1024, audio_stdin);
+                    while let Ok(buf) = audio_writer_rx.recv() {
+                        let ok = writer.write_all(&buf).is_ok();
+                        let _ = audio_free_tx.send(buf);
+                        if !ok {
+                            break;
+                        }
+                    }
+                    let _ = writer.flush();
+                })
+                .map_err(|e| format!("Failed to spawn audio pipe writer thread: {}", e))?;
 
             let sample_sender = if let (Some(session), Some(device)) = (session_opt, device_opt) {
                 let cap = ((u32::from(sample_rate) as usize) * usize::from(u16::from(channel_count)).max(1)) / 2;
@@ -203,6 +227,10 @@ impl AudioManager {
                 multimedia_start_time: None,
                 ext_audio: ExtAudioManager::new(),
                 audio_recorder: Some(audio_recorder),
+                audio_writer_tx: Some(audio_writer_tx),
+                audio_free_rx: Some(audio_free_rx),
+                audio_writer_handle: Some(audio_writer_handle),
+                capture_scratch: Vec::new(),
                 capture_sample_rem: 0,
             })
         } else {
@@ -235,6 +263,10 @@ impl AudioManager {
                 multimedia_start_time: None,
                 ext_audio: ExtAudioManager::new(),
                 audio_recorder: None,
+                audio_writer_tx: None,
+                audio_free_rx: None,
+                audio_writer_handle: None,
+                capture_scratch: Vec::new(),
                 capture_sample_rem: 0,
             })
         }
@@ -261,6 +293,10 @@ impl AudioManager {
             multimedia_start_time: None,
             ext_audio: ExtAudioManager::new(),
             audio_recorder: None,
+            audio_writer_tx: None,
+            audio_free_rx: None,
+            audio_writer_handle: None,
+            capture_scratch: Vec::new(),
             capture_sample_rem: 0,
         }
     }
@@ -277,18 +313,27 @@ impl AudioManager {
             let num = sr + self.capture_sample_rem;
             let frames = (num / 50) as usize;
             self.capture_sample_rem = num % 50;
-            let mut audio_output: Vec<Sample> = vec![0.0; frames * ch];
+            self.capture_scratch.resize(frames * ch, 0.0);
 
-            mixer.write_samples(&mut audio_output);
-            if let Some(stdin) = self.audio_recorder.as_mut().and_then(|c| c.stdin.as_mut()) {
-                let samples =
-                    unsafe { std::slice::from_raw_parts(audio_output.as_ptr() as *const u8, audio_output.len() * 4) };
-                let _ = stdin.write_all(samples);
+            mixer.write_samples(&mut self.capture_scratch);
+            if let Some(tx) = self.audio_writer_tx.as_ref() {
+                let bytes_len = self.capture_scratch.len() * 4;
+                let samples = unsafe {
+                    std::slice::from_raw_parts(self.capture_scratch.as_ptr() as *const u8, bytes_len)
+                };
+                let mut buf = self
+                    .audio_free_rx
+                    .as_ref()
+                    .and_then(|rx| rx.try_recv().ok())
+                    .unwrap_or_else(|| Vec::with_capacity(bytes_len));
+                buf.clear();
+                buf.extend_from_slice(samples);
+                let _ = tx.send(buf);
             }
 
             if self.do_output {
                 if let Some(sample_sender) = &self.sample_sender {
-                    for &s in &audio_output {
+                    for &s in &self.capture_scratch {
                         let _ = sample_sender.try_send(s);
                     }
                 }
@@ -297,6 +342,11 @@ impl AudioManager {
     }
 
     pub fn stop_audio_capture(&mut self) {
+        drop(self.audio_writer_tx.take());
+        if let Some(handle) = self.audio_writer_handle.take() {
+            let _ = handle.join();
+        }
+        self.audio_free_rx = None;
         if let Some(mut recorder) = self.audio_recorder.take() {
             drop(recorder.stdin.take());
             let _ = recorder.wait_with_output();
@@ -843,6 +893,12 @@ fn length_to_ns(sample_count: usize, sample_rate: u32, channels: u16) -> u128 {
 // Note that the minimum possible output from this function is 0.001. I think that's accurate to GM8.
 fn make_volume(vol: f64) -> f32 {
     1000.0f64.powf(vol.clamp(0.0, 1.0) - 1.0) as f32
+}
+
+impl Drop for AudioManager {
+    fn drop(&mut self) {
+        self.stop_audio_capture();
+    }
 }
 
 #[cfg(test)]

@@ -175,6 +175,12 @@ pub struct InputEditWindow {
 
     open_add_key_popup: bool,
 
+    open_seg_opt_popup: bool,
+    seg_opt_start: i32,
+    seg_opt_end: i32,
+
+    open_gz_popup: bool,
+
     rng_select: RNGSelect,
 }
 
@@ -243,7 +249,7 @@ const INPUT_TABLE_WT_WIDTH: f32 = 66.0;
 const INPUT_TABLE_RNG_WIDTH: f32 = INPUT_TABLE_WIDTH * 1.5;
 const INPUT_TABLE_MOUSE_WIDTH: f32 = INPUT_TABLE_WIDTH * 1.5;
 const INPUT_TABLE_HEIGHT: f32 = 20.0;
-const INPUT_TABLE_YPOS: f32 = 48.0;
+const INPUT_TABLE_YPOS: f32 = 70.0;
 const TABLE_PADDING: f32 = 2.0;
 const TOTAL_INPUT_TABLE_HEIGHT: f32 = INPUT_TABLE_HEIGHT + TABLE_PADDING * 2.0; // total height = table height + top padding + bottom padding
 const TABLE_CLIPPING: f32 = TOTAL_INPUT_TABLE_HEIGHT * 2.0; // draw 2 elements above and below the visible region
@@ -349,6 +355,21 @@ impl Window for InputEditWindow {
                 }
                 self.notify_replay_edited(info, first_new, None);
             }
+            info.frame.same_line();
+            if info.frame.small_button(format!("{}##ie_opt_seg", tr(lang, "Opt Seg", "Опт. отрезка"))) {
+                let total = info.replay.frame_count();
+                if self.is_selecting != MouseSelection::None {
+                    let s = usize::min(self.selection_start_index, self.selection_end_index);
+                    let e = usize::max(self.selection_start_index, self.selection_end_index).saturating_add(1).min(total);
+                    self.seg_opt_start = s as i32;
+                    self.seg_opt_end = e as i32;
+                } else {
+                    let cur = info.config.current_frame.min(total);
+                    self.seg_opt_start = cur.saturating_sub(120) as i32;
+                    self.seg_opt_end = cur as i32;
+                }
+                self.open_seg_opt_popup = true;
+            }
 
             info.frame.same_line();
             info.frame.checkbox(
@@ -413,6 +434,37 @@ impl Window for InputEditWindow {
                 self.open_wt_popup = false;
             }
             self.draw_wt_popup(info);
+
+            if self.open_seg_opt_popup {
+                info.frame.open_popup("##ie_seg_opt_popup");
+                self.open_seg_opt_popup = false;
+            }
+            self.draw_seg_opt_popup(info);
+
+            // Greenzone status strip (row 2: y = 46..66)
+            {
+                let gz = info.record_history.stats();
+                let verified_max = info.record_history.max_verified_frame(info.replay).unwrap_or(0);
+                let gz_mb = (gz.compressed_bytes as f64) / (1024.0 * 1024.0);
+                let max_mb = (gz.max_bytes as f64) / (1024.0 * 1024.0);
+                info.frame.set_cursor_pos([6.0, 46.0]);
+                info.frame.text_colored(
+                    [0.35, 0.92, 0.55, 1.0],
+                    &format!(
+                        "GZ: {}f | {:.1}/{:.0} MB ({} ckpts @ {}f)",
+                        verified_max, gz_mb, max_mb, gz.greenzone_count, gz.interval
+                    ),
+                );
+                info.frame.same_line();
+                if info.frame.button_with_size("GZ...##ie_gz_btn", [44.0, 20.0]) {
+                    self.open_gz_popup = true;
+                }
+            }
+            if self.open_gz_popup {
+                info.frame.open_popup("##ie_gz_popup");
+                self.open_gz_popup = false;
+            }
+            self.draw_gz_popup(info);
 
             info.frame.set_cursor_pos([0.0, INPUT_TABLE_YPOS]);
             let cell_padding_style_var = info.frame.push_style_var(StyleVar::CellPadding([TABLE_PADDING, 0.0]));
@@ -598,6 +650,12 @@ impl InputEditWindow {
 
             open_add_key_popup: false,
 
+            open_seg_opt_popup: false,
+            seg_opt_start: 0,
+            seg_opt_end: 0,
+
+            open_gz_popup: false,
+
             rng_select: RNGSelect::new("Pick RNG"),
         }
     }
@@ -716,6 +774,142 @@ impl InputEditWindow {
             ) {
                 self.clean_unused_pinned_keys(info.replay, room_fps);
                 info.frame.close_current_popup();
+            }
+        });
+    }
+
+    fn draw_seg_opt_popup(&mut self, info: &mut EmulatorContext) {
+        let lang = info.client_settings.language;
+        let total = info.replay.frame_count();
+        info.frame.popup("##ie_seg_opt_popup", || {
+            info.frame.text_colored(
+                [0.45, 0.90, 0.65, 1.0],
+                tr(lang, "Optimize Recorded Segment", "Оптимизация записанного отрезка"),
+            );
+            info.frame.separator();
+
+            info.frame.set_next_item_width(120.0);
+            info.frame
+                .input_int(tr(lang, "Start Frame##ie_seg_s", "Нач. кадр##ie_seg_s"), &mut self.seg_opt_start)
+                .build();
+            info.frame.set_next_item_width(120.0);
+            info.frame
+                .input_int(tr(lang, "End Frame (excl)##ie_seg_e", "Кон. кадр##ie_seg_e"), &mut self.seg_opt_end)
+                .build();
+
+            let max_end = total as i32;
+            self.seg_opt_start = self.seg_opt_start.clamp(0, max_end.saturating_sub(1));
+            self.seg_opt_end = self.seg_opt_end.clamp((self.seg_opt_start + 1).min(max_end), max_end);
+
+            let can_run = *info.game_running && info.err_string.is_none() && self.seg_opt_start < self.seg_opt_end;
+            if info.frame.button_with_size(
+                &format!("{}##ie_seg_run", tr(lang, "Run Optimizer", "Оптимизировать")),
+                [220.0, 22.0],
+            ) && can_run
+            {
+                info.shortcut_finder.run_segment_optimizer(
+                    info.game,
+                    info.renderer_state,
+                    info.ui_renderer_state,
+                    info.object_classifier,
+                    info.record_settings,
+                    info.record_history,
+                    info.replay,
+                    info.config.current_frame,
+                    self.seg_opt_start as usize,
+                    self.seg_opt_end as usize,
+                );
+            }
+
+            if let Some(err) = info.shortcut_finder.last_segment_opt_err.clone() {
+                info.frame.text_colored([1.0, 0.45, 0.45, 1.0], &err);
+            }
+            if let Some(res) = info.shortcut_finder.last_segment_opt.clone() {
+                let saved = res.orig_frames.saturating_sub(res.opt_frames);
+                info.frame.separator();
+                info.frame.text_colored(
+                    if saved > 0 { [0.40, 0.95, 0.55, 1.0] } else { [0.85, 0.85, 0.85, 1.0] },
+                    &format!(
+                        "{}: {} -> {} (-{} f)",
+                        tr(lang, "Result", "Результат"),
+                        res.orig_frames,
+                        res.opt_frames,
+                        saved
+                    ),
+                );
+                info.frame.text_disabled(&res.note);
+                if saved > 0
+                    && info.frame.button_with_size(
+                        &format!("{}##ie_seg_apply", tr(lang, "Apply to Replay", "Применить к реплею")),
+                        [220.0, 22.0],
+                    )
+                {
+                    crate::game::recording::shortcut_finder::segment_opt::apply_segment_replacement(
+                        info.replay,
+                        res.start_frame,
+                        res.orig_end_frame,
+                        &res.replacement,
+                    );
+                    let new_cur = res.start_frame + res.opt_frames;
+                    info.shortcut_finder.last_segment_opt = None;
+                    self.notify_replay_edited(info, res.start_frame, Some(new_cur));
+                    info.frame.close_current_popup();
+                }
+            }
+        });
+    }
+
+    fn draw_gz_popup(&mut self, info: &mut EmulatorContext) {
+        let lang = info.client_settings.language;
+        info.frame.popup("##ie_gz_popup", || {
+            let gz = info.record_history.stats();
+            let raw_mb = (gz.raw_bytes as f64) / (1024.0 * 1024.0);
+            let comp_mb = (gz.compressed_bytes as f64) / (1024.0 * 1024.0);
+            info.frame.text_colored(
+                [0.35, 0.92, 0.55, 1.0],
+                tr(lang, "Greenzone (LZ4 History)", "Greenzone (LZ4 история кадров)"),
+            );
+            info.frame.separator();
+            info.frame.text(format!(
+                "{}: {:.1} MB LZ4 ({:.1} MB raw) | {} + {} full",
+                tr(lang, "Usage", "Память"),
+                comp_mb,
+                raw_mb,
+                gz.greenzone_count,
+                gz.full_count
+            ));
+
+            let mut max_mb = info.record_settings.greenzone_max_mb as i32;
+            info.frame.set_next_item_width(140.0);
+            if info
+                .frame
+                .input_int(tr(lang, "Max RAM (MB)##ie_gz_mb", "Лимит ОЗУ (МБ)##ie_gz_mb"), &mut max_mb)
+                .build()
+            {
+                info.record_settings.greenzone_max_mb = (max_mb.clamp(16, 4096)) as u32;
+                info.record_history
+                    .apply_settings(info.record_settings.greenzone_max_mb, info.record_settings.greenzone_interval);
+                info.record_settings.save();
+            }
+
+            let mut interval = info.record_settings.greenzone_interval as i32;
+            info.frame.set_next_item_width(140.0);
+            if info
+                .frame
+                .input_int(tr(lang, "Interval (f)##ie_gz_iv", "Интервал (кадры)##ie_gz_iv"), &mut interval)
+                .build()
+            {
+                info.record_settings.greenzone_interval = (interval.clamp(10, 600)) as u32;
+                info.record_history
+                    .apply_settings(info.record_settings.greenzone_max_mb, info.record_settings.greenzone_interval);
+                info.record_settings.save();
+            }
+
+            if info.frame.button_with_size(
+                &format!("{}##ie_gz_clear", tr(lang, "Clear Checkpoints", "Очистить чекпоинты")),
+                [180.0, 22.0],
+            ) {
+                info.record_history.clear();
             }
         });
     }
@@ -958,6 +1152,11 @@ impl InputEditWindow {
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Clear Window Trick", "Убрать Window Trick")) {
                 self.apply_wt_edit(info, start, end, 0, 0);
+                self.context_menu = false;
+            } else if frame.menu_item(tr(lang, "Optimize Segment...", "Оптимизировать отрезок...")) {
+                self.seg_opt_start = start as i32;
+                self.seg_opt_end = (end + 1).min(total) as i32;
+                self.open_seg_opt_popup = true;
                 self.context_menu = false;
             } else if frame.menu_item(tr(lang, "Clear Key Actions on Frame(s)", "Очистить действия клавиш")) {
                 for frame_index in start..=end {
@@ -1244,6 +1443,7 @@ impl InputEditWindow {
         }
 
         let mut pending_edit: Option<usize> = None;
+        let gz_max_verified = info.record_history.max_verified_frame(info.replay);
 
         let start_index = (clipped_above as usize).min(total);
         let end_index = (clipped_below as usize).min(total);
@@ -1264,14 +1464,27 @@ impl InputEditWindow {
                 row_color_stack.set_table_color(TableColor::DEFAULT);
             }
 
-            // Column 0: Frame number (O(1) cached [WT] badge + double-click to seek)
+            // Column 0: Frame number (Greenzone state + [WT] badge + double-click to seek)
             info.frame.table_set_column_index(0);
             let wt_ms_opt = self.wt_deltas.get(i).copied().flatten();
-            if wt_ms_opt.is_some() {
-                info.frame.text_colored([1.0, 0.80, 0.28, 1.0], format!("{} [WT]", i));
+            let is_dirty = self.dirty_from_frame.is_some_and(|d| i >= d);
+            let is_verified = !is_dirty && gz_max_verified.map_or(i <= info.config.current_frame, |mv| i <= mv);
+            let has_ckpt = is_verified && info.record_history.has_checkpoint_at(i);
+            let frame_label = if wt_ms_opt.is_some() {
+                format!("{} [WT]", i)
             } else {
-                info.frame.text(i.to_string());
-            }
+                i.to_string()
+            };
+            let frame_color = if has_ckpt {
+                [0.32, 0.95, 0.52, 1.0]
+            } else if wt_ms_opt.is_some() {
+                [1.0, 0.80, 0.28, 1.0]
+            } else if is_verified {
+                [0.72, 0.90, 0.76, 1.0]
+            } else {
+                [0.55, 0.58, 0.65, 1.0]
+            };
+            info.frame.text_colored(frame_color, frame_label);
             if info.frame.is_item_hovered() && info.frame.is_mouse_double_clicked(imgui::MouseButton::Left) {
                 *info.frame_stepper_req = FrameStepperRequest::SeekTo(i);
             }

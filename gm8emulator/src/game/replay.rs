@@ -145,22 +145,34 @@ impl Replay {
     pub fn to_file(&self, path: &PathBuf) -> Result<(), WriteError> {
         let mut lz4_buf = Vec::new();
         let mut bin_buf = Vec::new();
-        match bincode::serialize_into(&mut bin_buf, self) {
-            Ok(()) => match lz4::compress_to_vec(bin_buf.as_slice(), lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT) {
-                Ok(_length) => {
-                    match OpenOptions::new().create(true).write(true).truncate(true).open(path).and_then(|mut f| {
-                        f.write_u32::<LE>(1).and_then(|_| {
-                            f.write_u64::<LE>(bin_buf.len() as u64).and_then(|_| f.write_all(lz4_buf.as_slice()))
-                        })
-                    }) {
-                        Ok(()) => Ok(()),
-                        Err(e) => Err(WriteError::IOErr(e)),
-                    }
-                },
-                Err(err) => Err(WriteError::CompressErr(err)),
-            },
-            Err(err) => Err(WriteError::SerializeErr(err)),
+        bincode::serialize_into(&mut bin_buf, self).map_err(WriteError::SerializeErr)?;
+        lz4::compress_to_vec(bin_buf.as_slice(), lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT)
+            .map_err(WriteError::CompressErr)?;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let write_res = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_u32::<LE>(1)?;
+                f.write_u64::<LE>(bin_buf.len() as u64)?;
+                f.write_all(lz4_buf.as_slice())?;
+                f.flush()
+            });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(WriteError::IOErr(e));
         }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(WriteError::IOErr(e));
+        }
+        Ok(())
     }
 
     // Adds a new frame of input to the end of the replay.
@@ -208,6 +220,18 @@ impl Replay {
     // Gets the data associated with a given frame, if any
     pub fn get_frame(&self, index: usize) -> Option<&Frame> {
         self.frames.get(index)
+    }
+
+    // Returns a contiguous slice of frames if in bounds
+    pub fn get_slice(&self, start: usize, end: usize) -> Option<&[Frame]> {
+        self.frames.get(start..end)
+    }
+
+    // Replaces `start..end` with `replacement` while preserving surrounding frames
+    pub fn splice_frames(&mut self, start: usize, end: usize, replacement: &[Frame]) {
+        let s = start.min(self.frames.len());
+        let e = end.clamp(s, self.frames.len());
+        self.frames.splice(s..e, replacement.iter().cloned());
     }
 
     // Gets the data associated with a given frame, if any
@@ -304,7 +328,8 @@ impl Replay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, Replay};
+    use super::{Event, FrameRng, Input, Replay};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn insert_new_frame_at_zero_does_not_underflow() {
@@ -326,5 +351,39 @@ mod tests {
         assert_ne!(a.prefix_hash(1), a.prefix_hash(2));
         b.get_frame_mut(1).unwrap().mouse_x = 121;
         assert_ne!(a.prefix_hash(2), b.prefix_hash(2));
+    }
+
+    #[test]
+    fn replay_to_file_roundtrip_preserves_rng_and_atomic_overwrite() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("opengmk_replay_rt_{}.gmtas", nanos));
+
+        let mut rep1 = Replay::new(987_654_321, -424242);
+        rep1.startup_events.push(Event::Randomize(111222333));
+        {
+            let f0 = rep1.new_frame();
+            f0.inputs.push(Input::KeyPress(39));
+            f0.new_seed = Some(FrameRng::Override(-99887766));
+            f0.new_time = Some(987_654_321 + 20_000_000);
+        }
+        {
+            let f1 = rep1.new_frame();
+            f1.events.push(Event::Randomize(555666777));
+            f1.new_seed = Some(FrameRng::Increment(63));
+        }
+
+        rep1.to_file(&path).unwrap();
+        let loaded1 = Replay::from_file(&path).unwrap();
+        assert_eq!(loaded1, rep1);
+
+        // Overwrite atomically and check updated content is intact
+        let mut rep2 = rep1.clone();
+        let f2 = rep2.new_frame();
+        f2.new_seed = Some(FrameRng::Override(123456789));
+        rep2.to_file(&path).unwrap();
+        let loaded2 = Replay::from_file(&path).unwrap();
+        assert_eq!(loaded2, rep2);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

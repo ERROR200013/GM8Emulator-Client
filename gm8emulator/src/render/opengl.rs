@@ -23,7 +23,7 @@ pub mod gl {
     #![allow(clippy::all)]
     include!(concat!(env!("OUT_DIR"), "/gl_bindings.rs"));
 }
-use gl::types::{GLchar, GLenum, GLint, GLsizei, GLuint};
+use gl::types::{GLchar, GLenum, GLint, GLsizei, GLsizeiptr, GLuint};
 
 #[cfg(target_os = "windows")]
 mod wgl;
@@ -221,6 +221,16 @@ pub struct RendererImpl {
     parked_order: VecDeque<u64>,
     parked_bytes: usize,
     cached_dynamic_textures: Option<(u64, DynamicTextureSnapshot)>,
+    video_readback: Option<VideoReadbackPbo>,
+}
+
+struct VideoReadbackPbo {
+    pbos: [GLuint; 3],
+    width: i32,
+    height: i32,
+    byte_len: usize,
+    write_idx: usize,
+    queued: usize,
 }
 
 const MAX_PARKED_TEXTURES: usize = 128;
@@ -235,6 +245,7 @@ struct ParkedGlTexture {
 
 impl Drop for RendererImpl {
     fn drop(&mut self) {
+        self.release_capture_pbos();
         self.clear_parked_textures();
     }
 }
@@ -700,6 +711,7 @@ impl RendererImpl {
                 parked_order: VecDeque::new(),
                 parked_bytes: 0,
                 cached_dynamic_textures: None,
+                video_readback: None,
 
                 gl,
             };
@@ -1017,6 +1029,14 @@ impl RendererImpl {
         }
         self.parked_order.clear();
         self.parked_bytes = 0;
+    }
+
+    fn release_capture_pbos(&mut self) {
+        if let Some(pbo) = self.video_readback.take() {
+            unsafe {
+                self.gl.DeleteBuffers(3, pbo.pbos.as_ptr());
+            }
+        }
     }
 
     fn draw_buffer(&mut self, atlas_id: u32, shape: PrimitiveShape, buffer: &[Vertex]) {
@@ -1754,6 +1774,127 @@ impl RendererTrait for RendererImpl {
 
             data.into_boxed_slice()
         }
+    }
+
+    fn capture_pixels_async(&mut self, w: i32, h: i32, dst: &mut Vec<u8>) -> bool {
+        if w <= 0 || h <= 0 {
+            return false
+        }
+        self.flush_queue();
+        let byte_len = (w as usize) * (h as usize) * 4;
+
+        let needs_recreate = match &self.video_readback {
+            Some(pbo) => pbo.width != w || pbo.height != h || pbo.byte_len != byte_len,
+            None => true,
+        };
+        if needs_recreate {
+            self.release_capture_pbos();
+            unsafe {
+                let mut pbos = [0 as GLuint; 3];
+                self.gl.GenBuffers(3, pbos.as_mut_ptr());
+                for &pbo in &pbos {
+                    self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, pbo);
+                    self.gl.BufferData(
+                        gl::PIXEL_PACK_BUFFER,
+                        byte_len as GLsizeiptr,
+                        ptr::null(),
+                        gl::STREAM_READ,
+                    );
+                }
+                self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
+                self.video_readback = Some(VideoReadbackPbo {
+                    pbos,
+                    width: w,
+                    height: h,
+                    byte_len,
+                    write_idx: 0,
+                    queued: 0,
+                });
+            }
+        }
+
+        let Some(pbo) = self.video_readback.as_mut() else {
+            return false
+        };
+        let write_idx = pbo.write_idx;
+        let write_pbo = pbo.pbos[write_idx];
+        let mut drained_oldest = false;
+
+        unsafe {
+            // Queue asynchronous GPU -> PBO readback for the current frame, orphaning the write slot first.
+            self.gl.BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer.fbo);
+            self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, write_pbo);
+            self.gl.BufferData(
+                gl::PIXEL_PACK_BUFFER,
+                byte_len as GLsizeiptr,
+                ptr::null(),
+                gl::STREAM_READ,
+            );
+            self.gl.ReadPixels(0, 0, w, h, gl::RGBA, gl::UNSIGNED_BYTE, ptr::null_mut());
+
+            // Drain oldest PBO once two subsequent frames have been queued ahead of it.
+            if pbo.queued >= 2 {
+                let read_idx = (write_idx + 3 - pbo.queued) % 3;
+                let read_pbo = pbo.pbos[read_idx];
+                dst.resize(byte_len, 0);
+                self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, read_pbo);
+                let mapped = self.gl.MapBuffer(gl::PIXEL_PACK_BUFFER, gl::READ_ONLY);
+                if !mapped.is_null() {
+                    ptr::copy_nonoverlapping(mapped.cast::<u8>(), dst.as_mut_ptr(), byte_len);
+                    self.gl.UnmapBuffer(gl::PIXEL_PACK_BUFFER);
+                } else {
+                    self.gl.GetBufferSubData(
+                        gl::PIXEL_PACK_BUFFER,
+                        0,
+                        byte_len as GLsizeiptr,
+                        dst.as_mut_ptr().cast(),
+                    );
+                }
+                drained_oldest = true;
+            }
+
+            // Always restore PIXEL_PACK_BUFFER to 0 so synchronous get_pixels/stored_pixels aren't affected.
+            self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+
+        if !drained_oldest {
+            pbo.queued += 1;
+        }
+        pbo.write_idx = (write_idx + 1) % 3;
+        drained_oldest
+    }
+
+    fn flush_capture_pixels(&mut self, dst: &mut Vec<u8>) -> bool {
+        let Some(pbo) = self.video_readback.as_mut() else {
+            return false
+        };
+        if pbo.queued == 0 {
+            return false
+        }
+        let read_idx = (pbo.write_idx + 3 - pbo.queued) % 3;
+        let read_pbo = pbo.pbos[read_idx];
+        let byte_len = pbo.byte_len;
+        dst.resize(byte_len, 0);
+        unsafe {
+            self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, read_pbo);
+            let mapped = self.gl.MapBuffer(gl::PIXEL_PACK_BUFFER, gl::READ_ONLY);
+            if !mapped.is_null() {
+                ptr::copy_nonoverlapping(mapped.cast::<u8>(), dst.as_mut_ptr(), byte_len);
+                self.gl.UnmapBuffer(gl::PIXEL_PACK_BUFFER);
+            } else {
+                self.gl.GetBufferSubData(
+                    gl::PIXEL_PACK_BUFFER,
+                    0,
+                    byte_len as GLsizeiptr,
+                    dst.as_mut_ptr().cast(),
+                );
+            }
+            self.gl.BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
+            debug_assert_eq!(self.gl.GetError(), 0);
+        }
+        pbo.queued -= 1;
+        true
     }
 
     fn get_pixels(&self, x: i32, y: i32, w: i32, h: i32) -> Box<[u8]> {
