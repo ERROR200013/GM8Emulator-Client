@@ -9,7 +9,9 @@ use super::*;
             MASK_RIGHT,
             MASK_RIGHT | MASK_JUMP_REPRESS,
             MASK_RIGHT | MASK_JUMP,
-            MASK_RIGHT | MASK_JUMP_CACTUS, // cactus/release while Jump is held!
+            MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT, // dual-shift jump trigger while primary shift stays held
+            MASK_RIGHT | MASK_JUMP_RSHIFT,             // releasing primary shift while RShift stays held
+            MASK_RIGHT | MASK_JUMP_CACTUS,             // cactus/release while Jump is held!
             MASK_RIGHT | MASK_JUMP_REPRESS, // double-jump repress while Jump is already held!
             MASK_RIGHT | MASK_JUMP_TAP,
             MASK_LEFT | MASK_SHOOT_TAP,
@@ -69,6 +71,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
         let (_nx, _ny, nv, ndj, _njh, ngr, nop, _) = phys
             .sim_with_params(
@@ -122,6 +126,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
         let (_nx, _ny, nv, _ndj, _njh, ngr, _nop, _) = phys
             .sim_with_params(&solid_pref, &hazard_pref, None, &[], &[], &[], pw, rel, rw, rh, 32.0, 39.0, 0.0, true, false, 0, None, 0)
@@ -170,6 +176,11 @@ use super::*;
             ],
             static_platforms: Vec::new(),
             static_refreshers: Vec::new(),
+            static_waters: Vec::new(),
+            static_vines: Vec::new(),
+            static_vine_behaviors: Vec::new(),
+            static_grav_arrows: Vec::new(),
+            static_env_effects: Vec::new(),
             standable_ledges: Vec::new(),
             grid_cols: cols,
             grid_rows: rows,
@@ -201,6 +212,13 @@ use super::*;
         assert!(d_mid_plat.is_finite());
         assert!(d_upper_plat < d_mid_plat);
         assert!(d_left_midair > d_upper_plat, "open air shaft must be penalized over real platform climb");
+
+        let mut pickups = analysis;
+        pickups.static_refreshers = vec![[16, 200, 23, 207]];
+        let climb = compute_climb_envelope(cols, rows, &vec![false; cols * rows],
+            &vec![1.0; cols * rows], &[], &[], &pickups, true);
+        assert!(climb[19 * cols + 2], "pickup permits a short air jump");
+        assert!(!climb[10 * cols + 2], "pickup cannot grant a full pair of jumps");
     }
 
     #[test]
@@ -263,6 +281,11 @@ use super::*;
             static_solids: solids,
             static_platforms: Vec::new(),
             static_refreshers: Vec::new(),
+            static_waters: Vec::new(),
+            static_vines: Vec::new(),
+            static_vine_behaviors: Vec::new(),
+            static_grav_arrows: Vec::new(),
+            static_env_effects: Vec::new(),
             standable_ledges: ledges,
             grid_cols: cols,
             grid_rows: rows,
@@ -329,8 +352,58 @@ use super::*;
         assert!(!is_warp_object_name("oloadingfadedoor"));
         assert!(!is_warp_object_name("o_backtoexit"));
         assert!(is_non_mechanic_object_name("o_venussave"));
+        assert!(is_non_mechanic_object_name("o_intromessagetrigger"));
+        assert!(!is_non_mechanic_object_name("o_buttontrigger"));
         assert!(is_mechanic_object_name("objbutton"));
         assert!(!crate::game::recording::overlay::is_hazard_name("bulletblock"));
+    }
+
+    #[test]
+    fn cultured_hub_entrances_are_not_decorative_props() {
+        assert!(is_up_activated_entry_name("oHubTeleporter"));
+        assert!(is_warp_object_name("ohubteleporter"));
+        for prop in ["ohubpainting", "o_stagenumber", "ohubpressup", "ohubwoodendoor", "ohublockdoor"] {
+            assert!(!is_warp_object_name(prop), "{prop} must not be a warp");
+        }
+        assert!(is_warp_object_name("oroomswitch"));
+        let first = DetectedObjectTarget { object_index: 1590, name: "oHubTeleporter".to_owned(), bbox: [2720, 300, 2784, 350], center: (2752.0, 325.0) };
+        let second = DetectedObjectTarget { bbox: [5952, 300, 6016, 350], center: (5984.0, 325.0), ..first.clone() };
+        assert_ne!(first.goal_mode(275), second.goal_mode(275));
+        assert_ne!(first.goal_mode(275), first.goal_mode(276));
+    }
+
+    #[test]
+    fn explore_heatmap_accumulates_revisited_cells_and_ignores_outside_positions() {
+        let mut hm = BruteHeatmapSnapshot::for_explore(275, 6400, 608).unwrap();
+        assert_eq!((hm.room_id, hm.cell_px, hm.cols, hm.rows), (275, 1, 6400, 608));
+        hm.record_visit(8.0, 7.0, 6400, 608);
+        hm.record_visit(8.9, 7.9, 6400, 608);
+        hm.record_visit(-0.1, 0.0, 6400, 608);
+        hm.record_visit(6400.0, 0.0, 6400, 608);
+        hm.record_visit(f64::NAN, 0.0, 6400, 608);
+        assert_eq!(hm.row_span(7), (8, 9));
+        let index = 7 * hm.cols + 8;
+        assert_eq!((hm.counts[index + 1], hm.counts[index], hm.max_count), (0, 2, 2));
+        assert_eq!(hm.counts.iter().map(|&c| u32::from(c)).sum::<u32>(), 2);
+        hm.counts[index] = u16::MAX;
+        hm.record_visit(8.0, 7.0, 6400, 608);
+        assert_eq!(hm.max_count, u16::MAX);
+        assert!(BruteHeatmapSnapshot::for_explore(275, 100_000, 100_000).unwrap().counts.len() <= 4_194_304);
+    }
+
+    #[test]
+    fn brute_wide_room_state_keys_do_not_alias() {
+        assert!(brute_room_size_supported(6400, 608));
+        assert!(brute_room_size_supported(4096, 4096));
+        assert!(!brute_room_size_supported(8192, 4096));
+        assert!(!brute_room_size_supported(8193, 1));
+        assert!(!brute_room_size_supported(0, 608));
+        let s = BruteState { x: 0, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let keys: HashSet<_> = [-1, 0, 4095, 4096, 6399, 8191]
+            .iter().copied()
+            .map(|x| BruteState { x, ..s }.state_key(10, false, true))
+            .collect();
+        assert_eq!(keys.len(), 6);
     }
 
     #[test]
@@ -367,6 +440,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
 
         // (a) Rising from below passes through the one-way platform cleanly
@@ -487,6 +562,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
 
         // 1. Direct corner touch check at player (57.0, 167.0) with djump ALREADY spent (`dj = false`)
@@ -582,6 +659,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
         let goal_bboxes = vec![[40, 20, 56, 36]];
         // Simple Euclidean-to-goal distance map on 1px grid
@@ -666,6 +745,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
         let refreshers = vec![[112, 88, 128, 104], [196, 88, 212, 104]];
 
@@ -775,6 +856,11 @@ use super::*;
             static_solids: vec![[0, 224, 319, 239]],
             static_platforms: Vec::new(),
             static_refreshers: Vec::new(),
+            static_waters: Vec::new(),
+            static_vines: Vec::new(),
+            static_vine_behaviors: Vec::new(),
+            static_grav_arrows: Vec::new(),
+            static_env_effects: Vec::new(),
             platform_obj_flags: Vec::new(),
             refresher_obj_flags: Vec::new(),
             standable_ledges: vec![StandableLedge { x0: 0, x1: 319, y: 224 }],
@@ -3787,9 +3873,10 @@ use super::*;
                     sol.trajectory.len(),
                     sol.mechanics_triggered,
                 );
+                let gl = sol.goal_label.to_ascii_lowercase();
                 assert!(
-                    sol.goal_label.to_ascii_lowercase().contains("owarp"),
-                    "expected warp oWarp, got '{}'",
+                    gl.contains("owarp") || gl.contains("-> 245") || gl.contains("rballoons1"),
+                    "expected warp oWarp or transition into rBalloons1 (245), got '{}'",
                     sol.goal_label
                 );
             },
@@ -3992,8 +4079,8 @@ use super::*;
         }
 
         assert!(
-            sf.active_search.as_ref().is_some_and(|s| s.surrogate_planner.is_some()),
-            "rCatharsis2 must initialize FastSurrogatePlanner"
+            sf.active_search.as_ref().is_some_and(|s| s.bruteforcer.is_some() || s.surrogate_planner.is_some()),
+            "rCatharsis2 must initialize BruteforcerPlanner or FastSurrogatePlanner"
         );
         let t0 = Instant::now();
         let mut next_log_s = 2.0f32;
@@ -4093,6 +4180,8 @@ use super::*;
             vjump_mult: 0.45,
             has_djump: true,
             supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
         };
         let exact_plats = vec![
             ExactPlat { y: 160, sy_i: 151, safe_x0: 10, safe_x1: 180 },
@@ -4161,3 +4250,2915 @@ use super::*;
         assert!(r.get_frame(5).unwrap().inputs.contains(&crate::game::replay::Input::KeyPress(37)));
     }
 
+    #[test]
+    fn surrogate_astar_fast_table_relaxes_shorter_g_and_octile_field_avoids_corner_cutting() {
+        let mut tbl = FastGTable::with_capacity(64);
+        assert!(tbl.insert_if_better(0, 12));
+        assert_eq!(tbl.get(0), 12);
+        assert!(!tbl.insert_if_better(0, 12));
+        assert!(!tbl.insert_if_better(0, 15));
+        assert!(tbl.insert_if_better(0, 9));
+        assert_eq!(tbl.get(0), 9);
+
+        for k in 1u64..3000 {
+            assert!(tbl.insert_if_better(k, ((k % 200) + 1) as u8));
+        }
+        assert_eq!(tbl.get(0), 9);
+        assert_eq!(tbl.get(2500), ((2500 % 200) + 1) as u8);
+        assert_eq!(tbl.get(999_999), u8::MAX);
+
+        // Surrogate Weighted A* solves around an obstacle wall.
+        let rw = 320i32;
+        let rh = 240i32;
+        let pw = (rw as usize) + 1;
+        let mut solid_bits = vec![0u8; (rw * rh) as usize];
+        for y in 160..rh {
+            for x in 0..rw {
+                solid_bits[(y as usize) * (rw as usize) + (x as usize)] = 1;
+            }
+        }
+        for y in 96..160 {
+            for x in 136..152 {
+                solid_bits[(y as usize) * (rw as usize) + (x as usize)] = 1;
+            }
+        }
+        let solid_pref = build_pref_map(&solid_bits, rw as usize, rh as usize);
+        let hazard_pref = vec![0u32; pw * ((rh as usize) + 1)];
+        let phys = SurrogatePhysics {
+            max_speed: 3.0,
+            gravity: 0.4,
+            max_vspeed: 9.0,
+            jump1_v: -8.5,
+            jump2_v: -7.0,
+            vjump_mult: 0.45,
+            has_djump: true,
+            supports_cactus: true,
+            supports_rshift: true,
+            initial_inverted: false,
+        };
+        let rel = [-5, -12, 5, 8];
+        let exact_plats = vec![
+            ExactPlat { y: 160, sy_i: 151, safe_x0: 24, safe_x1: 128 },
+            ExactPlat { y: 160, sy_i: 151, safe_x0: 160, safe_x1: 280 },
+        ];
+        let cw = (rw as usize) / 4;
+        let ch = (rh as usize) / 4;
+        let mut open4 = vec![false; cw * ch];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let x0 = (cx * 4) as i32;
+                let y0 = (cy * 4) as i32;
+                'cell: for dy in 0..4 {
+                    for dx in 0..4 {
+                        if !rect_hit_solid(&solid_pref, pw, rel, rw, rh, x0 + dx, y0 + dy) {
+                            open4[cy * cw + cx] = true;
+                            break 'cell;
+                        }
+                    }
+                }
+            }
+        }
+        // Build octile opt4 field matching FastSurrogatePlanner::ensure_opt_field (including no corner-cutting).
+        let mut dist_u = vec![u32::MAX; cw * ch];
+        let mut buckets: [Vec<usize>; 8] = Default::default();
+        let mut remaining = 0usize;
+        let cy_seed = (151 / 4) as usize;
+        for x in 160..=280 {
+            let cx = (x / 4) as usize;
+            let idx = cy_seed * cw + cx;
+            if open4[idx] && dist_u[idx] == u32::MAX {
+                dist_u[idx] = 0;
+                buckets[0].push(idx);
+                remaining += 1;
+            }
+        }
+        const DIRS: [(i32, i32, u32); 8] = [
+            (-1, 0, 5), (1, 0, 5), (0, -1, 5), (0, 1, 5),
+            (-1, -1, 7), (1, -1, 7), (-1, 1, 7), (1, 1, 7),
+        ];
+        let mut cur_d = 0u32;
+        while remaining > 0 {
+            let b = (cur_d as usize) & 7;
+            if buckets[b].is_empty() {
+                cur_d += 1;
+                continue;
+            }
+            while let Some(idx) = buckets[b].pop() {
+                remaining -= 1;
+                if dist_u[idx] != cur_d {
+                    continue;
+                }
+                let cx = (idx % cw) as i32;
+                let cy = (idx / cw) as i32;
+                for &(dx, dy, w) in &DIRS {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nx >= 0 && ny >= 0 && nx < cw as i32 && ny < ch as i32 {
+                        let nidx = (ny as usize) * cw + (nx as usize);
+                        if !open4[nidx] {
+                            continue;
+                        }
+                        if dx != 0 && dy != 0 {
+                            let c1 = (cy as usize) * cw + (nx as usize);
+                            let c2 = (ny as usize) * cw + (cx as usize);
+                            if !open4[c1] && !open4[c2] {
+                                continue;
+                            }
+                        }
+                        let nd = cur_d + w;
+                        if nd < dist_u[nidx] {
+                            dist_u[nidx] = nd;
+                            buckets[(nd as usize) & 7].push(nidx);
+                            remaining += 1;
+                        }
+                    }
+                }
+            }
+            cur_d += 1;
+        }
+        let opt_field: Vec<f32> = dist_u
+            .into_iter()
+            .map(|d| if d == u32::MAX { f32::INFINITY } else { (d as f32) * 0.8 })
+            .collect();
+
+        let map_ref = SurrogateMapRef {
+            phys: &phys,
+            rw,
+            rh,
+            pw,
+            rel,
+            solid_pref: &solid_pref,
+            hazard_pref: &hazard_pref,
+            plat_pref: &[],
+            static_platforms: &[],
+            static_refreshers: &[],
+            exact_plats: &exact_plats,
+            goal_id: 2,
+            goal_bboxes: &[[260, 140, 276, 160]],
+            goal_center: (268.0, 150.0),
+            cw,
+            ch,
+        };
+        let init = vec![(80.0, 151.0, 0.0, true, false, true)];
+        let (win_astar, exp_astar) = FastSurrogatePlanner::run_weighted_astar_opt4(
+            &map_ref,
+            &init,
+            1,
+            Some(&opt_field),
+            40_000,
+            100,
+            false,
+            None,
+            0,
+            1.30,
+        );
+        let (_, seq, _, _) = win_astar.expect("Weighted A* must clear wall to right platform");
+        assert!(exp_astar < 5_000, "exp_astar too high: {}", exp_astar);
+        assert!(seq.len() <= 55, "path should be concise, got {}f", seq.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_tomodati_save1() {
+        use std::path::PathBuf;
+        let exe_path = PathBuf::from(r"D:\Fangames\I Wanna Beat The Tomodati\I Wanna Beat The Tomodati.exe");
+        let save_path = PathBuf::from(r"C:\TAS Emulator\projects\I wanna beat the tomodati\save1.bin");
+        if !exe_path.exists() || !save_path.exists() {
+            println!("MISSING FILES: exe={} save={}", exe_path.exists(), save_path.exists());
+            return;
+        }
+        let orig_cwd = std::env::current_dir().ok();
+        let temp_dir = std::env::temp_dir().join("opengmk_diag_tomodati_save1");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut exe_bytes = std::fs::read(&exe_path).expect("read exe");
+        let assets = gm8exe::reader::from_exe(&mut exe_bytes, None::<fn(&str)>, false, true).expect("parse exe");
+        let mut game = crate::game::Game::launch(
+            assets,
+            exe_path,
+            Vec::new(),
+            Some(temp_dir.clone()),
+            encoding_rs::SHIFT_JIS,
+            false,
+            0,
+            None,
+            crate::game::PlayType::Record,
+        )
+        .expect("launch game");
+
+        let save = crate::game::savestate::SaveState::from_file(
+            &save_path,
+            &mut crate::game::savestate::Buffer::new(),
+        )
+        .expect("load save1.bin");
+        let (rep, game_renderer_state) = save.load_into(&mut game);
+        let ui_renderer_state = game.renderer.state();
+
+        let record_settings = RecordSettings::load_or_default(std::path::Path::new(r"C:\TAS Emulator"));
+        let mut proj_cfg = ProjectConfig::from_file_or_default(&temp_dir.join("project.cfg"));
+        proj_cfg.current_frame = rep.frame_count();
+        let mut classifier = ObjectClassifier::new();
+        let mut sf = ShortcutFinderState::new();
+
+        sf.start_scan(
+            &mut game,
+            &game_renderer_state,
+            &ui_renderer_state,
+            &proj_cfg,
+            &mut classifier,
+            &record_settings,
+            false,
+            Language::English,
+        );
+
+        if let Some(an) = &sf.last_analysis {
+            println!(
+                "ANALYSIS: room_id={} room_name='{}' size={}x{} start={:?} bbox_rel={:?} moving_haz={} moving_solid={} has_moving_warps={} static_solids={} static_platforms={} static_refreshers={} standable_ledges={} open_edges={:?}",
+                an.room_id,
+                an.room_name,
+                an.room_w,
+                an.room_h,
+                an.player_start,
+                an.player_bbox_rel,
+                an.moving_hazard_count,
+                an.moving_solid_count,
+                an.has_moving_warps,
+                an.static_solids.len(),
+                an.static_platforms.len(),
+                an.static_refreshers.len(),
+                an.standable_ledges.len(),
+                an.open_edges,
+            );
+            println!("WARPS ({}):", an.warps_and_exits.len());
+            for w in &an.warps_and_exits {
+                println!("  warp oid={} name='{}' bbox={:?}", w.object_index, w.name, w.bbox);
+            }
+            println!("MECHANICS ({}):", an.mechanics.len());
+            for m in &an.mechanics {
+                println!("  mech oid={} name='{}' bbox={:?}", m.object_index, m.name, m.bbox);
+            }
+        } else {
+            println!("ANALYSIS IS NONE!");
+        }
+
+        {
+            #[allow(clippy::type_complexity)]
+            let mut by_oid: std::collections::BTreeMap<
+                i32,
+                (String, HitboxCategory, bool, bool, usize, Vec<[i32; 4]>, bool),
+            > = std::collections::BTreeMap::new();
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                let oid = inst.object_index.get();
+                let name = game
+                    .assets
+                    .objects
+                    .get_asset(oid)
+                    .map(|o| o.name.decode(game.encoding).into_owned())
+                    .unwrap_or_else(|| format!("obj_{}", oid));
+                let cat = classifier.category_of(oid);
+                let solid = inst.solid.get();
+                let vis = inst.visible.get();
+                let mask_id = {
+                    let m = inst.mask_index.get();
+                    if m >= 0 { m } else { inst.sprite_index.get() }
+                };
+                let spr = game.assets.sprites.get_asset(mask_id).map(|s| s.as_ref());
+                let bb = compute_gm8_bbox_i32(inst, spr);
+                let is_mov = inst.hspeed.get().into_inner().abs() > 1e-4
+                    || inst.vspeed.get().into_inner().abs() > 1e-4
+                    || sf.last_analysis.as_ref().is_some_and(|a| a.baseline_moving_ids.contains(&inst.id.get()));
+                let entry = by_oid.entry(oid).or_insert_with(|| (name, cat, solid, vis, 0, Vec::new(), false));
+                entry.4 += 1;
+                entry.6 |= is_mov;
+                if let Some(b) = bb {
+                    if entry.5.len() < 3 {
+                        entry.5.push(b);
+                    }
+                }
+            }
+            println!("UNIQUE OBJECTS ({}):", by_oid.len());
+            for (oid, (name, cat, solid, vis, cnt, bbs, mov)) in &by_oid {
+                println!(
+                    "  oid={:4} cnt={:3} cat={:<7?} solid={:<5} vis={:<5} mov={:<5} name='{}' bb={:?}",
+                    oid, cnt, cat, solid, vis, mov, name, bbs
+                );
+            }
+        }
+
+        if let Some(s) = &sf.active_search {
+            println!(
+                "SEARCH INIT: initial_heur={:.1} brute_some={} surrogate_some={}",
+                s.initial_heur_px,
+                s.bruteforcer.is_some(),
+                s.surrogate_planner.is_some(),
+            );
+            if let Some(bp) = &s.bruteforcer {
+                println!(
+                    "BRUTEFORCER INIT: root_h={:.1}f goals={} vines={} grav_arrows={} platforms={} refreshers={}",
+                    bp.initial_h_frames,
+                    bp.map.goal_pixels.len(),
+                    bp.map.has_vines,
+                    bp.map.has_grav_arrows,
+                    bp.map.platforms.len(),
+                    bp.map.refreshers_origin_bboxes.len(),
+                );
+            }
+        } else {
+            panic!("ACTIVE SEARCH IS NONE! status={:?}", std::mem::discriminant(&sf.status));
+        }
+
+        if false { if let Some(s) = sf.active_search.as_mut() {
+            use crate::math::Real;
+            let vks = s.vks;
+            let mouse_pos = s.initial_mouse_pos;
+            let an = sf.last_analysis.clone().expect("analysis");
+            let root_snap = FastSearchSnapshot::capture(&game);
+
+            // --- PROBE 1: Player & Spike Object / Sprite / Collider Inspection ---
+            println!("\n=== PROBE 1: PLAYER & SPIKE INSPECTION ===");
+            let find_player_h = |g: &Game| -> Option<usize> {
+                let mut it = g.room.instance_list.iter_by_drawing();
+                while let Some(h) = it.next(&g.room.instance_list) {
+                    if g.room.instance_list.get(h).object_index.get() == 0 {
+                        return Some(h);
+                    }
+                }
+                None
+            };
+            if let Some(pobj) = game.assets.objects.get_asset(0) {
+                println!("PLAYER (oid=0) EVENTS:");
+                for ev_type in 0..12 {
+                    if !pobj.events[ev_type].is_empty() {
+                        let mut keys: Vec<u32> = pobj.events[ev_type].keys().copied().collect();
+                        keys.sort_unstable();
+                        if ev_type == 4 {
+                            let names: Vec<String> = keys
+                                .iter()
+                                .map(|&k| {
+                                    let n = game
+                                        .assets
+                                        .objects
+                                        .get_asset(k as i32)
+                                        .map(|o| o.name.decode(game.encoding).into_owned())
+                                        .unwrap_or_else(|| "?".to_owned());
+                                    format!("{}({})", k, n)
+                                })
+                                .collect();
+                            println!("  ev_type=4 (Collision): {:?}", names);
+                        } else {
+                            println!("  ev_type={}: keys={:?}", ev_type, keys);
+                        }
+                    }
+                }
+            }
+            if let Some(ph) = find_player_h(&game) {
+                let pi = game.room.instance_list.get(ph);
+                println!(
+                    "PLAYER BUILTIN: x={} y={} spr={} mask={} xscale={} yscale={} angle={} grav={} grav_dir={} fric={} solid={}",
+                    pi.x.get(),
+                    pi.y.get(),
+                    pi.sprite_index.get(),
+                    pi.mask_index.get(),
+                    pi.image_xscale.get(),
+                    pi.image_yscale.get(),
+                    pi.image_angle.get(),
+                    pi.gravity.get(),
+                    pi.gravity_direction.get(),
+                    pi.friction.get(),
+                    pi.solid.get(),
+                );
+                let fields_ref = pi.fields.borrow();
+                let mut fentries: Vec<(usize, String)> = fields_ref
+                    .iter()
+                    .map(|(&fid, val)| {
+                        let fname = game
+                            .compiler
+                            .get_field_name(fid)
+                            .unwrap_or_else(|| format!("field_{}", fid));
+                        let vstr = match val {
+                            crate::instance::Field::Single(v) => format!("{:?}", v),
+                            crate::instance::Field::Array(m) => format!("Array(len={})", m.len()),
+                        };
+                        (fid, format!("{}={}", fname, vstr))
+                    })
+                    .collect();
+                fentries.sort_by_key(|e| e.0);
+                println!(
+                    "PLAYER CUSTOM FIELDS ({}): {:?}",
+                    fentries.len(),
+                    fentries.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+                );
+                let pmask_id = resolve_player_mask_sprite(&game, pi, &classifier, record_settings.player_mask_override);
+                if let Some(pspr) = game.assets.sprites.get_asset(pmask_id).map(|x| x.as_ref()) {
+                    println!(
+                        "PLAYER MASK SPRITE id={}: {}x{} origin=({},{}) bbox=[{}..{}, {}..{}] per_frame={} colliders={}",
+                        pmask_id,
+                        pspr.width,
+                        pspr.height,
+                        pspr.origin_x,
+                        pspr.origin_y,
+                        pspr.bbox_left,
+                        pspr.bbox_right,
+                        pspr.bbox_top,
+                        pspr.bbox_bottom,
+                        pspr.per_frame_colliders,
+                        pspr.colliders.len(),
+                    );
+                    if let Some(col) = pspr.colliders.first() {
+                        let mut false_cnt = 0usize;
+                        for cy in col.bbox_top..=col.bbox_bottom {
+                            for cx in col.bbox_left..=col.bbox_right {
+                                if !col.data[(cy as usize) * (col.width as usize) + (cx as usize)] {
+                                    false_cnt += 1;
+                                }
+                            }
+                        }
+                        println!("  player collider transparent_inside_bbox={}", false_cnt);
+                        if col.width <= 40 && col.height <= 40 {
+                            for cy in 0..col.height {
+                                let mut row = String::with_capacity(col.width as usize);
+                                for cx in 0..col.width {
+                                    row.push(if col.data[(cy as usize) * (col.width as usize) + (cx as usize)] {
+                                        '#'
+                                    } else {
+                                        '.'
+                                    });
+                                }
+                                println!("  pmask y={:2}: {}", cy, row);
+                            }
+                        }
+                    }
+                }
+            }
+            for &(oid, label) in &[(14, "spikeUp"), (15, "spikeDown"), (16, "spikeLeft"), (17, "spikeRight")] {
+                let mut found_spr: Option<i32> = None;
+                let mut it = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = it.next(&game.room.instance_list) {
+                    let inst = game.room.instance_list.get(h);
+                    if inst.object_index.get() == oid {
+                        let m = inst.mask_index.get();
+                        found_spr = Some(if m >= 0 { m } else { inst.sprite_index.get() });
+                        break;
+                    }
+                }
+                if let Some(sid) = found_spr {
+                    if let Some(spr) = game.assets.sprites.get_asset(sid).map(|x| x.as_ref()) {
+                        println!(
+                            "{} (oid={}) spr_id={}: {}x{} origin=({},{}) bbox=[{}..{}, {}..{}] per_frame={} colliders={}",
+                            label, oid, sid, spr.width, spr.height, spr.origin_x, spr.origin_y,
+                            spr.bbox_left, spr.bbox_right, spr.bbox_top, spr.bbox_bottom,
+                            spr.per_frame_colliders, spr.colliders.len()
+                        );
+                        if let Some(col) = spr.colliders.first() {
+                            let solid_cnt = col.data.iter().filter(|&&b| b).count();
+                            let cw = col.width as usize;
+                            let p00 = col.data.get(0).copied().unwrap_or(false);
+                            let p31_0 = col.data.get(31).copied().unwrap_or(false);
+                            let p0_31 = col.data.get(31 * cw).copied().unwrap_or(false);
+                            let p31_31 = col.data.get(31 * cw + 31).copied().unwrap_or(false);
+                            println!(
+                                "  col {}x{} solid_cnt={} corners[(0,0)={}, (31,0)={}, (0,31)={}, (31,31)={}]",
+                                col.width, col.height, solid_cnt, p00, p31_0, p0_31, p31_31
+                            );
+                            if (oid == 14 || oid == 15) && col.width <= 32 && col.height <= 32 {
+                                for cy in 0..col.height {
+                                    let mut row = String::with_capacity(col.width as usize);
+                                    for cx in 0..col.width {
+                                        row.push(if col.data[(cy as usize) * cw + (cx as usize)] { '#' } else { '.' });
+                                    }
+                                    println!("  {} y={:2}: {}", label, cy, row);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut scaled_cnt = 0usize;
+                let mut samples = Vec::new();
+                let mut it = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = it.next(&game.room.instance_list) {
+                    let inst = game.room.instance_list.get(h);
+                    let oid = inst.object_index.get();
+                    if classifier.category_of(oid) == HitboxCategory::Hazard {
+                        let xs = inst.image_xscale.get().into_inner();
+                        let ys = inst.image_yscale.get().into_inner();
+                        let ang = inst.image_angle.get().into_inner();
+                        if (xs - 1.0).abs() > 1e-4 || (ys - 1.0).abs() > 1e-4 || ang.abs() > 1e-4 {
+                            scaled_cnt += 1;
+                            if samples.len() < 5 {
+                                samples.push((oid, inst.x.get().into_inner(), inst.y.get().into_inner(), xs, ys, ang));
+                            }
+                        }
+                    }
+                }
+                println!("HAZARDS with non-unit scale/angle: count={} samples={:?}", scaled_cnt, samples);
+            }
+
+            // --- PROBE 2: Real Engine vs Surrogate 1px Collision Parity Diff ---
+            if let Some(sp) = s.surrogate_planner.as_ref() {
+                println!("\n=== PROBE 2: REAL vs SURROGATE 1px COLLISION PARITY (x=55..=210, y=43..=97) ===");
+                let mut haz_handles = Vec::new();
+                let mut sol_handles = Vec::new();
+                let mut it = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = it.next(&game.room.instance_list) {
+                    let inst = game.room.instance_list.get(h);
+                    let ix = inst.x.get().into_inner();
+                    let iy = inst.y.get().into_inner();
+                    if ix <= 260.0 && iy <= 160.0 {
+                        let oid = inst.object_index.get();
+                        if matches!(oid, 14 | 15 | 16 | 17) || classifier.category_of(oid) == HitboxCategory::Hazard {
+                            haz_handles.push(h);
+                        } else if oid == 1 {
+                            sol_handles.push(h);
+                        }
+                    }
+                }
+                if let Some(ph) = find_player_h(&game) {
+                    let mut haz_diff_surr_only = Vec::new();
+                    let mut haz_diff_real_only = Vec::new();
+                    let mut sol_diff_surr_only = Vec::new();
+                    let mut sol_diff_real_only = Vec::new();
+                    for y in 43..=97i32 {
+                        for x in 55..=210i32 {
+                            let pi = game.room.instance_list.get(ph);
+                            pi.x.set(Real::from(x));
+                            pi.y.set(Real::from(y));
+                            pi.bbox_is_stale.set(true);
+                            let real_haz = haz_handles.iter().any(|&hh| game.check_collision(ph, hh));
+                            let real_sol = sol_handles.iter().any(|&sh| game.check_collision(ph, sh));
+                            let surr_haz = super::surrogate::rect_hit_hazard(&sp.hazard_pref, sp.pw, sp.rel, sp.rw, sp.rh, x, y);
+                            let surr_sol = super::surrogate::rect_hit_solid(&sp.solid_pref, sp.pw, sp.rel, sp.rw, sp.rh, x, y);
+                            if surr_haz && !real_haz {
+                                haz_diff_surr_only.push((x, y));
+                            }
+                            if real_haz && !surr_haz {
+                                haz_diff_real_only.push((x, y));
+                            }
+                            if surr_sol && !real_sol {
+                                sol_diff_surr_only.push((x, y));
+                            }
+                            if real_sol && !surr_sol {
+                                sol_diff_real_only.push((x, y));
+                            }
+                        }
+                    }
+                    println!(
+                        "DIFFS: haz_surr_only={} haz_real_only={} sol_surr_only={} sol_real_only={}",
+                        haz_diff_surr_only.len(),
+                        haz_diff_real_only.len(),
+                        sol_diff_surr_only.len(),
+                        sol_diff_real_only.len()
+                    );
+                    if !haz_diff_surr_only.is_empty() {
+                        println!("  haz_surr_only[..20]: {:?}", &haz_diff_surr_only[..haz_diff_surr_only.len().min(20)]);
+                    }
+                    if !haz_diff_real_only.is_empty() {
+                        println!("  haz_real_only[..20]: {:?}", &haz_diff_real_only[..haz_diff_real_only.len().min(20)]);
+                    }
+                    if !sol_diff_surr_only.is_empty() {
+                        println!("  sol_surr_only[..20]: {:?}", &sol_diff_surr_only[..sol_diff_surr_only.len().min(20)]);
+                    }
+                    if !sol_diff_real_only.is_empty() {
+                        println!("  sol_real_only[..20]: {:?}", &sol_diff_real_only[..sol_diff_real_only.len().min(20)]);
+                    }
+                    let spots = [
+                        (58, 87), (59, 87), (60, 87), (99, 87), (100, 87), (101, 87),
+                        (122, 87), (123, 87), (124, 87), (196, 87), (197, 87),
+                    ];
+                    for &(sx, sy) in &spots {
+                        let pi = game.room.instance_list.get(ph);
+                        pi.x.set(Real::from(sx));
+                        pi.y.set(Real::from(sy));
+                        pi.bbox_is_stale.set(true);
+                        let rhaz = haz_handles.iter().any(|&hh| game.check_collision(ph, hh));
+                        let rsol = sol_handles.iter().any(|&sh| game.check_collision(ph, sh));
+                        let shaz = super::surrogate::rect_hit_hazard(&sp.hazard_pref, sp.pw, sp.rel, sp.rw, sp.rh, sx, sy);
+                        let ssol = super::surrogate::rect_hit_solid(&sp.solid_pref, sp.pw, sp.rel, sp.rw, sp.rh, sx, sy);
+                        println!(
+                            "  spot ({:3},{:2}): real_haz={:<5} surr_haz={:<5} | real_sol={:<5} surr_sol={:<5}",
+                            sx, sy, rhaz, shaz, rsol, ssol
+                        );
+                    }
+                }
+                root_snap.restore(&mut game);
+            }
+
+            // --- PROBE 3: Real Engine vs Surrogate Frame-by-Frame Trajectory Parity ---
+            if let Some(sp) = s.surrogate_planner.as_ref() {
+                println!("\n=== PROBE 3: REAL vs SURROGATE TRAJECTORY PARITY ===");
+                let prev_vfs = game.virtual_fs;
+                let prev_spec = game.speculative_sim;
+                let prev_sup_d = game.renderer.set_suppress_draws(true);
+                let prev_sup_a = game.audio.set_suppress_output(true);
+                game.virtual_fs = true;
+                game.speculative_sim = true;
+
+                let run_seq_cmp = |g: &mut Game, label: &str, masks: &[u16]| {
+                    println!("-- {} (len={}) --", label, masks.len());
+                    root_snap.restore(g);
+                    let mut hw = read_held_mask_from_game(g, &vks);
+                    let s0 = fast_step_check(g, &classifier, record_settings.player_mask_override, &an).unwrap();
+                    let mut sx = s0.x;
+                    let mut sy = s0.y;
+                    let mut sv = s0.vspeed;
+                    let mut sdj = s0.djump.unwrap_or(1.0) > 0.0;
+                    let mut sjh = (hw & MASK_JUMP) != 0;
+                    let mut s_alive = true;
+                    let mut r_alive = true;
+                    let mut rx = s0.x;
+                    let mut ry = s0.y;
+                    let mut rv = s0.vspeed;
+                    let mut rdj = s0.djump;
+                    for (fi, &m) in masks.iter().enumerate() {
+                        if r_alive {
+                            let (fr, nh) = build_frame_from_mask(hw, m, &vks, mouse_pos);
+                            hw = nh;
+                            if !step_sim_frame(g, &fr)
+                                || g.room.id != an.room_id
+                                || has_death_obj_only(g, &an.death_obj_flags)
+                            {
+                                r_alive = false;
+                            } else if let Some(si) = fast_step_check(g, &classifier, record_settings.player_mask_override, &an) {
+                                rx = si.x;
+                                ry = si.y;
+                                rv = si.vspeed;
+                                rdj = si.djump;
+                            } else {
+                                r_alive = false;
+                            }
+                        }
+                        if s_alive {
+                            if let Some((nx, ny, nv, ndj, njh, _, _, _)) = sp.sim_step(sx, sy, sv, sdj, sjh, m, None, 0) {
+                                sx = nx;
+                                sy = ny;
+                                sv = nv;
+                                sdj = ndj;
+                                sjh = njh;
+                            } else {
+                                s_alive = false;
+                            }
+                        }
+                        println!(
+                            "  f={:2} m={:#04x} | real=({:6.2},{:6.2},v={:6.2},dj={:?},alive={:<5}) | surr=({:6.2},{:6.2},v={:6.2},dj={:<5},alive={:<5}) | diff=({:+.3},{:+.3},{:+.3})",
+                            fi, m, rx, ry, rv, rdj, r_alive, sx, sy, sv, sdj, s_alive, rx - sx, ry - sy, rv - sv
+                        );
+                    }
+                };
+
+                let mut seq_a = vec![MASK_RIGHT; 3];
+                seq_a.extend(std::iter::repeat(MASK_JUMP | MASK_RIGHT).take(4));
+                seq_a.extend(std::iter::repeat(MASK_RIGHT).take(20));
+                run_seq_cmp(&mut game, "Sequence A (tap-jump)", &seq_a);
+
+                let mut seq_b = vec![MASK_RIGHT; 3];
+                seq_b.extend(std::iter::repeat(MASK_JUMP | MASK_RIGHT).take(10));
+                seq_b.extend(std::iter::repeat(MASK_RIGHT).take(12));
+                run_seq_cmp(&mut game, "Sequence B (ceiling bonk)", &seq_b);
+
+                for &test_x in &[100.0f64, 123.0f64] {
+                    root_snap.restore(&mut game);
+                    if let Some(ph) = find_player_h(&game) {
+                        let pi = game.room.instance_list.get(ph);
+                        pi.x.set(Real::from(test_x));
+                        pi.y.set(Real::from(87.0));
+                        pi.bbox_is_stale.set(true);
+                    }
+                    let hw = read_held_mask_from_game(&game, &vks);
+                    let (fr, _) = build_frame_from_mask(hw, MASK_JUMP | MASK_RIGHT, &vks, mouse_pos);
+                    let ok = step_sim_frame(&mut game, &fr)
+                        && game.room.id == an.room_id
+                        && !has_death_obj_only(&game, &an.death_obj_flags);
+                    let si = fast_step_check(&game, &classifier, record_settings.player_mask_override, &an);
+                    println!(
+                        "REAL 1-FRAME JUMP from ({:.0}, 87): ok={} si={:?}",
+                        test_x,
+                        ok,
+                        si.as_ref().map(|v| (v.x, v.y, v.vspeed, v.djump))
+                    );
+                }
+
+                root_snap.restore(&mut game);
+                game.virtual_fs = prev_vfs;
+                game.speculative_sim = prev_spec;
+                let _ = game.renderer.set_suppress_draws(prev_sup_d);
+                let _ = game.audio.set_suppress_output(prev_sup_a);
+            }
+
+            // --- PROBE 4: Surrogate EP 0 Reachable Frontier (pack_key vs fine key) ---
+            if let Some(sp) = s.surrogate_planner.as_ref() {
+                use super::surrogate::FastGTable;
+                use std::collections::{HashSet, VecDeque};
+                println!("\n=== PROBE 4: SURROGATE EP 0 REACHABLE FRONTIER (max_exp=100k, max_depth=80) ===");
+                let ep0 = sp.exact_plats[0];
+                let sy = f64::from(ep0.y) - sp.stand_y_off;
+                let starts: Vec<(f64, f64, f64, bool, bool, bool)> = sp
+                    .starts_for_ep(0, 0)
+                    .into_iter()
+                    .map(|sx| (sx, sy, 0.0, true, false, true))
+                    .collect();
+
+                // Pass A: pack_key + FastGTable
+                {
+                    let mut vis = FastGTable::with_capacity(16384);
+                    let mut q: VecDeque<(f64, f64, f64, bool, bool, bool, bool, u64, u8, i8)> = VecDeque::new();
+                    let mut best: Vec<(f64, f64, f64, bool, bool, bool, u8)> = Vec::new();
+                    for &(sx, sy0, sv, sdj, sjh, sgr) in &starts {
+                        let on_p = sp.is_on_plat_top(super::surrogate::gm8_round(sx), super::surrogate::gm8_round(sy0))
+                            || sp.is_touching_plat(super::surrogate::gm8_round(sx), super::surrogate::gm8_round(sy0));
+                        let k = super::surrogate::FastSurrogatePlanner::pack_key(sx, sy0, sv, sdj, sjh, sgr, on_p, 0);
+                        if vis.insert_if_better(k, 0) {
+                            q.push_back((sx, sy0, sv, sdj, sjh, sgr, on_p, 0, 0, 0));
+                            best.push((sx, sy0, sv, sdj, sjh, sgr, 0));
+                        }
+                    }
+                    let mut exp = 0usize;
+                    let mut act_buf = [0u16; 18];
+                    while let Some((x, y, v, dj, jh, gr, on_p, used_r, d, pdir)) = q.pop_front() {
+                        if exp >= 100_000 {
+                            break;
+                        }
+                        exp += 1;
+                        if d >= 80 {
+                            continue;
+                        }
+                        let cnt = sp.fill_actions(gr, jh, dj, v < -1.0, on_p, pdir, &mut act_buf);
+                        for ai in 0..cnt {
+                            let m = act_buf[ai];
+                            if let Some((nx, ny, nv, ndj, njh, ngr, non_p, n_used)) = sp.sim_step(x, y, v, dj, jh, m, None, used_r) {
+                                let nd = d + 1;
+                                let k = super::surrogate::FastSurrogatePlanner::pack_key(nx, ny, nv, ndj, njh, ngr, non_p, n_used);
+                                if vis.insert_if_better(k, nd) {
+                                    let ndir = super::surrogate::mask_horiz_dir(m);
+                                    let next_dir = if ndir != 0 { ndir } else { pdir };
+                                    q.push_back((nx, ny, nv, ndj, njh, ngr, non_p, n_used, nd, next_dir));
+                                    best.push((nx, ny, nv, ndj, njh, ngr, nd));
+                                }
+                            }
+                        }
+                    }
+                    best.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    println!("BFS pack_key: exp={} visited={} top8 rightmost:", exp, best.len());
+                    for t in best.iter().take(8) {
+                        println!("  x={:6.2} y={:6.2} v={:6.2} dj={:<5} jh={:<5} gr={:<5} d={}", t.0, t.1, t.2, t.3, t.4, t.5, t.6);
+                    }
+                }
+
+                // Pass B: fine key (1px x, 0.1px y, 0.1 v)
+                {
+                    let mut vis: HashSet<(i32, i32, i32, bool, bool, bool)> = HashSet::with_capacity(65536);
+                    let mut q: VecDeque<(f64, f64, f64, bool, bool, bool, bool, u64, u8, i8)> = VecDeque::new();
+                    let mut best: Vec<(f64, f64, f64, bool, bool, bool, u8)> = Vec::new();
+                    for &(sx, sy0, sv, sdj, sjh, sgr) in &starts {
+                        let on_p = sp.is_touching_plat(super::surrogate::gm8_round(sx), super::surrogate::gm8_round(sy0));
+                        let k = (super::surrogate::gm8_round(sx), (sy0 * 10.0).round() as i32, (sv * 10.0).round() as i32, sdj, sjh, sgr);
+                        if vis.insert(k) {
+                            q.push_back((sx, sy0, sv, sdj, sjh, sgr, on_p, 0, 0, 0));
+                            best.push((sx, sy0, sv, sdj, sjh, sgr, 0));
+                        }
+                    }
+                    let mut exp = 0usize;
+                    let mut act_buf = [0u16; 18];
+                    while let Some((x, y, v, dj, jh, gr, on_p, used_r, d, pdir)) = q.pop_front() {
+                        if exp >= 100_000 {
+                            break;
+                        }
+                        exp += 1;
+                        if d >= 80 {
+                            continue;
+                        }
+                        let cnt = sp.fill_actions(gr, jh, dj, v < -1.0, on_p, pdir, &mut act_buf);
+                        for ai in 0..cnt {
+                            let m = act_buf[ai];
+                            if let Some((nx, ny, nv, ndj, njh, ngr, non_p, n_used)) = sp.sim_step(x, y, v, dj, jh, m, None, used_r) {
+                                let nd = d + 1;
+                                let k = (super::surrogate::gm8_round(nx), (ny * 10.0).round() as i32, (nv * 10.0).round() as i32, ndj, njh, ngr);
+                                if vis.insert(k) {
+                                    let ndir = super::surrogate::mask_horiz_dir(m);
+                                    let next_dir = if ndir != 0 { ndir } else { pdir };
+                                    q.push_back((nx, ny, nv, ndj, njh, ngr, non_p, n_used, nd, next_dir));
+                                    best.push((nx, ny, nv, ndj, njh, ngr, nd));
+                                }
+                            }
+                        }
+                    }
+                    best.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    println!("BFS fine_key: exp={} visited={} top8 rightmost:", exp, best.len());
+                    for t in best.iter().take(8) {
+                        println!("  x={:6.2} y={:6.2} v={:6.2} dj={:<5} jh={:<5} gr={:<5} d={}", t.0, t.1, t.2, t.3, t.4, t.5, t.6);
+                    }
+                }
+            }
+
+            // --- PROBE 5: Room Traversal-Order Pairs Check ---
+            if let Some(sp) = s.surrogate_planner.as_mut() {
+                println!("\n=== PROBE 5: TRAVERSAL-ORDER PAIRS (1px, w_h=1.3, w_g=3.0, 150k, d=160) ===");
+                let pairs = [
+                    (0usize, 1usize), (1, 2), (2, 3), (3, 4), (4, 5), (5, 7), (7, 6), (6, 8),
+                    (8, 9), (9, 10), (10, 11), (11, 12), (12, 13), (13, 14), (14, 15), (15, 16),
+                ];
+                for &(u, v) in &pairs {
+                    if u < sp.exact_plats.len() && v < sp.exact_plats.len() {
+                        let epu = sp.exact_plats[u];
+                        let epv = sp.exact_plats[v];
+                        let dx_gap = if epv.safe_x0 > epu.safe_x1 {
+                            epv.safe_x0 - epu.safe_x1
+                        } else if epu.safe_x0 > epv.safe_x1 {
+                            epu.safe_x0 - epv.safe_x1
+                        } else {
+                            0
+                        };
+                        let sy = f64::from(epu.y) - sp.stand_y_off;
+                        let initu: Vec<(f64, f64, f64, bool, bool, bool)> = sp
+                            .starts_for_ep(u, 0)
+                            .into_iter()
+                            .map(|sx| (sx, sy, 0.0, true, false, true))
+                            .collect();
+                        let dist1_v = sp.ensure_dist1_plat(v).clone();
+                        let r = sp.fast_astar_1px(&initu, v, &dist1_v, 1.3, 3.0, 150_000, 160, None, 0);
+                        println!(
+                            "  EP {:2} -> EP {:2}: starts={:2} dx_gap={:3} dy={:4} win={:<5} len={:3} exp={}",
+                            u, v, initu.len(), dx_gap, epv.sy_i - epu.sy_i,
+                            r.0.is_some(), r.0.as_ref().map_or(0, |w| w.1.len()), r.1
+                        );
+                    }
+                }
+            }
+        } }
+
+        let t0 = Instant::now();
+        let mut next_log_s = 2.0f32;
+        while sf.is_scanning() {
+            sf.tick_search(
+                &mut game,
+                &game_renderer_state,
+                &ui_renderer_state,
+                &mut classifier,
+                &record_settings,
+                35_000,
+                Language::English,
+            );
+            let elapsed_s = t0.elapsed().as_secs_f32();
+            if elapsed_s >= next_log_s {
+                next_log_s += 2.0;
+                if let Some(s) = &sf.active_search {
+                    if let Some(bp) = &s.bruteforcer {
+                        println!(
+                            "[{:.1}s] BRUTE P{} visited={} mem={:.1}MB best_h={:.1}f",
+                            elapsed_s,
+                            bp.pass_number(),
+                            bp.visited_count(),
+                            bp.approx_bytes() as f32 / (1024.0 * 1024.0),
+                            s.best_frontier_heur,
+                        );
+                    } else {
+                        println!(
+                            "[{:.1}s] FALLBACK heur={:.1} rollouts={} sim={} cells={}",
+                            elapsed_s,
+                            s.best_frontier_heur,
+                            s.rollouts_run,
+                            s.simulated_frames,
+                            s.archive.len(),
+                        );
+                    }
+                }
+            }
+            if elapsed_s >= 45.0 {
+                println!("DIAG 45s cap reached.");
+                break;
+            }
+        }
+
+        match &sf.status {
+            ShortcutStatus::Found(sol) => {
+                println!(
+                    "FOUND SOLUTION in {:.2}s! frames={} ({:.2}s) goal='{}' min_haz={:?} traj_len={} vert='{}'",
+                    t0.elapsed().as_secs_f32(),
+                    sol.total_frames,
+                    sol.total_frames as f64 / f64::from(sol.room_speed.max(1)),
+                    sol.goal_label,
+                    sol.min_hazard_px,
+                    sol.trajectory.len(),
+                    sol.notation_vertical,
+                );
+            },
+            ShortcutStatus::NotFound { reason, explored_nodes, .. } => {
+                panic!("DIAG STATUS: NotFound ({}): {}", explored_nodes, reason);
+            },
+            ShortcutStatus::Scanning { .. } => {
+                panic!("DIAG STATUS: Still scanning at 45s.");
+            },
+            other => {
+                panic!("DIAG STATUS: {:?}", std::mem::discriminant(other));
+            },
+        }
+
+        drop(game);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(cwd) = orig_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    fn test_brute_phys() -> BrutePhysicsParams {
+        BrutePhysicsParams {
+            walk_speed: 3.0,
+            gravity: 0.4,
+            max_vspeed: 9.0,
+            release_mult: 0.45,
+            first_jump: 8.5,
+            second_jump: 7.0,
+            max_jumps: 2,
+            booster_vspeed: 12.0,
+            elevator_vspeed: 4.0,
+            supports_cactus: true,
+            supports_rshift: true,
+            allow_cactus: true,
+            allow_dual_shift: true,
+            use_water_gravity_offset: false,
+            goal_priority_over_spike: false,
+            kill_on_platform_snap_into_spike: false,
+        }
+    }
+
+    #[test]
+    fn brute_visited_state_set_bitplane_and_jumps_left_isolation() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            64,
+            64,
+            [-5, -12, 5, 8],
+            &[[0, 56, 63, 63]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[48, 32, 60, 48]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let mut vis = VisitedStateSet::new(&map, &phys, 10);
+
+        let s0 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 0, used_ref: 0 };
+        let s1 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let k0 = s0.state_key(10, false, true);
+        let k1 = s1.state_key(10, false, true);
+
+        assert!(vis.add(&s0, k0));
+        assert!(!vis.add(&s0, k0), "duplicate state must be rejected");
+        assert!(vis.add(&s1, k1), "jumps_left=1 must stay distinct from jumps_left=0 in bitplanes");
+        assert_eq!(vis.overflow.len(), 0, "both states must reside in direct bitplanes without overflow");
+        assert!(vis.bitmap_bytes > 0);
+        assert_eq!(vis.count, 2);
+    }
+
+    #[test]
+    fn brute_path_link_store_chunked_and_wide_roundtrip() {
+        let mut store = PathLinkStore::with_packed_limit(100, false, 0);
+        let mut prev = 0u32;
+        let expected_inputs: Vec<u8> = (0..150u8).map(|i| (i % 15) + 1).collect();
+        for &inp in &expected_inputs {
+            prev = store.add(prev, inp, 0);
+        }
+        assert_eq!(store.count, 151);
+        let reconstructed = store.reconstruct_inputs(prev);
+        assert_eq!(reconstructed, expected_inputs);
+    }
+
+    #[test]
+    fn brute_flood_fill_admissible_normal_and_inverted() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            128,
+            128,
+            [-5, -12, 5, 8],
+            &[[0, 112, 127, 127]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(true, [0, 0, 1, 1])],
+            &[],
+            &[[96, 20, 112, 36]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let h = BruteHeuristic::build(&map, &phys, Some((20, 103)), 0.0, true);
+        let d_norm = h.at(&map, 20, 100.0, false);
+        let d_inv = h.at(&map, 20, 100.0, true);
+        assert!(d_norm < u16::MAX && d_norm > 0);
+        assert!(d_inv < u16::MAX && d_inv > 0);
+
+        let start = BruteState { x: 20, y: 103.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let next = step_brute_player(&start, BIN_RIGHT | BIN_JUMP, &map, &phys, None).unwrap();
+        let d_next = h.at(&map, next.x, next.y, false);
+        assert!(usize::from(d_next) + 1 >= usize::from(h.at(&map, start.x, start.y, false)));
+    }
+
+    #[test]
+    fn brute_player_mechanics_platforms_water_vines_gravity_refreshers() {
+        let phys = test_brute_phys();
+
+        let p_map = BruteCollisionMap::from_layers_for_test(
+            96, 96, [-5, -12, 5, 8], &[[0, 80, 95, 95]], &[], &[[24, 48, 55, 63]], &[], &[], &[], &[], &[[80, 10, 90, 20]], false, false,
+        );
+        let above_p = BruteState { x: 36, y: 37.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let landed = step_brute_player(&above_p, BIN_NEUTRAL, &p_map, &phys, None).unwrap();
+        assert_eq!(gm8_round(landed.y), 39, "player must snap onto platform stand_y=48-1-8=39");
+        assert!((landed.flags & FL_ON_PLATFORM) != 0 && landed.jumps_left == 1);
+
+        let w_map = BruteCollisionMap::from_layers_for_test(
+            128, 96, [-5, -12, 5, 8], &[], &[], &[],
+            &[(WaterKind::Water2, [16, 16, 47, 79]), (WaterKind::Water3, [64, 16, 95, 79])],
+            &[], &[], &[], &[[110, 10, 120, 20]], false, false,
+        );
+        let in_w2 = BruteState { x: 32, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let out_w2 = step_brute_player(&in_w2, BIN_JUMP, &w_map, &phys, None).unwrap();
+        assert!(out_w2.vspeed < -5.0 && out_w2.jumps_left == 0);
+        let in_w3 = BruteState { x: 80, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let out_w3 = step_brute_player(&in_w3, BIN_JUMP, &w_map, &phys, None).unwrap();
+        assert!(out_w3.vspeed < -5.0 && out_w3.jumps_left == 1);
+
+        let v_map = BruteCollisionMap::from_layers_for_test(
+            128, 128, [-5, -12, 5, 8], &[], &[], &[], &[],
+            &[(VineSide::Left, [16, 32, 31, 63])], &[], &[], &[[100, 32, 112, 64]], false, false,
+        );
+        let on_vine = BruteState { x: 34, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let launched = step_brute_player(&on_vine, BIN_RIGHT, &v_map, &phys, None).unwrap();
+        assert_eq!(launched.x, 34 + 15, "vine jump off VineLeft must move +15 horizontally");
+        assert!(launched.vspeed < -8.0, "vine jump must set vspeed=-9+gravity, got {}", launched.vspeed);
+
+        let gr_map = BruteCollisionMap::from_layers_for_test(
+            128, 128, [-5, -12, 5, 8], &[], &[], &[], &[], &[],
+            &[(true, [16, 40, 47, 71])], &[[64, 40, 79, 55]], &[[100, 10, 112, 20]], false, false,
+        );
+        let hit_arrow = BruteState { x: 32, y: 56.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let flipped = step_brute_player(&hit_arrow, BIN_RIGHT, &gr_map, &phys, None).unwrap();
+        assert!((flipped.flags & FL_INV_GRAV) != 0);
+        let next_flipped = step_brute_player(&flipped, BIN_RIGHT, &gr_map, &phys, None).unwrap();
+        assert!((next_flipped.flags & FL_PARENT_INV_GRAV) != 0 && next_flipped.vspeed < 0.0);
+
+        let touch_ref = BruteState { x: 70, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let got_ref = step_brute_player(&touch_ref, BIN_RIGHT, &gr_map, &phys, None).unwrap();
+        assert_eq!(got_ref.jumps_left, 1);
+        assert_eq!(got_ref.used_ref, 1);
+    }
+
+    #[test]
+    fn brute_inputs_to_gm8_masks_cactus_tap_and_dual_shift() {
+        let phys = test_brute_phys();
+        let st_rise = BruteState { x: 50, y: 80.0, vspeed: -4.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let st_fall = BruteState { x: 50, y: 80.0, vspeed: 1.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+
+        let inputs = vec![
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT,
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_RELEASE,
+            BIN_RIGHT | BIN_RELEASE,
+            BIN_LEFT | BIN_JUMP | BIN_RELEASE,
+            BIN_LEFT,
+        ];
+        let states = vec![st_fall, st_rise, st_rise, st_rise, st_rise, st_fall, st_fall];
+        let masks = brute_inputs_to_gm8_masks(&inputs, &states, 0, &phys);
+        assert_eq!(masks[0], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks[1], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks[2], MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT);
+        assert_eq!(masks[3], MASK_RIGHT);
+        assert_eq!(masks[4], MASK_RIGHT | MASK_JUMP_CACTUS);
+        assert_eq!(masks[5], MASK_LEFT | MASK_JUMP_TAP);
+        assert_eq!(masks[6], MASK_LEFT);
+    }
+
+    #[test]
+    fn brute_astar_solves_synthetic_needle_gauntlet() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            320,
+            256,
+            [-5, -12, 5, 8],
+            &[[0, 224, 96, 255], [224, 160, 319, 255]],
+            &[[96, 224, 223, 255], [140, 0, 172, 112]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[152, 152, 168, 168]],
+            &[[280, 128, 304, 159]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let root = BruteState {
+            x: 32,
+            y: 215.0,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let (inputs, end_state, visited) =
+            run_standalone_brute_astar(&map, &phys, root, 10, 1, 1, 500_000)
+                .expect("standalone Bruteforcer A* must solve needle refresher gauntlet");
+        assert!(map.on_warp(end_state.x, end_state.y));
+        assert!(inputs.len() >= 40 && inputs.len() <= 140, "unexpected len {} (visited {})", inputs.len(), visited);
+    }
+
+    #[test]
+    fn brute_relay_structures_state_key_and_clean_physics() {
+        // 1. snap_clean_f64 snaps float probe noise cleanly
+        assert_eq!(snap_clean_f64(0.40000000000000036), 0.4);
+        assert_eq!(snap_clean_f64(0.45000000000000007), 0.45);
+        assert_eq!(snap_clean_f64(-8.5), -8.5);
+
+        // 2. 54-bit state_key handles large rooms (x=3000 vs x=952), eps=25, and jumps_left
+        let k_x3000 = BruteState {
+            x: 3000,
+            y: 3000.04,
+            vspeed: -4.2,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        }
+        .state_key(25, false, true);
+        let k_x952 = BruteState {
+            x: 952,
+            y: 3000.04,
+            vspeed: -4.2,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        }
+        .state_key(25, false, true);
+        let k_y08 = BruteState {
+            x: 3000,
+            y: 3000.08,
+            vspeed: -4.2,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        }
+        .state_key(25, false, true);
+        let k_jl0 = BruteState {
+            x: 3000,
+            y: 3000.04,
+            vspeed: -4.2,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 0,
+            used_ref: 0,
+        }
+        .state_key(25, false, true);
+        let k_jl255 = BruteState {
+            x: 3000,
+            y: 3000.04,
+            vspeed: -4.2,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 255,
+            used_ref: 0,
+        }
+        .state_key(25, false, true);
+        assert_ne!(k_x3000, k_x952);
+        assert_ne!(k_x3000, k_y08);
+        assert_ne!(k_x3000, k_jl0);
+        assert_ne!(k_x3000, k_jl255);
+        assert_ne!(k_jl0, k_jl255);
+
+        // 3. VisitedStateSet::clear resets count and preserves allocated bitplane bytes
+        let map = BruteCollisionMap::from_layers_for_test(
+            64,
+            64,
+            [-5, -12, 5, 8],
+            &[[0, 56, 63, 63]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[48, 32, 60, 48]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let mut vis = VisitedStateSet::new(&map, &phys, 10);
+        let s0 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let sk0 = s0.state_key(10, false, true);
+        assert!(vis.add(&s0, sk0));
+        assert!(!vis.add(&s0, sk0));
+        let alloc_bytes = vis.bitmap_bytes;
+        assert!(alloc_bytes > 0);
+        vis.clear();
+        assert_eq!(vis.count, 0);
+        assert_eq!(vis.bitmap_bytes, alloc_bytes);
+        assert!(vis.add(&s0, sk0), "re-inserting cleared state must succeed");
+        assert_eq!(vis.count, 1);
+
+        // 4. Multi-seed PathLinkStore + clear_for_seeds + reconstruct_inputs_with_seed
+        let mut links = PathLinkStore::new_multi_seed(false, &[0, 0, 0]);
+        assert_eq!(links.seed_count, 3);
+        let n0 = links.add(1, BIN_RIGHT | BIN_JUMP, 0);
+        let n1 = links.add(n0, BIN_RIGHT, 0);
+        let (sidx, seg) = links.reconstruct_inputs_with_seed(n1);
+        assert_eq!(sidx, 1);
+        assert_eq!(seg, vec![BIN_RIGHT | BIN_JUMP, BIN_RIGHT]);
+        let before_bytes = links.approx_bytes();
+        links.clear_for_seeds(&[0, 0]);
+        assert_eq!(links.seed_count, 2);
+        assert_eq!(links.count, 2);
+        assert_eq!(links.approx_bytes(), before_bytes);
+        let m0 = links.add(0, BIN_LEFT, 0);
+        let (sidx2, seg2) = links.reconstruct_inputs_with_seed(m0);
+        assert_eq!(sidx2, 0);
+        assert_eq!(seg2, vec![BIN_LEFT]);
+
+        // 5. Silent release margin protects near-zero rising vspeed (0.0, -0.01) while allowing >= 0.05 (0.2)
+        let st_zero = BruteState { x: 50, y: 80.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_eps_rise = BruteState { x: 50, y: 80.0, vspeed: -0.01, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_fall = BruteState { x: 50, y: 80.0, vspeed: 0.2, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let seq = vec![BIN_RIGHT | BIN_JUMP, BIN_RIGHT, BIN_RIGHT, BIN_RIGHT];
+        let masks = brute_inputs_to_gm8_masks(&seq, &[st_fall, st_zero, st_eps_rise, st_fall], 0, &phys);
+        assert_eq!(masks[0], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks[1], MASK_RIGHT | MASK_JUMP, "vspeed=0.0 must keep Shift held");
+        assert_eq!(masks[2], MASK_RIGHT | MASK_JUMP, "vspeed=-0.01 must keep Shift held");
+        assert_eq!(masks[3], MASK_RIGHT, "vspeed=0.2 safely allows silent Shift release");
+    }
+
+    #[test]
+    fn brute_gravity_heuristic_blocks_tall_shaft_and_wall_tunneling() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            400,
+            420,
+            [-5, -12, 5, 8],
+            &[
+                [0, 390, 399, 419],   // floor (stand_y = 381)
+                [340, 300, 384, 315], // snake ledge 1 (stand_y = 291)
+                [300, 210, 344, 225], // snake ledge 2 (stand_y = 201)
+                [260, 120, 304, 135], // snake ledge 3 (stand_y = 111)
+                [100, 50, 150, 65],   // snake ledge 4 (stand_y = 41)
+            ],
+            &[
+                [60, 84, 62, 345],   // thin vertical barrier (underpass at y=346..389)
+                [60, 84, 250, 96],   // long ceiling barrier forcing climb around x >= 256
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[16, 26, 40, 46]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let h = BruteHeuristic::build(&map, &phys, Some((30, 381)), 0.0, false);
+        assert_eq!(h.tier_label, "grav_strict");
+        assert!(h.gravity_restricted);
+
+        assert!(
+            h.at(&map, 30, 170.0, false) > 80,
+            "mid-shaft (30,170) cannot fly up to goal"
+        );
+        assert!(
+            h.at(&map, 30, 210.0, false) > 80,
+            "mid-shaft (30,210) cannot fly up to goal"
+        );
+        let fall0_90 = BruteState {
+            x: 30,
+            y: 90.0,
+            vspeed: 1.0,
+            flags: FL_FACING_RIGHT,
+            jumps_left: 0,
+            used_ref: 0,
+        };
+        assert!(
+            h.at_state(&map, &phys, &fall0_90) > 80,
+            "falling with 0 jumps at (30,90) must go down and around"
+        );
+
+        let h_box = BruteHeuristic::build_unconstrained_box(&map, &phys, 0.0, false);
+        assert!(
+            h_box.at(&map, 30, 90.0, false) <= 10,
+            "unconstrained box cheats straight up left shaft"
+        );
+        let h_box_start = h_box.at(&map, 30, 381.0, false);
+
+        let h_start = h.at(&map, 30, 381.0, false);
+        let h_l1 = h.at(&map, 360, 291.0, false);
+        let h_l2 = h.at(&map, 320, 201.0, false);
+        let h_l3 = h.at(&map, 270, 111.0, false);
+        let h_l4 = h.at(&map, 120, 41.0, false);
+        assert!(h_start < u16::MAX, "start must be reachable via right snake");
+        assert!(
+            h_start > h_box_start + 30,
+            "gravity heuristic start={} must beat naive box={} by >30f",
+            h_start,
+            h_box_start
+        );
+        assert!(
+            h_start > h_l1 && h_l1 > h_l2 && h_l2 > h_l3 && h_l3 > h_l4,
+            "heuristic must decrease along snake ledges: start={} l1={} l2={} l3={} l4={}",
+            h_start,
+            h_l1,
+            h_l2,
+            h_l3,
+            h_l4
+        );
+
+        let start = BruteState {
+            x: 30,
+            y: 381.0,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let next = step_brute_player(&start, BIN_RIGHT | BIN_JUMP, &map, &phys, None).unwrap();
+        let h_next = h.at(&map, next.x, next.y, false);
+        assert!(usize::from(h_next) + 1 >= usize::from(h_start));
+    }
+
+    #[test]
+    fn brute_gravity_heuristic_djump_overhang_bridge() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            192,
+            220,
+            [-5, -12, 5, 8],
+            &[
+                [16, 100, 56, 115],   // Ledge A (stand_y = 91), 19px gap before wall
+                [76, 0, 84, 98],      // Hanging wall between Ledge A and Ledge B
+                [108, 100, 160, 115], // Ledge B (stand_y = 91)
+            ],
+            &[
+                [0, 185, 191, 219], // Bottom spikes so no floor exists under gap
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[130, 72, 150, 92]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let h = BruteHeuristic::build(&map, &phys, Some((40, 91)), 0.0, false);
+        assert_eq!(h.tier_label, "grav_strict", "overhang gap must resolve in grav_strict");
+        let h_start = h.at(&map, 40, 91.0, false);
+        assert!(h_start < u16::MAX, "start on overhang ledge must be finite (tier={})", h.tier_label);
+
+        let root_state = BruteState {
+            x: 40,
+            y: 91.0,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let solved = run_standalone_brute_astar(&map, &phys, root_state, 10, 1, 1, 400_000);
+        let (_, _, visited) = solved.expect("must solve djump overhang gap cleanly");
+        assert!(visited < 100_000, "overhang bridge visited={} too high", visited);
+    }
+
+    #[test]
+    fn classify_env_object_names_vines_water_gravity_and_extras() {
+        // Vines & behaviors (must not confuse 'wall' or 'rise'/'flip' letters for Left/Right)
+        assert_eq!(classify_vine_object_name_full("o_walljumpl"), Some((VineSide::Left, VineBehavior::Normal)));
+        assert_eq!(classify_vine_object_name_full("o_walljumpr"), Some((VineSide::Right, VineBehavior::Normal)));
+        assert_eq!(classify_vine_object_name_full("objvine_rise_r"), Some((VineSide::Right, VineBehavior::Rise)));
+        assert_eq!(classify_vine_object_name_full("objvine_ice_l"), Some((VineSide::Left, VineBehavior::Ice)));
+        assert_eq!(classify_vine_object_name_full("vine_stick_r2"), Some((VineSide::Right, VineBehavior::Stick)));
+        assert_eq!(classify_vine_object_name_full("vine_flip_left"), Some((VineSide::Left, VineBehavior::Flip)));
+        assert_eq!(classify_vine_object_name_full("o_walljump"), None);
+        assert_eq!(classify_vine_object_name_full("o_vine_rise"), None);
+
+        // Water variants
+        assert_eq!(classify_water_object_name("objwater"), Some(WaterKind::Water1));
+        assert_eq!(classify_water_object_name("o_water2"), Some(WaterKind::Water2));
+        assert_eq!(classify_water_object_name("o_water3"), Some(WaterKind::Water3));
+        assert_eq!(classify_water_object_name("o_cathwater"), Some(WaterKind::CatharsisWater));
+        assert_eq!(classify_water_object_name("o_waterdisappear"), Some(WaterKind::WaterDisappear));
+        assert_eq!(classify_water_object_name("o_waterblock"), Some(WaterKind::Water1));
+
+        // Gravity blocks & extras
+        assert_eq!(classify_grav_arrow_object_name("o_gravblockup"), Some(true));
+        assert_eq!(classify_grav_arrow_object_name("o_gravityarrowdown"), Some(false));
+        assert_eq!(classify_env_effect_object_name("o_booster"), Some(EnvEffectKind::Booster));
+        assert_eq!(classify_env_effect_object_name("o_elevatorup"), Some(EnvEffectKind::ElevatorUp));
+        assert_eq!(classify_env_effect_object_name("o_elevatordown"), Some(EnvEffectKind::ElevatorDown));
+        assert_eq!(classify_env_effect_object_name("o_tripleadd"), Some(EnvEffectKind::TripleAdd));
+        assert_eq!(classify_env_effect_object_name("o_tripleremove"), Some(EnvEffectKind::TripleRemove));
+        assert!(is_platform_object_name("o_onewayplat"));
+        assert!(!is_platform_object_name("obj_platform_controller"));
+    }
+
+    #[test]
+    fn brute_vine_pixel_exact_table_launch_soft_detach_and_behaviors() {
+        let phys = test_brute_phys();
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            128,
+            192,
+            [-5, -12, 5, 8],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (VineSide::Left, VineBehavior::Normal, [30, 20, 31, 60]),
+                (VineSide::Left, VineBehavior::Stick, [30, 75, 31, 105]),
+                (VineSide::Left, VineBehavior::Flip, [30, 120, 31, 150]),
+                (VineSide::Right, VineBehavior::Rise, [80, 20, 81, 60]),
+            ],
+            &[],
+            &[],
+            &[],
+            &[[110, 20, 120, 40]],
+            false,
+            false,
+        );
+
+        // At x=37, facing_right: x-1=36, player [-5..5] -> [31..41] touches x=31! At x=38, [32..42] -> none!
+        assert!(BruteCollisionMap::has_vine_l(map.vine_bits(37, 40.0, false), true));
+        assert!(!BruteCollisionMap::has_vine_l(map.vine_bits(38, 40.0, false), true));
+        // Facing left extends 2px right (-7..5): x=39, x-1=38 -> [31..43] touches x=31!
+        assert!(BruteCollisionMap::has_vine_l(map.vine_bits(39, 40.0, false), false));
+        assert!(!BruteCollisionMap::has_vine_l(map.vine_bits(40, 40.0, false), false));
+
+        // 1. Soft walk-off (BIN_RIGHT | BIN_RELEASE): walks +3 without -9/+15 launch
+        let st_norm = BruteState { x: 37, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let soft = step_brute_player(&st_norm, BIN_RIGHT | BIN_RELEASE, &map, &phys, None).unwrap();
+        assert_eq!(soft.x, 40);
+        assert!((soft.vspeed - 2.4).abs() < 1e-6, "expected slide 2.0+0.4, got {}", soft.vspeed);
+
+        // 2. Hard launch (BIN_RIGHT): +15 x, -9+0.4 vspeed, and mask converter preserves held Shift before launch!
+        let hard = step_brute_player(&st_norm, BIN_RIGHT, &map, &phys, None).unwrap();
+        assert_eq!(hard.x, 37 + 15);
+        assert!((hard.vspeed - (-8.6)).abs() < 1e-6);
+
+        let st_fall = BruteState { x: 37, y: 38.0, vspeed: 0.5, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let masks_launch = brute_inputs_to_gm8_masks_with_map(
+            &[BIN_JUMP, BIN_NEUTRAL, BIN_RIGHT],
+            &[st_fall, st_fall, st_norm],
+            0,
+            &phys,
+            Some(&map),
+        );
+        assert_ne!(masks_launch[1] & MASK_JUMP, 0, "Shift must remain held cleanly before vine launch");
+        assert_ne!(masks_launch[2] & MASK_JUMP, 0, "Shift must be held on vine launch frame");
+
+        // 3. Stick vine -> vspeed 0+0.4, Rise vine -> vspeed -2+0.4, Flip vine -> sets FL_INV_GRAV on launch
+        let st_stick = BruteState { x: 37, y: 90.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let stuck = step_brute_player(&st_stick, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((stuck.vspeed - 0.4).abs() < 1e-6);
+
+        let st_rise = BruteState { x: 74, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let risen = step_brute_player(&st_rise, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((risen.vspeed - (-1.6)).abs() < 1e-6);
+
+        let st_flip = BruteState { x: 37, y: 135.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let flipped = step_brute_player(&st_flip, BIN_RIGHT, &map, &phys, None).unwrap();
+        assert!((flipped.flags & FL_INV_GRAV) != 0, "Flip vine launch must flip gravity");
+    }
+
+    #[test]
+    fn brute_vine_astar_solves_iwandes_style_spike_vine_gauntlet() {
+        // Left vine wall + start divider + tall central spike pillar + high-right warp.
+        // Without launching off the left vine (preserving djump), floor double-jump falls
+        // into the killer floor well short of the warp; with the vine launch, h ≈ 54f, g* ≈ 59f.
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            220,
+            220,
+            [-5, -12, 5, 8],
+            &[
+                [0, 0, 25, 219],       // Left wall (free x >= 31)
+                [0, 190, 52, 219],     // Start floor (stand_y = 181)
+            ],
+            &[
+                [54, 112, 68, 219],    // Divider spike forcing upward climb along left shaft
+                [104, 62, 122, 190],   // Tall central spike pillar (must clear y <= 53)
+                [69, 190, 219, 219],   // Killer floor across chasm
+            ],
+            &[],
+            &[],
+            &[(VineSide::Left, VineBehavior::Normal, [24, 30, 27, 178])],
+            &[],
+            &[],
+            &[],
+            &[[184, 34, 210, 60]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let h = BruteHeuristic::build(&map, &phys, Some((36, 181)), 0.0, false);
+        assert_eq!(h.tier_label, "grav_strict");
+        let h_start = h.at(&map, 36, 181.0, false);
+        assert!(h_start < u16::MAX);
+        assert!(h_start >= 45, "tight mh=3 vine heuristic must stay tight (not mh=15), got {}", h_start);
+        let h_box = BruteHeuristic::build_unconstrained_box(&map, &phys, 0.0, false);
+        let h_box_start = h_box.at(&map, 36, 181.0, false);
+        assert!(
+            h_start >= h_box_start + 20,
+            "tight mh=3 vine heuristic ({}) must beat mh=15 box ({}) by >=20f",
+            h_start,
+            h_box_start
+        );
+
+        // Admissibility check on a vine launch step from (33, 99) -> (48, 90.4)
+        let vine_st = BruteState { x: 33, y: 99.0, vspeed: 2.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let post_launch = step_brute_player(&vine_st, BIN_RIGHT, &map, &phys, None).unwrap();
+        assert_eq!(post_launch.x, 48);
+        assert!(
+            usize::from(h.at_state(&map, &phys, &post_launch)) + 1 >= usize::from(h.at_state(&map, &phys, &vine_st)),
+            "vine backward-launch heuristic must stay admissible!"
+        );
+
+        let root = BruteState {
+            x: 36,
+            y: 181.0,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let (eps, budget) = map.initial_search_resolution(h_start);
+        assert_eq!(eps, 1);
+        let (_, first_end, _) = run_standalone_brute_astar(&map, &phys, root, eps, 1, 1, budget)
+            .expect("initial room search must preserve the wall jump and reach the warp");
+        assert!(map.on_warp(first_end.x, first_end.y));
+        let (inputs, end_state, visited) = run_standalone_brute_astar(&map, &phys, root, 10, 1, 1, 250_000)
+            .expect("must solve Iwandes-style spike + vine gauntlet");
+        assert!(map.on_warp(end_state.x, end_state.y));
+        assert!(visited < 200_000, "tight vine heuristic should solve in <200k visited, got {}", visited);
+        assert!(inputs.len() >= 45 && inputs.len() <= 110);
+    }
+
+    #[test]
+    fn brute_water_variants_catharsis_no_reset_and_water_disappear() {
+        let mut phys = test_brute_phys();
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            240,
+            140,
+            [-5, -12, 5, 8],
+            &[[0, 120, 239, 139]],
+            &[],
+            &[],
+            &[
+                (WaterKind::CatharsisWater, [30, 50, 70, 115]),
+                (WaterKind::WaterDisappear, [100, 50, 140, 115]),
+                (WaterKind::Water2, [160, 50, 200, 115]),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[215, 20, 232, 45]],
+            false,
+            false,
+        );
+
+        // CatharsisWater caps vspeed <= 2.0, does NOT restore djump/jumps_left
+        let in_cw = BruteState { x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let after_cw = step_brute_player(&in_cw, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((after_cw.vspeed - 2.0).abs() < 1e-6);
+        assert_eq!(after_cw.jumps_left, 0);
+        assert_eq!(after_cw.flags & FL_CAN_DJUMP, 0);
+
+        // WaterDisappear jumps once like Water3 and marks used_ref bit; second entry does not refresh
+        let in_dw = BruteState { x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let after_dw = step_brute_player(&in_dw, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!(after_dw.vspeed < -5.0 && after_dw.jumps_left == 1 && after_dw.used_ref == 1);
+        let in_dw_used = BruteState { x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 1 };
+        let after_dw_used = step_brute_player(&in_dw_used, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert_eq!(after_dw_used.jumps_left, 0);
+
+        // UseWaterGravityOffset=false checks current position; true checks y + 1 (just above Water2)
+        // Water2 top is at y=50; player [-5..-12..5..8] first touches y=50 when y + 8 == 50 => y = 42.
+        let just_above_w2 = BruteState { x: 180, y: 41.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let no_off = step_brute_player(&just_above_w2, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!(no_off.vspeed > 0.0, "without offset, player at y=41 is 1px above Water2 and must not jump");
+        phys.use_water_gravity_offset = true;
+        let with_off = step_brute_player(&just_above_w2, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!(with_off.vspeed < -5.0, "with offset, player at y=41 checks y+1=42 and jumps off Water2");
+    }
+
+    #[test]
+    fn bruteforcer_water_reset_mechanics_and_solid_priority() {
+        assert_eq!(COL_SOLID, 1 << 15);
+        assert_eq!(highest_priority_col(COL_SOLID | COL_KILLER | COL_WATER_RESET), COL_SOLID);
+
+        let phys = BrutePhysicsParams {
+            walk_speed: 3.0,
+            gravity: 0.4,
+            max_vspeed: 9.0,
+            release_mult: 0.45,
+            first_jump: 8.5,
+            second_jump: 7.0,
+            max_jumps: 2,
+            booster_vspeed: 12.0,
+            elevator_vspeed: 4.0,
+            supports_cactus: true,
+            supports_rshift: true,
+            allow_cactus: true,
+            allow_dual_shift: true,
+            use_water_gravity_offset: false,
+            goal_priority_over_spike: false,
+            kill_on_platform_snap_into_spike: false,
+        };
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            240,
+            140,
+            [-5, -12, 5, 8],
+            &[[0, 120, 239, 139]],
+            &[],
+            &[],
+            &[
+                (WaterKind::WaterReset, [30, 50, 70, 115]),
+                (WaterKind::Water3, [120, 50, 160, 115]),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[215, 20, 232, 45]],
+            false,
+            false,
+        );
+
+        // Falling into WaterReset clamps vspeed <= 2.0 and restores djump/jumps_left
+        let in_wr = BruteState { x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let after_fall = step_brute_player(&in_wr, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((after_fall.vspeed - 2.0).abs() < 1e-6);
+        assert_eq!(after_fall.jumps_left, 1);
+        assert_ne!(after_fall.flags & FL_CAN_DJUMP, 0);
+
+        // Jumping while remaining inside WaterReset gives -second_jump + gravity and retains jumps_left == 1
+        let after_in_j = step_brute_player(&in_wr, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!((after_in_j.vspeed - (-7.0 + 0.4)).abs() < 1e-6);
+        assert_eq!(after_in_j.jumps_left, 1);
+        assert_ne!(after_in_j.flags & FL_CAN_DJUMP, 0);
+
+        // Jumping OUT of WaterReset (top 1px overlap: y + 8 == 50 => y = 42) consumes djump
+        let exit_wr = BruteState { x: 50, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let after_exit_wr = step_brute_player(&exit_wr, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!((after_exit_wr.vspeed - (-7.0 + 0.4)).abs() < 1e-6);
+        assert_eq!(after_exit_wr.jumps_left, 0);
+        assert_eq!(after_exit_wr.flags & FL_CAN_DJUMP, 0);
+
+        // Jumping OUT of Water3 under the same setup keeps jumps_left == 1
+        let exit_w3 = BruteState { x: 140, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let after_exit_w3 = step_brute_player(&exit_w3, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!((after_exit_w3.vspeed - (-7.0 + 0.4)).abs() < 1e-6);
+        assert_eq!(after_exit_w3.jumps_left, 1);
+        assert_ne!(after_exit_w3.flags & FL_CAN_DJUMP, 0);
+    }
+
+    #[test]
+    fn brute_inverted_gravity_heuristic_and_ceiling_warp() {
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            240,
+            160,
+            [-5, -12, 5, 8],
+            &[[0, 0, 239, 15]], // Ceiling solid
+            &[[110, 16, 128, 30]], // Spike hanging from ceiling to jump under
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[200, 16, 224, 34]],
+            false,
+            false,
+        );
+        let phys = test_brute_phys();
+        let h = BruteHeuristic::build(&map, &phys, Some((30, 25)), 0.0, true);
+        assert_eq!(h.tier_label, "grav_strict", "upside-down ceiling room must stay grav_strict");
+        assert!(h.at(&map, 30, 25.0, true) < u16::MAX);
+
+        let root = BruteState {
+            x: 30,
+            y: 25.0,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT | FL_INV_GRAV | FL_PARENT_INV_GRAV,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let (inputs, end_state, visited) = run_standalone_brute_astar(&map, &phys, root, 10, 1, 1, 150_000)
+            .expect("must solve upside-down ceiling spike room");
+        assert!(map.on_warp_grav(end_state.x, end_state.y, true));
+        assert!(visited < 80_000 && !inputs.is_empty());
+    }
+
+    #[test]
+    fn brute_extras_booster_elevator_triple_jump_and_platform_side_touch() {
+        let phys = test_brute_phys();
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            256,
+            256,
+            [-5, -12, 5, 8],
+            &[[0, 230, 255, 255]],
+            &[],
+            &[[190, 160, 230, 175]], // Platform whose side touch at x=185, y=165 must reset djump in heuristic!
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (EnvEffectKind::Booster, [30, 200, 60, 229]),
+                (EnvEffectKind::ElevatorUp, [80, 150, 105, 220]),
+                (EnvEffectKind::ElevatorDown, [120, 150, 145, 220]),
+                (EnvEffectKind::TripleAdd, [155, 195, 175, 215]),
+            ],
+            &[[200, 40, 220, 60]],
+            false,
+            false,
+        );
+
+        let st_boost = BruteState { x: 45, y: 215.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let boosted = step_brute_player(&st_boost, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((boosted.vspeed - (-12.0)).abs() < 1e-6);
+        assert_eq!(boosted.jumps_left, 1);
+
+        let st_eu = BruteState { x: 92, y: 185.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let eu = step_brute_player(&st_eu, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((eu.vspeed - (-4.0)).abs() < 1e-6);
+
+        let st_ed = BruteState { x: 132, y: 185.0, vspeed: -3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let ed = step_brute_player(&st_ed, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert!((ed.vspeed - 4.0).abs() < 1e-6);
+
+        let st_ta = BruteState { x: 165, y: 205.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let ta = step_brute_player(&st_ta, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert_eq!(ta.jumps_left, 2);
+
+        // Platform side touch at x=185, y=165 (origin_bbox[0]=190-5=185) must have RESET_FULL; x=184 (1px away) must be RESET_NONE
+        let h = BruteHeuristic::build(&map, &phys, Some((45, 215)), 0.0, false);
+        assert_eq!(h.normal.reset_mask[(165usize) * (map.rw as usize) + 185], RESET_FULL);
+        assert_eq!(h.normal.reset_mask[(165usize) * (map.rw as usize) + 184], RESET_NONE);
+        let st_plat_side = BruteState { x: 185, y: 165.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let side_j = step_brute_player(&st_plat_side, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!(side_j.vspeed < -7.0 && side_j.jumps_left == 1, "side-touching platform must allow first-jump + djump reset");
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_awful_needle() {
+        run_awful_needle(ShortcutGoalMode::Auto, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_select_stage_point() {
+        run_awful_needle(ShortcutGoalMode::CustomPoint(369, 212), false);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_recover_bad_jump() {
+        run_awful_needle(ShortcutGoalMode::CustomPoint(369, 212), true);
+    }
+
+    fn run_awful_needle(goal: ShortcutGoalMode, perturb: bool) {
+        run_room_fixture(r"D:\Fangames\I wanna awful needle\Awful Needle.exe",
+            r"C:\TAS Emulator\projects\I wanna awful needle\save1.bin", goal, perturb, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_intro_point() {
+        run_room_fixture(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save1.bin",
+            ShortcutGoalMode::CustomPoint(688, 218), false, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_intro_door() {
+        run_room_fixture(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save1.bin",
+            ShortcutGoalMode::CustomPoint(2360, 438), false, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_hell2_real_explore() {
+        run_room_fixture(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save3.bin",
+            ShortcutGoalMode::CustomPoint(752, 213), false, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_christmas() {
+        run_room_fixture(r"D:\Fangames\Christmas Deliveries\Christmas deliveries.exe",
+            r"C:\TAS Emulator\projects\Christmas Deliveries\save1.bin",
+            ShortcutGoalMode::Auto, false, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_hell2_full() {
+        run_room_fixture_inner(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save3.bin",
+            ShortcutGoalMode::SpecificObject(711), false, false, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_hell2_explore() {
+        run_room_fixture(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save3.bin",
+            ShortcutGoalMode::SpecificObject(711), false, false);
+    }
+
+    #[test]
+    fn explore_preserves_different_arcs_at_the_same_pickup() {
+        let key = |v| archive_key_for(90.0, 100.0, false, true, 0, 0, Some(v));
+        assert!(key(-5.0) != key(5.0));
+        assert!(key(-5.0) != key(-1.0));
+        let ground = |v| archive_key_for(90.0, 100.0, true, true, 0, 0, v);
+        assert!(ground(Some(0.0)) == ground(None));
+    }
+
+    #[test]
+    fn explore_distinguishes_moving_spike_timing() {
+        assert_ne!(local_phase(true, 12), local_phase(true, 13));
+        assert_eq!(local_phase(false, 12), local_phase(false, 13));
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_cultured_hub_point() {
+        run_room_fixture(r"D:\Fangames\I wanna get Cultured 2\I Wanna Get Cultured 2 v1.5.exe",
+            r"C:\TAS Emulator\projects\I wanna get cultured 2 - Copy\save2.bin",
+            ShortcutGoalMode::CustomPoint(2723, 340), false, true);
+    }
+
+    fn run_room_fixture(exe: &str, save: &str, goal: ShortcutGoalMode, perturb: bool, require_brute: bool) {
+        run_room_fixture_inner(exe, save, goal, perturb, require_brute, false)
+    }
+
+    fn run_room_fixture_inner(exe: &str, save: &str, goal: ShortcutGoalMode, perturb: bool, require_brute: bool, full: bool) {
+        let exe_path = std::path::PathBuf::from(exe);
+        let save_path = if exe.contains("Christmas deliveries") {
+            std::env::var_os("TEST_SAVE_PATH").map(std::path::PathBuf::from).unwrap_or_else(|| save.into())
+        } else { save.into() };
+        let goal = if std::env::var_os("TEST_PICKUP").is_some() && exe.contains("Christmas deliveries") {
+            ShortcutGoalMode::CustomPoint(590,281)
+        } else {goal};
+        if !exe_path.exists() || !save_path.exists() {
+            println!("MISSING FILES: exe={} save={}", exe_path.exists(), save_path.exists());
+            panic!("Missing game or save for this ignored test");
+        }
+        let orig_cwd = std::env::current_dir().ok();
+        let temp_dir = std::env::temp_dir().join(format!("opengmk_diag_awful_needle_{}_{goal:?}_{perturb}",std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let mut exe_bytes = std::fs::read(&exe_path).expect("read exe");
+        let assets = gm8exe::reader::from_exe(&mut exe_bytes, None::<fn(&str)>, false, true).expect("parse exe");
+        let mut game = crate::game::Game::launch(
+            assets,
+            exe_path,
+            Vec::new(),
+            Some(temp_dir.clone()),
+            encoding_rs::SHIFT_JIS,
+            false,
+            0,
+            None,
+            crate::game::PlayType::Record,
+        )
+        .expect("launch game");
+
+        let save = crate::game::savestate::SaveState::from_file(
+            &save_path,
+            &mut crate::game::savestate::Buffer::new(),
+        )
+        .expect("load save1.bin");
+        let christmas = exe.contains("Christmas deliveries");
+        let (rep, game_renderer_state) = if let Ok(path) = std::env::var("XMAS_ANCHOR") {
+            let mut rep = save.into_replay();
+            let anchor = crate::game::savestate::SaveState::from_file(
+                &path.into(), &mut crate::game::savestate::Buffer::new(),
+            ).unwrap();
+            let (start, state) = anchor.load_into(&mut game);
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            for i in start.frame_count()..12820 {
+                assert!(crate::game::recording::replay_player::step_replay_frame_in_batch(
+                    &mut game, rep.get_frame(i).unwrap(), true).is_none());
+            }
+            rep.truncate_frames(12820);
+            assert_eq!(game.room.id,267);
+            (rep,state)
+        } else if christmas && std::env::var("XMAS_MODE").as_deref() != Ok("live") {
+            let mut rep = save.into_replay();
+            let verify = std::env::var("XMAS_MODE").as_deref() == Ok("verify");
+            if verify {
+                rep = crate::game::replay::Replay::from_file(&std::env::var("XMAS_OUT").unwrap().into()).unwrap();
+            }
+            let limit = if verify { rep.frame_count() } else { 682 };
+            game.virtual_fs = true;
+            game.rand.set_seed(rep.start_seed);
+            game.clock = GameClock::SpoofedNanos(rep.start_time);
+            game.stored_events.extend(rep.startup_events.iter().cloned());
+            game.replay_consume_events = true;
+            game.init().unwrap();
+            if let Some(SceneChange::Room(id)) = game.scene_change { game.load_room(id).unwrap(); }
+            game.stored_events.clear();
+            game.replay_consume_events = false;
+            game.speculative_sim = true;
+            println!("REPLAY count={} room={}",rep.frame_count(),game.room.id);
+            for f in 0..limit {
+                let room = game.room.id;
+                let error = crate::game::recording::replay_player::step_replay_frame_in_batch(
+                    &mut game, rep.get_frame(f).unwrap(), true);
+                assert!(error.is_none(), "frame {f}: {error:?}");
+                if room != game.room.id { println!("ROOM {} -> {}", f+1,game.room.id); }
+            }
+            if verify {
+                assert_eq!(game.room.id, 174);
+                return;
+            }
+            assert_eq!(game.room.id, 164);
+            rep.truncate_frames(limit);
+            // Recreate each warp arrival independently using room creation code
+            // (xTo, yTo) and objWarp's player origin offset.
+            let id = std::env::var("XMAS_ROOM").map_or(170, |v| v.parse::<i32>().unwrap());
+            if id != 164 {
+                let (x, y) = match id {
+                    165 | 166 | 169 => (224,352), 167 => (384,352), 168 => (544,352),
+                    170 => (384,224), 171 => (256,224), 172 => (256,352), 173 => (224,320),
+                    159 => (128,480), 182 => (160,480), 174 => (128,496), _ => panic!("missing spawn"),
+                };
+                game.load_room(id).unwrap();
+                let mut it = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = it.next(&game.room.instance_list) {
+                    let p = game.room.instance_list.get(h);
+                    if p.object_index.get() == 0 {
+                        p.x.set((x+17).into()); p.y.set((y+23).into()); p.bbox_is_stale.set(true);
+                    }
+                }
+            }
+            (rep, game.renderer.state())
+        } else { save.load_into(&mut game) };
+        let ui_renderer_state = game.renderer.state();
+
+        let record_settings = RecordSettings::load_or_default(std::path::Path::new(r"C:\TAS Emulator"));
+        let mut proj_cfg = ProjectConfig::from_file_or_default(&temp_dir.join("project.cfg"));
+        proj_cfg.current_frame = rep.frame_count();
+        let mut classifier = ObjectClassifier::new();
+        let mut sf = ShortcutFinderState::new();
+        sf.config.goal_mode = goal;
+        if christmas && std::env::var("XMAS_MODE").as_deref() == Ok("chain") {
+            let mut trace = String::from("frame,room,mask\n");
+            let entry = FastSearchSnapshot::capture(&game);
+            let mut recording = rep;
+            let vks = ShortcutVks::resolve();
+            let rooms: &[i32] = if game.room.id == 159 { &[159,182,183,175,176,177,178,179,180,181,184] }
+                else { &[164,165,166,167,168,169,170,171,172,173,174] };
+            for pair in rooms.windows(2) {
+                let room = pair[0];
+                println!("CHAIN starting {room}");
+                assert_eq!(game.room.id, room);
+                let mut goals = Vec::new();
+                for point in std::env::var("VIA").unwrap_or_default().split(';').filter(|s|!s.is_empty()) {
+                    let p: Vec<i32> = point.split(',').map(|s|s.parse().unwrap()).collect();
+                    if p[0] == room { goals.push(ShortcutGoalMode::CustomPoint(p[1],p[2])); }
+                }
+                goals.push(ShortcutGoalMode::Auto);
+                for goal in goals {
+                proj_cfg.current_frame = recording.frame_count();
+                let mut finder = ShortcutFinderState::new();
+                finder.config.goal_mode = goal;
+                let state = game.renderer.state();
+                finder.start_scan(&mut game, &state, &state, &proj_cfg, &mut classifier,
+                    &record_settings, false, Language::English);
+                let start = Instant::now();
+                while finder.is_scanning() {
+                    assert!(finder.active_search.as_ref().unwrap().bruteforcer.is_some(), "fallback in {room}");
+                    assert!(start.elapsed().as_secs() < 60);
+                    finder.tick_search(&mut game, &state, &state, &mut classifier, &record_settings, 35000, Language::English);
+                }
+                let ShortcutStatus::Found(sol) = &finder.status else { panic!("failed in {room}") };
+                let mouse = (game.input.mouse_x(), game.input.mouse_y());
+                let mut held = read_held_mask_from_game(&game, &vks);
+                for &mask in &sol.input_steps {
+                    let (frame, next) = build_frame_from_mask(held, mask, &vks, mouse);
+                    held = next;
+                    assert!(step_sim_frame(&mut game, &frame));
+                    trace.push_str(&format!("{},{},{}\n",recording.frame_count()-682,room,mask));
+                    *recording.new_frame() = frame;
+                    if game.room.id != room { break; }
+                }
+                if goal != ShortcutGoalMode::Auto {
+                    println!("CHAIN waypoint {goal:?}");
+                    continue;
+                }
+                // A warp can register a few frames after touching its bounding box.
+                let mut extra = 0;
+                while game.room.id == room && extra < 8 {
+                    let (frame, _) = build_frame_from_mask(held, held, &vks, mouse);
+                    assert!(step_sim_frame(&mut game, &frame));
+                    *recording.new_frame() = frame;
+                    trace.push_str(&format!("{},{},{}\n",recording.frame_count()-683,room,held));
+                    extra += 1;
+                }
+                println!("CHAIN {room} -> {} frame={} extra={extra}", game.room.id, recording.frame_count());
+                assert_eq!(game.room.id, pair[1]);
+                }
+            }
+            if game.room.id == 184 {
+                entry.restore(&mut game);
+                for i in 682..recording.frame_count() {
+                    let err = crate::game::recording::replay_player::step_replay_frame_in_batch(
+                        &mut game, recording.get_frame(i).unwrap(), true);
+                    assert!(err.is_none());
+                }
+                assert_eq!(game.room.id,184);
+                println!("CHAIN replay confirmed");
+                std::fs::write(std::env::var("XMAS_OUT").unwrap(),trace).unwrap();
+                return;
+            }
+            recording.to_file(&std::env::var("XMAS_OUT").unwrap().into()).unwrap();
+            return;
+        }
+        let force_explore = (christmas && std::env::var("XMAS_MODE").as_deref() == Ok("explore")) || full || (goal == ShortcutGoalMode::CustomPoint(752, 213) && game.room.id == 163);
+        sf.force_explore = force_explore;
+        sf.config.show_heatmap = force_explore;
+        if !christmas && (goal == ShortcutGoalMode::SpecificObject(711) || force_explore) && game.room.id == 163 {
+            let later = crate::game::savestate::SaveState::from_file(
+                &save_path.with_file_name("save1.bin"), &mut crate::game::savestate::Buffer::new(),
+            ).unwrap();
+            let original = crate::game::savestate::SaveState::from_file(
+                &save_path, &mut crate::game::savestate::Buffer::new(),
+            ).unwrap();
+            let (recording, _) = later.load_into(&mut game);
+            original.load_into(&mut game);
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            game.renderer.set_state(&game_renderer_state);
+            for f in rep.frame_count()..1794 {
+                let error = crate::game::recording::replay_player::step_replay_frame_in_batch(
+                    &mut game, recording.get_frame(f).unwrap(), true);
+                assert!(error.is_none(), "frame {f}: {error:?}");
+                proj_cfg.current_frame = f + 1;
+                if game.room.id == 164 {
+                    let mut it = game.room.instance_list.iter_by_drawing();
+                    let mut found = false;
+                    while let Some(h) = it.next(&game.room.instance_list) {
+                        let inst = game.room.instance_list.get(h);
+                        if inst.object_index.get() == 0 && inst.x.get().into_inner() > 720.0
+                            && (16.0..=26.0).contains(&inst.y.get().into_inner())
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found { break; }
+                }
+            }
+            println!("Hell2 replay start frame {}", proj_cfg.current_frame);
+            assert_eq!(game.room.id, 164);
+        }
+        if goal == ShortcutGoalMode::CustomPoint(2723, 340) && game.room.id == 274 {
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                if inst.object_index.get() == 0 {
+                    inst.x.set(2417.into());
+                    inst.y.set(439.into());
+                    inst.bbox_is_stale.set(true);
+                }
+            }
+            let vks = ShortcutVks::resolve();
+            let mut held = read_held_mask_from_game(&game, &vks);
+            for _ in 0..36 {
+                let (fr, nh) = build_frame_from_mask(held, MASK_RIGHT, &vks, (0,0));
+                held = nh;
+                assert!(step_sim_frame(&mut game, &fr));
+            }
+            assert_eq!(game.room.id, 275);
+        }
+
+        sf.start_scan(
+            &mut game,
+            &game_renderer_state,
+            &ui_renderer_state,
+            &proj_cfg,
+            &mut classifier,
+            &record_settings,
+            false,
+            Language::English,
+        );
+
+        if force_explore {
+            let search = sf.active_search.as_ref().unwrap();
+            assert!(search.bruteforcer.is_none() && search.surrogate_planner.is_none());
+        }
+        if perturb {
+            let brute = sf.active_search.as_mut().unwrap().bruteforcer.as_mut().unwrap();
+            brute.phys.first_jump += 0.4;
+        }
+        let started_brute = sf.active_search.as_ref().is_some_and(|s| s.bruteforcer.is_some());
+        if christmas {
+            println!("PRIMARY {started_brute}");
+            if let Some(an) = &sf.last_analysis {
+                println!("DIAG {} {} {:?} moving {} {} warp {} mech {:?}",rep.frame_count(),an.room_id,an.player_start,an.moving_hazard_count,an.moving_solid_count,an.has_moving_warps,an.mechanics.iter().map(|m| &m.name).collect::<Vec<_>>());
+            }
+            if !force_explore {
+                assert!(started_brute);
+                if std::env::var("XMAS_MODE").as_deref() == Ok("retry") {
+                    sf.active_search.as_mut().unwrap().bruteforcer.as_mut().unwrap().force_capped_third_pass();
+                }
+            }
+        }
+
+        if let Some(an) = &sf.last_analysis {
+            if an.room_name == "rHell2" && goal == ShortcutGoalMode::SpecificObject(711) {
+                assert!(!an.static_refreshers.is_empty(), "bottles should restore jumps");
+            }
+            println!(
+                "ANALYSIS: room_id={} room_name='{}' size={}x{} start={:?} bbox_rel={:?} moving_haz={} moving_solid={} has_moving_warps={} solids={} plats={} warps={} mech={} vines={} waters={} grav={} env={}",
+                an.room_id,
+                an.room_name,
+                an.room_w,
+                an.room_h,
+                an.player_start,
+                an.player_bbox_rel,
+                an.moving_hazard_count,
+                an.moving_solid_count,
+                an.has_moving_warps,
+                an.static_solids.len(),
+                an.static_platforms.len(),
+                an.warps_and_exits.len(),
+                an.mechanics.len(),
+                an.static_vines.len(),
+                an.static_waters.len(),
+                an.static_grav_arrows.len(),
+                an.static_env_effects.len(),
+            );
+            for w in &an.warps_and_exits {
+                println!("  warp oid={} name='{}' bbox={:?}", w.object_index, w.name, w.bbox);
+            }
+        }
+
+        {
+            #[allow(clippy::type_complexity)]
+            let mut by_oid: std::collections::BTreeMap<i32, (String, HitboxCategory, bool, usize, Vec<[i32; 4]>)> =
+                std::collections::BTreeMap::new();
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                let oid = inst.object_index.get();
+                let name = game
+                    .assets
+                    .objects
+                    .get_asset(oid)
+                    .map(|o| o.name.decode(game.encoding).into_owned())
+                    .unwrap_or_else(|| format!("obj_{}", oid));
+                let cat = classifier.category_of(oid);
+                let solid = inst.solid.get();
+                let mask_id = {
+                    let m = inst.mask_index.get();
+                    if m >= 0 { m } else { inst.sprite_index.get() }
+                };
+                let spr = game.assets.sprites.get_asset(mask_id).map(|s| s.as_ref());
+                let bb = compute_gm8_bbox_i32(inst, spr);
+                let entry = by_oid.entry(oid).or_insert_with(|| (name, cat, solid, 0, Vec::new()));
+                entry.3 += 1;
+                if let Some(b) = bb {
+                    if entry.4.len() < 3 {
+                        entry.4.push(b);
+                    }
+                }
+            }
+            println!("UNIQUE OBJECTS ({}):", by_oid.len());
+            for (oid, (name, cat, solid, cnt, bbs)) in &by_oid {
+                println!("  oid={:4} cnt={:3} cat={:<7?} solid={:<5} name='{}' bb={:?}", oid, cnt, cat, solid, name, bbs);
+            }
+        }
+
+        if let Some(s) = &sf.active_search {
+            if let Some(bp) = &s.bruteforcer {
+                let rw = bp.map.rw;
+                let rh = bp.map.rh;
+                println!("BRUTEFORCER HEURISTIC MAP (32px grid, {}x{}):", rw / 32, rh / 32);
+                for ty in 0..(rh / 32) {
+                    let mut row = String::new();
+                    for tx in 0..(rw / 32) {
+                        let mut best_h = u16::MAX;
+                        let mut any_safe = false;
+                        for dy in (0..32).step_by(4) {
+                            for dx in (0..32).step_by(4) {
+                                let px = tx * 32 + dx;
+                                let py = ty * 32 + dy;
+                                let idx = (py as usize) * (rw as usize) + (px as usize);
+                                if (bp.map.cells[idx] & (COL_SOLID | COL_KILLER)) == 0 {
+                                    any_safe = true;
+                                    let hv = bp.heuristic.at(&bp.map, px, py as f64, false);
+                                    if hv < best_h {
+                                        best_h = hv;
+                                    }
+                                }
+                            }
+                        }
+                        if !any_safe {
+                            row.push_str(" ###");
+                        } else if best_h == u16::MAX {
+                            row.push_str(" ---");
+                        } else {
+                            row.push_str(&format!(" {:3}", best_h.min(999)));
+                        }
+                    }
+                    println!("y={:3} |{}", ty * 32, row);
+                }
+            }
+        }
+
+        let mut tick_times = Vec::new();
+        let t0 = Instant::now();
+        let mut next_log_s = 2.0f32;
+        while sf.is_scanning() {
+            if christmas && !force_explore {
+                assert!(sf.active_search.as_ref().unwrap().bruteforcer.is_some(), "unexpected fallback");
+            }
+            let tick_start = Instant::now();
+            sf.tick_search(
+                &mut game,
+                &game_renderer_state,
+                &ui_renderer_state,
+                &mut classifier,
+                &record_settings,
+                if christmas { 8_000 } else { 35_000 },
+                Language::English,
+            );
+            tick_times.push(tick_start.elapsed().as_micros());
+            let elapsed_s = t0.elapsed().as_secs_f32();
+            if elapsed_s >= next_log_s {
+                next_log_s += 2.0;
+                if let Some(s) = &sf.active_search {
+                    if let Some(bp) = &s.bruteforcer {
+                        println!(
+                            "[{:.1}s] BRUTE P{} best_h={:.1}f",
+                            elapsed_s,
+                            bp.pass_number(),
+                            s.best_frontier_heur,
+                        );
+                    } else {
+                        println!(
+                            "[{:.1}s] FALLBACK heur={:.1} cells={} sim={} bursts={} best={:?} range={:?} launch={:?}",
+                            elapsed_s,
+                            s.best_frontier_heur,
+                            s.archive.len(),
+                            s.simulated_frames, s.rollouts_run,
+                            s.archive.values().min_by_key(|c| c.heur_px as i32).map(|c| (c.end_x as i32,c.end_y as i32,c.g_frames)),
+                            s.archive.values().fold((9999,0), |(x,y),c| (x.min(c.end_x as i32),y.max(c.end_y as i32))),
+                            s.active_burst.as_ref().map(|b| (b.cell_end_x as i32, b.cell_end_y as i32,b.strategy)),
+                        );
+                    }
+                }
+            }
+            if elapsed_s >= if full { 170.0 } else { 105.0 } {
+                println!("Diagnostic time limit reached.");
+                break;
+            }
+        }
+
+        if let Some(s) = &sf.active_search {
+            if let Some(bp) = &s.bruteforcer {
+                bp.debug_dump_relay();
+            }
+        }
+        tick_times.sort_unstable();
+        if !tick_times.is_empty() {
+            println!("DIAG ticks={} p99={}us max={}us", tick_times.len(),
+                tick_times[tick_times.len()*99/100], tick_times.last().unwrap());
+        }
+        match &sf.status {
+            ShortcutStatus::Found(sol) => println!(
+                "FINAL STATUS: Found frames={} goal='{}' in {:.2}s",
+                sol.total_frames,
+                sol.goal_label,
+                t0.elapsed().as_secs_f32()
+            ),
+            ShortcutStatus::NotFound { reason, explored_nodes, .. } => {
+                println!("FINAL STATUS: NotFound ({}): {}", explored_nodes, reason)
+            },
+            ShortcutStatus::Scanning => println!("FINAL STATUS: Still scanning at diagnostic time limit."),
+            other => println!("FINAL STATUS: {:?}", std::mem::discriminant(other)),
+        }
+
+        let solved = matches!(&sf.status, ShortcutStatus::Found(sol) if sol.total_frames > 0);
+        if christmas && goal == ShortcutGoalMode::Auto && matches!(game.room.id, 161 | 170 | 171 | 268) {
+            let ShortcutStatus::Found(sol) = &sf.status else { panic!("missed Christmas warp") };
+            let next_room = if game.room.id == 161 {267} else {game.room.id + 1};
+            let vks = ShortcutVks::resolve();
+            let mouse = (game.input.mouse_x(), game.input.mouse_y());
+            let mut held = read_held_mask_from_game(&game, &vks);
+            let mut fired = false;
+            let mut trace = String::from("route_frame,room_before,mask,room_after\n");
+            let mut broke_top = false;
+            for (i,&mask) in sol.input_steps.iter().enumerate() {
+                let (frame, next) = build_frame_from_mask(held, mask, &vks, mouse);
+                held = next;
+                let before = game.room.id;
+                fired |= mask & (MASK_SHOOT_TAP | MASK_SHOOT) != 0;
+                assert!(step_sim_frame(&mut game, &frame));
+                trace.push_str(&format!("{},{},{},{}\n", i+1, before, mask, game.room.id));
+                if game.room.id == 268 && !broke_top {
+                    let mut top = false;
+                    let mut it = game.room.instance_list.iter_by_drawing();
+                    while let Some(h) = it.next(&game.room.instance_list) {
+                        let obj = game.room.instance_list.get(h);
+                        top |= obj.object_index.get()==885 && obj.x.get().to_i32()==480 && obj.y.get().to_i32()==256;
+                    }
+                    if !top {
+                        assert!(fired);
+                        println!("DIAG top destroyed at {i}");
+                        broke_top = true;
+                    }
+                }
+            }
+            if next_room == 269 {assert!(broke_top);}
+            assert_eq!(game.room.id, next_room);
+            if let Some(path) = std::env::var_os("XMAS_TRACE") {
+                std::fs::write(path,trace).unwrap();
+            }
+            println!("Independent replay confirmed room {}", game.room.id);
+        }
+        if full {
+            let ShortcutStatus::Found(sol) = &sf.status else { panic!("Explore failed to finish rHell2") };
+            assert_eq!((sol.anchor_room, sol.reach_room, game.room.id), (164, 155, 164));
+            let vks = ShortcutVks::resolve();
+            let mouse = (game.input.mouse_x(), game.input.mouse_y());
+            let mut held = read_held_mask_from_game(&game, &vks);
+            let mut trace = String::from("frame,room_before,x_before,y_before,input_mask,key_events,room_after\n");
+            for (i, &mask) in sol.input_steps.iter().enumerate() {
+                let (frame, next) = build_frame_from_mask(held, mask, &vks, mouse);
+                held = next;
+                assert_eq!(game.room.id, 164);
+                assert!(step_sim_frame(&mut game, &frame));
+                let pos = &sol.trajectory[i];
+                trace.push_str(&format!("{},164,{:.3},{:.3},{},\"{:?}\",{}\n",
+                    sol.anchor_frame + i, pos.x, pos.y, mask, frame.inputs, game.room.id));
+            }
+            assert_eq!(game.room.id, 155);
+            if let Some(path) = std::env::var_os("OPENGMK_EXPLORE_TRACE") {
+                std::fs::write(path, trace).unwrap();
+            }
+            println!("Independent replay confirmed room {}", game.room.id);
+        }
+        if force_explore {
+            let hm = sf.last_heatmap.as_ref().expect("Explore must record visits");
+            assert_eq!(hm.cell_px, 1);
+            assert!(hm.max_count > 0 && !started_brute);
+        }
+        if require_brute && game.room.id == 274 {
+            use crate::game::recording::{overlay::RoomViewport, room_camera::Scene};
+            let view = RoomViewport {
+                src_x: 0.0, src_y: 0.0, src_w: 2400.0, src_h: 608.0, angle_deg: 0.0,
+                port_x: 0.0, port_y: 202.0, port_w: 800.0, port_h: 203.0,
+            };
+            let scene = Scene::capture(&game, view, [0.0; 2], [800.0,608.0]);
+            game.renderer.resize_framebuffer(800, 608, false);
+            scene.draw(&mut game.renderer);
+            game.renderer.flush_queue();
+            let pixels = game.renderer.get_pixels(0, 202, 800, 203);
+            assert!(pixels.chunks_exact(4).any(|p| p != &pixels[..4]));
+            if let Some(path) = std::env::var_os("OPEN_GMK_CAMERA_PREVIEW") {
+                image::save_buffer(path, &pixels, 800, 203, image::ColorType::Rgba8).unwrap();
+            }
+        }
+        if let ShortcutGoalMode::CustomPoint(x, y) = goal {
+            assert!(matches!(&sf.status, ShortcutStatus::Found(sol)
+                if sol.goal_label == format!("Point ({}, {})", x, y)), "must reach the selected point");
+        }
+        drop(game);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        if let Some(cwd) = orig_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+        assert!(solved, "Did not reach the goal before the diagnostic time limit");
+        assert!(!require_brute || started_brute, "Bruteforcer must handle this room");
+    }
+
+    #[test]
+    fn recalibrate_only_when_observations_confirm_the_change() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            320, 320, [-5, -12, 5, 8], &[[0, 300, 319, 319]],
+            &[], &[], &[], &[], &[], &[], &[[280, 70, 300, 85]], false, false,
+        );
+        let phys = test_brute_phys();
+        let inputs = [BIN_JUMP, 0, 0, BIN_RELEASE, 0, 0, BIN_JUMP, 0, 0, 0, 0, 0].map(|k| k | BIN_RIGHT);
+        let trace = |p: BrutePhysicsParams| {
+            let mut s = BruteState {
+                x: 80, y: 291.0, vspeed: 0.0, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0,
+            };
+            let mut before = Vec::new();
+            let mut observed = Vec::new();
+            for input in inputs {
+                before.push(s);
+                s = step_brute_player(&s, input, &map, &p, None).unwrap();
+                observed.push((f64::from(s.x), s.y, s.vspeed));
+            }
+            (before, observed)
+        };
+        let (correct, mut actual) = trace(phys);
+        for wrong in [
+            BrutePhysicsParams { walk_speed: 4.0, ..phys },
+            BrutePhysicsParams { gravity: 0.5, ..phys },
+            BrutePhysicsParams { first_jump: 8.9, ..phys },
+            BrutePhysicsParams { second_jump: 7.5, ..phys },
+            BrutePhysicsParams { release_mult: 0.55, ..phys },
+        ] {
+            let (predicted, _) = trace(wrong);
+            let fixed = calibrate_motion(&map, wrong, &inputs, &predicted, &actual).unwrap();
+            assert_eq!(trace(fixed).1, actual);
+        }
+        actual[3].1 += 3.0;
+        assert!(calibrate_motion(&map, phys, &inputs, &correct, &actual).is_none());
+    }
+
+    #[test]
+    fn spawn_gravity_delay_expires_after_one_frame() {
+        let map = BruteCollisionMap::from_layers_for_test(
+            160, 144, [-5, -12, 5, 8], &[[0, 128, 159, 143]],
+            &[], &[], &[], &[], &[], &[], &[[128, 46, 145, 70]], false, false,
+        );
+        let phys = test_brute_phys();
+        let spawn = BruteState {
+            x: 80, y: 119.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_SKIP_INITIAL_GRAVITY,
+            jumps_left: 1, used_ref: 0,
+        };
+        let idle = step_brute_player(&spawn, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        assert_eq!(idle.flags & FL_SKIP_INITIAL_GRAVITY, 0);
+        assert_ne!(spawn.state_key(2, false, true), idle.state_key(2, false, true));
+        let immediate = step_brute_player(&spawn, BIN_JUMP, &map, &phys, None).unwrap();
+        let delayed = step_brute_player(&idle, BIN_JUMP, &map, &phys, None).unwrap();
+        assert!((immediate.vspeed + phys.first_jump).abs() < 1e-6);
+        assert!((delayed.vspeed - immediate.vspeed - phys.gravity).abs() < 1e-6);
+    }
+
+    #[test]
+    fn brute_room_astar_backtracks_around_overhang() {
+        // Warp directly above the spawn, but the only way up is past the left end.
+        let map = BruteCollisionMap::from_layers_for_test(
+            160, 144, [-5, -12, 5, 8], &[[0, 128, 159, 143], [65, 76, 159, 85]],
+            &[], &[], &[], &[], &[], &[], &[[128, 46, 145, 70]], false, false,
+        );
+        let phys = test_brute_phys();
+        let start = BruteState {
+            x: 135, y: 119.0, vspeed: 0.0, flags: FL_CAN_DJUMP,
+            jumps_left: 1, used_ref: 0,
+        };
+        let (eps, budget) = map.initial_search_resolution(100);
+        assert!(map.initial_search_resolution(600).1 > budget);
+        assert_eq!(eps, 2);
+        let (path, _, _) = run_standalone_brute_astar(&map, &phys, start, eps, 1, 1, budget)
+            .expect("A* must move away from the warp to get around the ceiling");
+        let mut state = start;
+        let mut min_x = state.x;
+        for input in path {
+            state = step_brute_player(&state, input, &map, &phys, None).unwrap();
+            min_x = min_x.min(state.x);
+        }
+        assert!(min_x < 60);
+        assert!(map.on_warp(state.x, state.y));
+    }
+
+    #[test]
+    fn brute_vine_preserves_shift_state_and_charges_fresh_press() {
+        let phys = test_brute_phys();
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            128, 192, [-5, -12, 5, 8], &[], &[], &[], &[],
+            &[(VineSide::Left, VineBehavior::Normal, [30, 20, 31, 60])],
+            &[], &[], &[], &[[110, 20, 120, 40]], false, false,
+        );
+        let free = BruteState {
+            x: 37, y: 40.0, vspeed: 2.4, flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1, used_ref: 0,
+        };
+        let held = BruteState { flags: free.flags | FL_JUMP_HELD, ..free };
+        for eps in [1, 10, 25] {
+            let mut visited = VisitedStateSet::new(&map, &phys, eps);
+            for state in [free, held] {
+                let key = state.state_key(eps, true, true);
+                assert!(visited.add(&state, key));
+                assert!(!visited.add(&state, key));
+            }
+        }
+        let fresh = step_brute_player(&free, BIN_RIGHT, &map, &phys, None).unwrap();
+        let keep = step_brute_player(&held, BIN_RIGHT, &map, &phys, None).unwrap();
+        assert_eq!((fresh.x, fresh.jumps_left, fresh.flags & FL_CAN_DJUMP), (52, 0, 0));
+        assert_eq!((keep.x, keep.jumps_left), (52, 1));
+        assert!(step_brute_player(&held, BIN_RIGHT | BIN_JUMP | BIN_RELEASE, &map, &phys, None).is_none());
+
+        // A fall followed by a jump with both Shift keys held needs a real repress.
+        let fall = BruteState { x: 80, flags: held.flags | FL_JUMP_HELD2, ..held };
+        let next = step_brute_player(&fall, BIN_NEUTRAL, &map, &phys, None).unwrap();
+        let both = MASK_JUMP | MASK_JUMP_RSHIFT;
+        let masks = brute_inputs_to_gm8_masks_with_map(
+            &[BIN_NEUTRAL, BIN_JUMP], &[fall, next], both, &phys, Some(&map),
+        );
+        assert_eq!(masks, [both, MASK_JUMP_REPRESS]);
+        assert_ne!(next.flags & FL_JUMP_HELD2, 0);
+    }
+
+    #[test]
+    fn brute_dead_zone_hard_block_and_pixel_heatmap() {
+        assert_eq!(HEATMAP_CELL, 1, "heatmap must be 1x1 pixel resolution");
+        let phys = test_brute_phys();
+        let map = BruteCollisionMap::from_layers_full_for_test(
+            240,
+            160,
+            [-5, -12, 5, 8],
+            &[[0, 140, 239, 159]], // floor at stand_y=131
+            &[[110, 60, 128, 139]], // divider with low corridor above or long detour
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[200, 110, 224, 138]],
+            false,
+            false,
+        );
+        let h_clear = BruteHeuristic::build_with_dead_zones(&map, &phys, Some((30, 131)), 0.0, false, &[]);
+        let d_clear = h_clear.at(&map, 30, 131.0, false);
+        assert!(d_clear < u16::MAX);
+
+        // Blocking the only gap via a hard DeadZone disconnects `grav_strict` (forcing fallback).
+        let dz = [DeadZone { bbox: [108, 0, 130, 62], hard: true, created_at_g: 0 }];
+        let h_blocked = BruteHeuristic::build_with_dead_zones(&map, &phys, Some((30, 131)), 0.0, false, &dz);
+        assert_eq!(
+            h_blocked.tier_label,
+            "box_fallback",
+            "hard DeadZone across only gap must disconnect grav_strict"
+        );
+        assert!(!h_blocked.gravity_restricted);
+
+        // Soft-penalty DeadZone across the same gap keeps `grav_strict` reachable while adding >= 120f penalty.
+        let dz_soft = [DeadZone { bbox: [108, 0, 130, 62], hard: false, created_at_g: 0 }];
+        let h_soft = BruteHeuristic::build_with_dead_zones(&map, &phys, Some((30, 131)), 0.0, false, &dz_soft);
+        assert_eq!(h_soft.tier_label, "grav_strict");
+        let d_soft = h_soft.at(&map, 30, 131.0, false);
+        assert!(d_soft < u16::MAX);
+        assert!(
+            d_soft >= d_clear + 120,
+            "soft DeadZone must add >=120f penalty: soft={} clear={}",
+            d_soft,
+            d_clear
+        );
+
+        // Two-gap ceiling: hard DeadZone over the near gap routes grav_strict via the far gap
+        // while post-filling passable interior cells of the hard DeadZone to finite dist (< u16::MAX).
+        let map_2gap = BruteCollisionMap::from_layers_full_for_test(
+            260,
+            160,
+            [-5, -12, 5, 8],
+            &[
+                [0, 140, 259, 159],   // floor at stand_y=131
+                [0, 82, 99, 102],     // left ceiling segment
+                [136, 82, 199, 102],  // center ceiling segment (near gap x=100..135, far gap x=200..259)
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[105, 42, 129, 68]],
+            false,
+            false,
+        );
+        let h_2gap_clear = BruteHeuristic::build_with_dead_zones(&map_2gap, &phys, Some((115, 131)), 0.0, false, &[]);
+        let d_2gap_clear = h_2gap_clear.at(&map_2gap, 115, 131.0, false);
+        assert!(d_2gap_clear < u16::MAX);
+
+        let dz_near = [DeadZone { bbox: [100, 74, 135, 108], hard: true, created_at_g: 0 }];
+        let h_2gap_detour =
+            BruteHeuristic::build_with_dead_zones(&map_2gap, &phys, Some((115, 131)), 0.0, false, &dz_near);
+        assert_eq!(h_2gap_detour.tier_label, "grav_strict");
+        assert!(h_2gap_detour.gravity_restricted);
+        let d_2gap_detour = h_2gap_detour.at(&map_2gap, 115, 131.0, false);
+        assert!(d_2gap_detour < u16::MAX);
+        assert!(
+            d_2gap_detour > d_2gap_clear + 20,
+            "far-gap detour {} must strictly exceed near-gap {}",
+            d_2gap_detour,
+            d_2gap_clear
+        );
+        let d_inside_hard = h_2gap_detour.at(&map_2gap, 117, 92.0, false);
+        assert!(
+            d_inside_hard < u16::MAX,
+            "passable cell inside hard DeadZone must stay finite for A*, got {}",
+            d_inside_hard
+        );
+    }
+
+    #[test]
+    fn brute_top_oob_open_sky_jump_and_ceiling_block_collision() {
+        let phys = test_brute_phys();
+        // 1. Model the Awful Needle finish: open sky x=320..447 over 6 mini spikes, ceiling blocks x=256..319, warp [194,2,219,28]
+        let map = BruteCollisionMap::from_layers_for_test_with_top_pad(
+            480,
+            160,
+            [-5, -12, 5, 8],
+            &[
+                [336, 64, 479, 95], // starting ledge (stand_y = 55)
+                [0, 0, 191, 31],
+                [256, 0, 319, 31],
+                [448, 0, 479, 31],
+            ],
+            &[
+                [336, 48, 431, 63],  // 6 mini spikes on ledge
+                [224, 0, 255, 31],   // downward spike next to warp
+                [0, 128, 479, 159],  // hazard floor
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[194, 2, 219, 28]],
+            false,
+            false,
+            112,
+        );
+        let root_state = BruteState {
+            x: 443,
+            y: 55.4,
+            vspeed: 0.0,
+            flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let (inputs, end_state, _visited) = run_standalone_brute_astar(&map, &phys, root_state, 10, 3, 2, 600_000)
+            .expect("must solve finish over open sky y < 0 with top_pad=112");
+        assert!(map.on_warp_grav(end_state.x, end_state.y, false));
+
+        // Verify the solved trajectory actually arcs into y < 0
+        let mut cur = root_state;
+        let mut min_y = cur.y;
+        for &inp in &inputs {
+            cur = step_brute_player(&cur, inp, &map, &phys, None).expect("solved step must stay alive");
+            if cur.y < min_y {
+                min_y = cur.y;
+            }
+        }
+        assert!(min_y < 0.0, "expected open-sky trajectory to enter y < 0, got min_y={:.2}", min_y);
+
+        // 2. Verify negative-y solid block collision & downward dilation into y >= 0, while open sky stays free
+        let neg_map = BruteCollisionMap::from_layers_for_test_with_top_pad(
+            240,
+            64,
+            [-5, -12, 5, 8],
+            &[[100, -32, 131, -1]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[200, 16, 224, 40]],
+            false,
+            false,
+            64,
+        );
+        assert_ne!(
+            neg_map.get_cols(115, -16.0, false) & COL_SOLID,
+            0,
+            "negative-y solid must block player inside y < 0"
+        );
+        assert_ne!(
+            neg_map.get_cols(115, 5.0, false) & COL_SOLID,
+            0,
+            "solid ending at y=-1 must dilate downward into player head at y=5 (5 + rel[1]=-7..)"
+        );
+        assert_eq!(
+            neg_map.get_cols(200, -16.0, false) & COL_SOLID,
+            0,
+            "open sky column must remain free"
+        );
+    }
+
+    #[test]
+    fn brute_low_rise_tier_blocks_high_spike_hallucination() {
+        let phys = test_brute_phys();
+        // Tall barrier at world x=[70..85] (dilated x=[65..90], y=[68..219]; open pixel above wall = y 67).
+        // From (105, 115), going left to goal [10..34, 40..64] needs 48px rise (<= max_air_rise 62, > max_low_rise 28).
+        // Otherwise player must drop right onto deep floor x>=215, y=191, reset on floor, and climb back left (~100f).
+        let map = BruteCollisionMap::from_layers_for_test(
+            300,
+            220,
+            [-5, -12, 5, 8],
+            &[
+                [70, 76, 85, 219],    // tall wall sealing x=65..90 for y >= 68
+                [220, 200, 299, 219], // safe floor far right (stand_y = 191)
+            ],
+            &[
+                [91, 200, 214, 219],  // spike floor under left/mid corridor
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[10, 40, 34, 64]],
+            false,
+            false,
+        );
+
+        let st_with_djump = BruteState {
+            x: 105,
+            y: 115.0,
+            vspeed: 0.0,
+            flags: FL_FACING_RIGHT | FL_CAN_DJUMP,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        let st_low_rise = BruteState {
+            x: 105,
+            y: 115.0,
+            vspeed: -3.0, // mom = 9.8px <= max_low_rise (28), cannot clear 48px wall
+            flags: FL_FACING_RIGHT,
+            jumps_left: 0,
+            used_ref: 0,
+        };
+        let st_falling_step = BruteState {
+            x: 105,
+            y: 115.0,
+            vspeed: -0.4, // v_up <= gravity (0.4), next step v >= 0 (dist_fall)
+            flags: FL_FACING_RIGHT,
+            jumps_left: 0,
+            used_ref: 0,
+        };
+
+        let dummy_dz = [DeadZone {
+            bbox: [280, 10, 295, 25],
+            hard: true,
+            created_at_g: 0,
+        }];
+        for zones in [&[][..], &dummy_dz[..]] {
+            let h = BruteHeuristic::build_with_dead_zones(&map, &phys, Some((240, 191)), 0.0, false, zones);
+            assert_eq!(h.tier_label, "grav_strict");
+            assert!(
+                h.normal.max_low_rise > 0 && h.normal.max_low_rise <= 28,
+                "expected max_low_rise in 1..=28, got {}",
+                h.normal.max_low_rise
+            );
+
+            let h_air = h.at_state(&map, &phys, &st_with_djump);
+            let h_low = h.at_state(&map, &phys, &st_low_rise);
+            let h_fall = h.at_state(&map, &phys, &st_falling_step);
+            assert!(
+                h_air < 35,
+                "with double-jump available, dist_air should cross 48px wall directly: h_air={}",
+                h_air
+            );
+            assert!(
+                h_low > h_air + 30,
+                "low-rise state (v=-3, 0 air jumps) must use dist_low detour instead of flying 48px over wall: h_low={} h_air={}",
+                h_low,
+                h_air
+            );
+            assert!(
+                h_fall >= h_low && h_fall < u16::MAX,
+                "falling state (v_up <= g, 0 air jumps) must use dist_fall >= dist_low: h_fall={} h_low={}",
+                h_fall,
+                h_low
+            );
+        }
+    }
+
+    #[test]
+    fn brute_inputs_to_gm8_masks_releases_shift_on_grounded_and_apex_landing() {
+        let phys = test_brute_phys();
+
+        // Scenario 1: Grounded walk while LShift is already held (vspeed == 0.0 on solid floor)
+        // -> Jump 1 -> rising Air Jump 2 (must silently free Shift on frame 0 so Air Jump uses RShift, not REPRESS).
+        let floor_map = BruteCollisionMap::from_layers_for_test(
+            200,
+            128,
+            [-5, -12, 5, 8],
+            &[[0, 96, 199, 127]],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[[180, 72, 196, 95]],
+            false,
+            false,
+        );
+        let inputs_1 = vec![
+            BIN_RIGHT,
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_JUMP,
+        ];
+        let mut states_1 = Vec::with_capacity(inputs_1.len());
+        let mut cur = BruteState {
+            x: 40,
+            y: 87.4,
+            vspeed: 0.0,
+            flags: FL_FACING_RIGHT | FL_CAN_DJUMP | FL_JUMP_HELD,
+            jumps_left: 1,
+            used_ref: 0,
+        };
+        for &inp in &inputs_1 {
+            states_1.push(cur);
+            cur = step_brute_player(&cur, inp, &floor_map, &phys, None).expect("scenario 1 step alive");
+        }
+        assert_eq!(states_1[0].vspeed, 0.0);
+        assert_eq!(
+            states_1[1].flags & FL_JUMP_HELD,
+            0,
+            "step_brute_player must clear FL_JUMP_HELD on grounded vspeed==0 frame"
+        );
+        let masks_1 = brute_inputs_to_gm8_masks_with_map(&inputs_1, &states_1, MASK_JUMP, &phys, Some(&floor_map));
+        assert_eq!(masks_1[0], MASK_RIGHT, "grounded vspeed==0 must silently release held Shift");
+        assert_eq!(masks_1[1], MASK_RIGHT | MASK_JUMP, "Jump 1 must use freshly freed LShift");
+        assert_eq!(
+            masks_1[2],
+            MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT,
+            "Air Jump 2 must use RShift"
+        );
+        assert!(masks_1.iter().all(|m| (m & MASK_JUMP_REPRESS) == 0));
+
+        // Scenario 2: Exact 2-Shift bijection on 3 consecutive rising jumps (Jump 1 -> Jump 2 -> Air Jump 3).
+        let mut phys3 = test_brute_phys();
+        phys3.max_jumps = 3;
+        let root3 = BruteState {
+            x: 40,
+            y: 87.4,
+            vspeed: 0.0,
+            flags: FL_FACING_RIGHT | FL_CAN_DJUMP,
+            jumps_left: 2,
+            used_ref: 0,
+        };
+
+        // 2a: Without BIN_RELEASE between jumps -> Air Jump 3 hits forced repress in BOTH simulator and GM8 masks.
+        let inputs_2a = vec![
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_JUMP,
+        ];
+        let mut states_2a = Vec::with_capacity(inputs_2a.len());
+        let mut s2a = root3;
+        for &inp in &inputs_2a {
+            states_2a.push(s2a);
+            s2a = step_brute_player(&s2a, inp, &floor_map, &phys3, None).expect("scenario 2a step alive");
+        }
+        assert_ne!(states_2a[1].flags & FL_JUMP_HELD, 0);
+        assert_eq!(states_2a[1].flags & FL_JUMP_HELD2, 0);
+        assert_ne!(states_2a[2].flags & FL_JUMP_HELD, 0);
+        assert_ne!(states_2a[2].flags & FL_JUMP_HELD2, 0);
+        assert_ne!(s2a.flags & FL_JUMP_HELD, 0);
+        assert_eq!(s2a.flags & FL_JUMP_HELD2, 0, "forced repress must reset to LShift only");
+        assert_eq!(
+            s2a.vspeed,
+            -phys3.second_jump * phys3.release_mult + phys3.gravity,
+            "forced repress in step_brute_player must apply release_mult before gravity"
+        );
+        let masks_2a = brute_inputs_to_gm8_masks_with_map(&inputs_2a, &states_2a, 0, &phys3, Some(&floor_map));
+        assert_eq!(masks_2a[0], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks_2a[1], MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT);
+        assert_eq!(masks_2a[2], MASK_RIGHT | MASK_JUMP_REPRESS);
+
+        // 2b: With BIN_RELEASE before Jump 2 -> FL_JUMP_HELD clears, Air Jump 3 keeps full height without repress.
+        let inputs_2b = vec![
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_RELEASE,
+            BIN_RIGHT | BIN_JUMP,
+            BIN_RIGHT | BIN_JUMP,
+        ];
+        let mut states_2b = Vec::with_capacity(inputs_2b.len());
+        let mut s2b = root3;
+        for &inp in &inputs_2b {
+            states_2b.push(s2b);
+            s2b = step_brute_player(&s2b, inp, &floor_map, &phys3, None).expect("scenario 2b step alive");
+        }
+        assert_eq!(states_2b[2].flags & (FL_JUMP_HELD | FL_JUMP_HELD2), 0);
+        assert_eq!(
+            s2b.vspeed,
+            -phys3.second_jump + phys3.gravity,
+            "clean release before Jump 2 must give Air Jump 3 full un-released vspeed"
+        );
+        let masks_2b = brute_inputs_to_gm8_masks_with_map(&inputs_2b, &states_2b, 0, &phys3, Some(&floor_map));
+        assert_eq!(masks_2b[0], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks_2b[1], MASK_RIGHT);
+        assert_eq!(masks_2b[2], MASK_RIGHT | MASK_JUMP);
+        assert_eq!(masks_2b[3], MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT);
+        assert!(masks_2b.iter().all(|m| (m & MASK_JUMP_REPRESS) == 0));
+    }

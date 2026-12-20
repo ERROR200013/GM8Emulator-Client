@@ -1,5 +1,24 @@
 use super::*;
 
+fn endpoint_gap(x: f32, y: f32, rel: [i32; 4], goals: &[[i32; 4]]) -> Option<f32> {
+    let [l, t, r, b] = rel.map(|n| n as f32);
+    goals.iter().map(|&[x1, y1, x2, y2]| {
+        let dx = (x1 as f32 - (x + r)).max(x + l - x2 as f32).max(0.0);
+        let dy = (y1 as f32 - (y + b)).max(y + t - y2 as f32).max(0.0);
+        dx.hypot(dy)
+    }).reduce(f32::min)
+}
+
+#[test]
+fn overlay_reports_gap_to_nearest_goal_hitbox() {
+    let goals = [[0, 0, 5, 5], [322, 418, 347, 444]];
+    let rel = [-5, -12, 5, 8];
+    assert!(endpoint_gap(748.0, 243.0, rel, &goals).unwrap() > 400.0);
+    assert_eq!(endpoint_gap(352.0, 430.0, rel, &goals), Some(0.0));
+    assert_eq!(endpoint_gap(355.0, 406.0, rel, &goals), Some(5.0));
+    assert_eq!(endpoint_gap(355.0, 406.0, rel, &[]), None);
+}
+
 impl ShortcutFinderState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_window(
@@ -75,10 +94,13 @@ impl ShortcutFinderState {
                     }
                 }
                 if let Some(an) = &self.last_analysis {
+                    let entries = an.warps_and_exits.iter().filter(|w| is_up_activated_entry_name(&w.name)).count();
                     frame.text(&format!(
-                        "  {} {}  |  {} {}  |  {} {}",
-                        tr(lang, "Exits/Warps:", "Выходы/варпы:"),
-                        an.warps_and_exits.len(),
+                        "  {} {} | {} {} | {} {} | {} {}",
+                        tr(lang, "Exits:", "Выходы:"),
+                        an.warps_and_exits.len() - entries,
+                        tr(lang, "Up:", "Вверх:"),
+                        entries,
                         tr(lang, "Mechanics:", "Механики:"),
                         an.mechanics.len(),
                         tr(lang, "Moving:", "Движущ.:"),
@@ -97,6 +119,34 @@ impl ShortcutFinderState {
                             .collect();
                         frame.same_line();
                         frame.text_disabled(&format!("[{}: {}]", tr(lang, "Edges", "Края"), edges_str.join(",")));
+                    }
+                    let env_total = an.static_vines.len()
+                        + an.static_waters.len()
+                        + an.static_grav_arrows.len()
+                        + an.static_platforms.len()
+                        + an.static_refreshers.len()
+                        + an.static_env_effects.len();
+                    if env_total > 0 {
+                        let mut parts = Vec::new();
+                        if !an.static_vines.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Vines", "Лианы"), an.static_vines.len()));
+                        }
+                        if !an.static_waters.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Water", "Вода"), an.static_waters.len()));
+                        }
+                        if !an.static_grav_arrows.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Grav", "Грав."), an.static_grav_arrows.len()));
+                        }
+                        if !an.static_platforms.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Plat", "Платф."), an.static_platforms.len()));
+                        }
+                        if !an.static_refreshers.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Ref", "Сброс"), an.static_refreshers.len()));
+                        }
+                        if !an.static_env_effects.is_empty() {
+                            parts.push(format!("{}({})", tr(lang, "Extra", "Доп."), an.static_env_effects.len()));
+                        }
+                        frame.text_disabled(&format!("  {}: {}", tr(lang, "Env", "Среда"), parts.join(" ")));
                     }
                 }
                 frame.text_disabled(tr(
@@ -118,6 +168,9 @@ impl ShortcutFinderState {
                     ShortcutGoalMode::RoomEdge(e) => e.label(lang).to_owned(),
                     ShortcutGoalMode::CustomPoint(gx, gy) => {
                         format!("{} ({}, {})", tr(lang, "Point", "Точка"), gx, gy)
+                    },
+                    ShortcutGoalMode::SpecificEntry { bbox, .. } => {
+                        format!("{} ({}, {})", tr(lang, "Entry: Up", "Вход: Вверх"), (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
                     },
                     ShortcutGoalMode::SpecificObject(oid) => {
                         let name = self
@@ -160,13 +213,15 @@ impl ShortcutFinderState {
                         if !an.warps_and_exits.is_empty() {
                             frame.separator();
                             for w in &an.warps_and_exits {
-                                let lbl = format!("[Warp] {} (#{})", w.name, w.object_index);
-                                if frame
-                                    .selectable_config(&lbl)
-                                    .selected(self.config.goal_mode == ShortcutGoalMode::SpecificObject(w.object_index))
-                                    .build()
-                                {
-                                    self.config.goal_mode = ShortcutGoalMode::SpecificObject(w.object_index);
+                                let label = if is_up_activated_entry_name(&w.name) {
+                                    tr(lang, "Entry: Up", "Вход: Вверх")
+                                } else {
+                                    tr(lang, "Warp", "Варп")
+                                };
+                                let lbl = format!("[{}] {} (#{}, {:.0}, {:.0})", label, w.name, w.object_index, w.center.0, w.center.1);
+                                let mode = w.goal_mode(an.room_id);
+                                if frame.selectable_config(&lbl).selected(self.config.goal_mode == mode).build() {
+                                    self.config.goal_mode = mode;
                                 }
                             }
                         }
@@ -263,6 +318,18 @@ impl ShortcutFinderState {
                     }
                 }
 
+                if !self.is_scanning() {
+                    frame.text(tr(lang, "Method", "Метод"));
+                    frame.same_line();
+                    if frame.radio_button_bool("Bruteforcer##sf_primary", !self.force_explore) {
+                        self.force_explore = false;
+                    }
+                    frame.same_line();
+                    if frame.radio_button_bool("A* + Explore##sf_backup", self.force_explore) {
+                        self.force_explore = true;
+                    }
+                }
+
                 if CollapsingHeader::new(format!("{}###sf_opts_hdr", tr(lang, "Search Options", "Параметры поиска")))
                     .default_open(false)
                     .build(frame)
@@ -294,7 +361,7 @@ impl ShortcutFinderState {
                     frame.checkbox(
                         format!(
                             "{}##sf_shoot",
-                            tr(lang, "Allow Shoot (Z) for triggers/buttons", "Стрельба (Z) по кнопкам/триггерам")
+                            tr(lang, "Allow Shoot (Z) for triggers, buttons and ice", "Стрельба (Z) по кнопкам/триггерам")
                         ),
                         &mut self.config.allow_shoot,
                     );
@@ -319,6 +386,62 @@ impl ShortcutFinderState {
                         ),
                         &mut self.config.enable_tas_polish,
                     );
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_cactus",
+                            tr(lang, "Allow Cactus / Multi-Release", "Разрешить кактус / мульти-отпускание")
+                        ),
+                        &mut self.config.allow_cactus,
+                    );
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_rshift",
+                            tr(lang, "Allow Dual-Shift (LShift + RShift)", "Разрешить Dual-Shift (LShift + RShift)")
+                        ),
+                        &mut self.config.allow_dual_shift,
+                    );
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_water_off",
+                            tr(lang, "Water 1px Gravity Offset (Yuuutu)", "Вода со смещением +1px (Yuuutu)")
+                        ),
+                        &mut self.config.use_water_gravity_offset,
+                    );
+                    if frame.is_item_hovered() {
+                        frame.tooltip_text(tr(
+                            lang,
+                            "Enable for older Yuuutu-style engines that check water 1px ahead along gravity instead of current position.",
+                            "Включите для старых движков (Yuuutu), где вода проверяется со смещением 1px по гравитации.",
+                        ));
+                    }
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_wraph",
+                            tr(lang, "Wrap Horizontal (Torus)", "Зацикливание по горизонтали")
+                        ),
+                        &mut self.config.wrap_horizontal,
+                    );
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_wrapv",
+                            tr(lang, "Wrap Vertical (Torus)", "Зацикливание по вертикали")
+                        ),
+                        &mut self.config.wrap_vertical,
+                    );
+                    frame.checkbox(
+                        format!(
+                            "{}##sf_heatmap",
+                            tr(lang, "Show exploration heatmap", "Показывать тепловую карту поиска")
+                        ),
+                        &mut self.config.show_heatmap,
+                    );
+                    if frame.is_item_hovered() {
+                        frame.tooltip_text(tr(
+                            lang,
+                            "Shows search activity for Bruteforcer and A* + Explore. Warmer cells had more visits.",
+                            "Работает для Bruteforcer и A* + Explore. Чем теплее цвет, тем больше посещений.",
+                        ));
+                    }
                     frame.checkbox(
                         format!("{}##sf_draw", tr(lang, "Draw Trajectory Preview", "Рисовать траекторию")),
                         &mut self.config.show_trajectory,
@@ -347,9 +470,10 @@ impl ShortcutFinderState {
                     let can_stitch_graph_partial = self.active_search.as_ref().is_some_and(|s| {
                         s.anchor_frame == config.current_frame
                             && s.anchor_room == game.room.id
-                            && s.surrogate_planner
-                                .as_ref()
-                                .is_some_and(|p| !p.root_grounded || p.best_reached_plat != p.start_plat)
+                            && (s.bruteforcer.is_some()
+                                || s.surrogate_planner
+                                    .as_ref()
+                                    .is_some_and(|p| !p.root_grounded || p.best_reached_plat != p.start_plat))
                     });
 
                     if let Some(search) = &self.active_search {
@@ -368,29 +492,56 @@ impl ShortcutFinderState {
                         } else {
                             String::new()
                         };
-                        frame.text_colored(
-                            [1.0, 0.85, 0.30, 1.0],
-                            &format!(
-                                "{} (#{} · {:.1}s · {}{})",
-                                tr(lang, "Scanning", "Сканирование"),
-                                search.attempt_number,
-                                elapsed_s,
-                                if search.surrogate_planner.is_some() { "Fast Graph" } else { "GBFS+Explore" },
-                                stage_tag,
-                            ),
-                        );
-                        ProgressBar::new(frac)
-                            .size([-1.0, 20.0])
-                            .overlay_text(format!(
-                                "{} {} ({}p) | {} b/s | {} f/s | ~{:.0}px",
-                                search.archive.len(),
-                                tr(lang, "cells", "яч."),
-                                plat_cnt,
-                                rollouts_per_s,
-                                sim_per_s,
-                                search.best_frontier_heur
-                            ))
-                            .build(frame);
+                        if let Some(brute) = &search.bruteforcer {
+                            let visited = brute.visited_count();
+                            let states_per_s = (visited as f32 / elapsed_s).round() as usize;
+                            let ram_mb = brute.approx_bytes() as f32 / (1024.0 * 1024.0);
+                            frame.text_colored(
+                                [1.0, 0.85, 0.30, 1.0],
+                                &format!(
+                                    "{} (#{} · {:.1}s · Jump-Bruteforcer A* P{}{})",
+                                    tr(lang, "Scanning", "Сканирование"),
+                                    search.attempt_number,
+                                    elapsed_s,
+                                    brute.pass_number(),
+                                    stage_tag,
+                                ),
+                            );
+                            ProgressBar::new(frac)
+                                .size([-1.0, 20.0])
+                                .overlay_text(format!(
+                                    "{} st | {} st/s | {:.1} MB | ~{:.0}f",
+                                    visited,
+                                    states_per_s,
+                                    ram_mb,
+                                    search.best_frontier_heur
+                                ))
+                                .build(frame);
+                        } else {
+                            frame.text_colored(
+                                [1.0, 0.85, 0.30, 1.0],
+                                &format!(
+                                    "{} (#{} · {:.1}s · {}{})",
+                                    tr(lang, "Scanning", "Сканирование"),
+                                    search.attempt_number,
+                                    elapsed_s,
+                                    if search.surrogate_planner.is_some() { "Surrogate A*" } else { "A* + Explore" },
+                                    stage_tag,
+                                ),
+                            );
+                            ProgressBar::new(frac)
+                                .size([-1.0, 20.0])
+                                .overlay_text(format!(
+                                    "{} {} ({}p) | {} b/s | {} f/s | ~{:.0}px",
+                                    search.archive.len(),
+                                    tr(lang, "cells", "яч."),
+                                    plat_cnt,
+                                    rollouts_per_s,
+                                    sim_per_s,
+                                    search.best_frontier_heur
+                                ))
+                                .build(frame);
+                        }
                         if let Some(best) = &search.best_candidate {
                             frame.text_colored(
                                 [0.45, 1.0, 0.65, 1.0],
@@ -555,6 +706,28 @@ impl ShortcutFinderState {
                             );
                         }
 
+                        if !sol.notation_vertical.is_empty()
+                            && CollapsingHeader::new(format!(
+                                "{}###sf_jb_inputs",
+                                tr(lang, "Jump-Bruteforcer Inputs", "Инпуты Jump-Bruteforcer")
+                            ))
+                            .default_open(false)
+                            .build(frame)
+                        {
+                            frame.text_disabled("Vertical:");
+                            frame.text_wrapped(&sol.notation_vertical);
+                            if !sol.notation_horizontal.is_empty() {
+                                frame.text_disabled("Horizontal:");
+                                frame.text_wrapped(&sol.notation_horizontal);
+                            }
+                            if frame.small_button(format!("{}##sf_copy_jb", tr(lang, "Copy Notation", "Копировать"))) {
+                                frame.set_clipboard_text(format!(
+                                    "Vertical:\n{}\n\nHorizontal:\n{}",
+                                    sol.notation_vertical, sol.notation_horizontal
+                                ));
+                            }
+                        }
+
                         frame.spacing();
 
                         // Choice 1: Use Path (Auto-Clear)
@@ -693,6 +866,7 @@ impl ShortcutFinderState {
 pub fn draw_shortcut_overlay(
     frame: &imgui::Ui,
     game: &Game,
+    camera: Option<crate::game::recording::overlay::RoomViewport>,
     game_origin: [f32; 2],
     display_size: [f32; 2],
     record_settings: &RecordSettings,
@@ -713,9 +887,10 @@ pub fn draw_shortcut_overlay(
     let has_waypoints = !state.waypoints.is_empty();
     let show_hints = record_settings.shortcut_finder_open && state.config.show_analysis_hints;
     let show_traj = state.config.show_trajectory;
-    let scanning_heur = state.active_search.as_ref().map(|s| s.best_frontier_heur);
+    let show_heatmap = state.config.show_heatmap && state.last_heatmap.as_ref().is_some_and(|h| h.room_id == cur_room && h.max_count > 0);
 
     if !show_hints
+        && !show_heatmap
         && picking == ShortcutPickMode::None
         && custom_goal.is_none()
         && !has_waypoints
@@ -732,7 +907,7 @@ pub fn draw_shortcut_overlay(
     let scale_x = display_size[0] / fb_w;
     let scale_y = display_size[1] / fb_h;
     let game_max = [game_origin[0] + display_size[0], game_origin[1] + display_size[1]];
-    let viewports = collect_viewports(game);
+    let viewports = camera.map_or_else(|| collect_viewports(game), |v| vec![v]);
     let draw_list = frame.get_window_draw_list();
     let hovered_win = frame.is_window_hovered();
     let mouse_scr = frame.io().mouse_pos;
@@ -747,6 +922,62 @@ pub fn draw_shortcut_overlay(
         }
 
         draw_list.with_clip_rect_intersect(clip_min, clip_max, || {
+            if show_heatmap {
+                if let Some(hm) = &state.last_heatmap {
+                    if hm.room_id == cur_room && hm.max_count > 0 {
+                        let log_max = (f32::from(hm.max_count) + 1.0).ln().max(1.0);
+                        let csz = hm.cell_px as f64;
+                        let mut palette = [ImColor32::from_rgba(0, 0, 0, 0); 16];
+                        for (i, slot) in palette.iter_mut().enumerate() {
+                            let t = (i as f32) / 15.0;
+                            let (cr, cg, cb) = if t < 0.5 {
+                                let u = t * 2.0;
+                                (35.0 + u * 165.0, 145.0 - u * 65.0, 255.0 - u * 25.0)
+                            } else {
+                                let u = (t - 0.5) * 2.0;
+                                (200.0 + u * 55.0, 80.0 + u * 155.0, 230.0 - u * 190.0)
+                            };
+                            let alpha = (75.0 + t * 120.0) as u8;
+                            *slot = ImColor32::from_rgba(cr as u8, cg as u8, cb as u8, alpha);
+                        }
+                        for r in 0..hm.rows {
+                            let y0 = (r as f64) * csz;
+                            let y1 = y0 + csz;
+                            let row_off = r * hm.cols;
+                            let (mut c, end) = hm.row_span(r);
+                            while c < end {
+                                let cnt = hm.counts[row_off + c];
+                                if cnt == 0 {
+                                    c += 1;
+                                    continue;
+                                }
+                                let bucket = (((f32::from(cnt) + 1.0).ln() / log_max) * 15.0)
+                                    .round()
+                                    .clamp(0.0, 15.0) as usize;
+                                let c0 = c;
+                                c += 1;
+                                while c < end {
+                                    let nc = hm.counts[row_off + c];
+                                    if nc == 0 {
+                                        break;
+                                    }
+                                    let nb = (((f32::from(nc) + 1.0).ln() / log_max) * 15.0)
+                                        .round()
+                                        .clamp(0.0, 15.0) as usize;
+                                    if nb != bucket {
+                                        break;
+                                    }
+                                    c += 1;
+                                }
+                                let p0 = vp.room_to_screen((c0 as f64) * csz, y0, game_origin, scale_x, scale_y);
+                                let p1 = vp.room_to_screen((c as f64) * csz, y1, game_origin, scale_x, scale_y);
+                                draw_list.add_rect(p0, p1, palette[bucket]).filled(true).build();
+                            }
+                        }
+                    }
+                }
+            }
+
             if show_hints {
                 if let Some(an) = &state.last_analysis {
                     if an.room_id == cur_room {
@@ -755,7 +986,11 @@ pub fn draw_shortcut_overlay(
                             let p0 = vp.room_to_screen(f64::from(l), f64::from(t), game_origin, scale_x, scale_y);
                             let p1 = vp.room_to_screen(f64::from(r + 1), f64::from(b + 1), game_origin, scale_x, scale_y);
                             draw_list
-                                .add_rect(p0, p1, ImColor32::from_rgba(80, 255, 130, 210))
+                                .add_rect(p0, p1, if is_up_activated_entry_name(&w.name) {
+                                    ImColor32::from_rgba(70, 200, 255, 220)
+                                } else {
+                                    ImColor32::from_rgba(80, 255, 130, 210)
+                                })
                                 .thickness(1.6)
                                 .build();
                         }
@@ -853,12 +1088,22 @@ pub fn draw_shortcut_overlay(
                         }
                         let end_col = ImColor32::from_rgba(255, 225, 85, 240);
                         draw_list.add_circle(end_pt, 4.5, end_col).filled(true).build();
-                        if let Some(hpx) = scanning_heur {
-                            draw_list.add_text(
-                                [end_pt[0] + 7.0, end_pt[1] - 7.0],
-                                end_col,
-                                &format!("~{:.0}px", hpx),
-                            );
+                        if let Some(search) = state.active_search.as_ref() {
+                            // The A* estimate is in frames and can refer to a different
+                            // branch. Label the visible endpoint with its actual gap.
+                            let gap = if let Some(brute) = &search.bruteforcer {
+                                live_trail.iter().rev().find(|pt| pt.room_id == cur_room)
+                                    .and_then(|pt| endpoint_gap(pt.x, pt.y, brute.map.rel, &brute.goal_bboxes))
+                            } else {
+                                Some(search.best_frontier_heur)
+                            };
+                            if let Some(hpx) = gap {
+                                draw_list.add_text(
+                                    [end_pt[0] + 7.0, end_pt[1] - 7.0],
+                                    end_col,
+                                    &format!("~{:.0}px", hpx),
+                                );
+                            }
                         }
                     }
                 }
@@ -967,10 +1212,10 @@ pub fn draw_shortcut_overlay(
                             let [l, t, r, b] = obj.bbox;
                             rx >= l && rx <= r && ry >= t && ry <= b
                         })
-                        .map(|obj| obj.object_index)
+                        .map(|obj| obj.goal_mode(an.room_id))
                 });
-                if let Some(oid) = snapped_obj {
-                    state.config.goal_mode = ShortcutGoalMode::SpecificObject(oid);
+                if let Some(mode) = snapped_obj {
+                    state.config.goal_mode = mode;
                 } else {
                     state.config.goal_mode = ShortcutGoalMode::CustomPoint(rx, ry);
                 }

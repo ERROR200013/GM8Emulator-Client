@@ -13,6 +13,7 @@ use crate::{
 
 // for imgui callback
 struct GameViewData {
+    scene: Option<super::room_camera::Scene>,
     renderer: *mut Renderer,
     x: i32,
     y: i32,
@@ -21,6 +22,7 @@ struct GameViewData {
 }
 
 pub struct GameWindow {
+    camera: super::room_camera::RoomCamera,
     callback_data: GameViewData,
     magnifier_data: MagnifierBlitData,
     context_menu_options: Option<Vec<(String, i32)>>,
@@ -54,7 +56,9 @@ impl Window for GameWindow {
 impl GameWindow {
     pub fn new() -> GameWindow {
         GameWindow {
+            camera: Default::default(),
             callback_data: GameViewData {
+                scene: None,
                 w: 0,
                 h: 0,
                 x: 0,
@@ -131,7 +135,21 @@ impl GameWindow {
             .menu_bar(false)
             .build(|| {
                 let [x, y] = info.frame.window_pos();
+                let origin = [x + info.win_border_size, y + info.win_frame_height];
+                let size = [w as f32, h as f32];
+                let camera = if *info.setting_mouse_pos {
+                    self.camera.reset();
+                    None
+                } else {
+                    self.camera.update(info.game, info.frame, info.keybindings, origin, size)
+                };
+                if camera.is_some() {
+                    info.frame.get_window_draw_list().add_rect(
+                        origin, [origin[0]+size[0], origin[1]+size[1]], imgui::ImColor32::from_rgba(11,13,19,255),
+                    ).filled(true).build();
+                }
                 self.callback_data = GameViewData {
+                    scene: camera.map(|vp| super::room_camera::Scene::capture(info.game, vp, origin, size)),
                     renderer: (&mut info.game.renderer) as *mut _,
                     x: (x + info.win_border_size) as i32,
                     y: (y + info.win_frame_height) as i32,
@@ -143,7 +161,11 @@ impl GameWindow {
                     ptr: *const imgui::sys::ImDrawCmd,
                 ) {
                     let data = &*((*ptr).UserCallbackData as *mut GameViewData);
-                    (*data.renderer).draw_stored(data.x, data.y, data.w, data.h);
+                    if let Some(scene) = &data.scene {
+                        scene.draw(&mut *data.renderer);
+                    } else {
+                        (*data.renderer).draw_stored(data.x, data.y, data.w, data.h);
+                    }
                 }
 
                 info.frame.callback(callback, &mut self.callback_data);
@@ -179,6 +201,7 @@ impl GameWindow {
                 crate::game::recording::overlay::draw_record_overlays(
                     info.frame,
                     info.game,
+                    camera,
                     [self.callback_data.x as f32, self.callback_data.y as f32],
                     [w as f32, h as f32],
                     info.object_classifier,
@@ -189,6 +212,7 @@ impl GameWindow {
                 tas_assist::draw_game_assist_overlays(
                     info.frame,
                     info.game,
+                    camera,
                     [self.callback_data.x as f32, self.callback_data.y as f32],
                     [w as f32, h as f32],
                     info.config.current_frame,
@@ -203,6 +227,7 @@ impl GameWindow {
                 crate::game::recording::shortcut_finder::draw_shortcut_overlay(
                     info.frame,
                     info.game,
+                    camera,
                     [self.callback_data.x as f32, self.callback_data.y as f32],
                     [w as f32, h as f32],
                     info.record_settings,
@@ -221,6 +246,20 @@ impl GameWindow {
                     info.record_settings,
                     info.config.current_frame,
                 );
+
+                if let Some(vp) = camera {
+                    let list = info.frame.get_window_draw_list();
+                    let label = crate::client_settings::tr(info.client_settings.language, "Free camera", "Свободная камера");
+                    let reset = info.keybindings.binding_display(super::keybinds::Binding::CameraReset);
+                    let zoom = 100.0 * vp.port_w / vp.src_w;
+                    let back = crate::client_settings::tr(info.client_settings.language, "Back", "Назад");
+                    let text = format!("{label}   {zoom:.0}%   ·   {back} [{reset}]");
+                    let [tw, th] = info.frame.calc_text_size(&text);
+                    let bottom = origin[1] + size[1] - 6.0;
+                    list.add_rect([origin[0]+6.0, bottom-th-8.0], [origin[0]+tw+22.0,bottom],
+                        imgui::ImColor32::from_rgba(12,16,24,224)).filled(true).rounding(4.0).build();
+                    list.add_text([origin[0]+14.0,bottom-th-4.0], imgui::ImColor32::from_rgba(155,228,255,255), text);
+                }
 
                 if *info.setting_mouse_pos && !info.config.set_mouse_using_textbox {
                     let Vec2(mouse_x, mouse_y) = info.frame.mouse_pos();
@@ -241,7 +280,7 @@ impl GameWindow {
                     && info.shortcut_finder.pick_mode == crate::game::recording::shortcut_finder::ShortcutPickMode::None
                     && info.frame.is_mouse_clicked(imgui::MouseButton::Right)
                 {
-                    self.set_context_menu_instances(info);
+                    self.set_context_menu_instances(info, camera);
                 }
             });
     }
@@ -263,11 +302,19 @@ impl GameWindow {
     }
 
     /// Gets all the instances the mouse is hovered over and puts them in a context menu
-    fn set_context_menu_instances(&mut self, info: &mut EmulatorContext) {
+    fn set_context_menu_instances(&mut self, info: &mut EmulatorContext, camera: Option<super::overlay::RoomViewport>) {
         info.frame.focus_current_window();
         let offset = Vec2::from(info.frame.window_pos()) + Vec2(info.win_border_size, info.win_frame_height);
         let Vec2(x, y) = info.frame.mouse_pos() - offset;
-        let (x, y) = info.game.translate_screen_to_room(x as _, y as _);
+        let (x, y) = if let Some(vp) = camera {
+            let (w,h) = info.game.renderer.stored_size();
+            let Some((rx,ry)) = vp.screen_to_room(x, y, [0.0; 2],
+                w as f32 / info.game.unscaled_width.max(1) as f32,
+                h as f32 / info.game.unscaled_height.max(1) as f32) else { return };
+            (rx.floor() as i32, ry.floor() as i32)
+        } else {
+            info.game.translate_screen_to_room(x as _, y as _)
+        };
 
         let mut options: Vec<(String, i32)> = Vec::new();
         let mut iter = info.game.room.instance_list.iter_by_drawing();

@@ -1,6 +1,7 @@
 mod console;
 mod control_window;
 mod game_window;
+mod room_camera;
 mod input_edit;
 mod input_window;
 mod instance_report;
@@ -2767,7 +2768,7 @@ impl UIState<'_> {
 
             if !self.stepped_this_frame {
                 if self.shortcut_finder.is_scanning() && self.game_running && self.err_string.is_none() {
-                    let scan_budget_us = if self.client_settings.low_end_mode { 12000 } else { 35000 };
+                    let scan_budget_us = self.shortcut_finder.scan_budget_us(self.client_settings.low_end_mode);
                     self.shortcut_finder.tick_search(
                         self.game,
                         &self.game_renderer_state,

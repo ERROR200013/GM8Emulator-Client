@@ -31,6 +31,8 @@ pub(super) struct ArchiveNode {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) struct ArchiveCellKey {
+    // Zero for ordinary rooms. Distinguish takeoff, ascent and descent near resets.
+    pub rise: u8,
     pub(super) cx: i32,
     pub(super) cy: i32,
     pub(super) grounded: u8,
@@ -46,6 +48,8 @@ pub(super) struct CompleteCandidate {
     pub(super) goal_label: String,
     pub(super) reach_room: i32,
     pub(super) path_hash: u64,
+    pub(super) notation_vertical: String,
+    pub(super) notation_horizontal: String,
 }
 
 pub(super) struct ArchiveCell {
@@ -83,6 +87,7 @@ pub(super) enum BeamStrategy {
         x1: i32,
         ledge_y: i32,
     },
+    Pickup { tx: f32, ty: f32 },
     GuidanceNovelty,
     PureExplore {
         bias_dx: f32,
@@ -113,6 +118,7 @@ pub(super) struct LocalGbfsNode {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) struct LocalVisitKey {
+    pub(super) phase: u8,
     pub(super) bx: i32,
     pub(super) by: i32,
     pub(super) v_bucket: i8,
@@ -193,9 +199,11 @@ pub(super) fn archive_key_for(
     djump_avail: bool,
     mech_sig: u64,
     time_bucket: u8,
+    pickup_vspeed: Option<f64>,
 ) -> ArchiveCellKey {
-    let (cw, ch) = if grounded { (6, 16) } else { (12, 12) };
+    let (cw, ch) = if grounded { (6, 16) } else if pickup_vspeed.is_some() { (8, 8) } else { (12, 12) };
     ArchiveCellKey {
+        rise: if grounded { 0 } else { pickup_vspeed.map_or(0, |v| if v < -4.0 { 3 } else if v < -0.5 { 2 } else { 1 }) },
         cx: (x as i32).div_euclid(cw),
         cy: (y as i32).div_euclid(ch),
         grounded: if grounded { 2 } else if djump_avail { 1 } else { 0 },
@@ -518,12 +526,34 @@ pub(super) fn score_local_gbfs_node(
                 dx.hypot(dy) * 1.1
             };
             let _ = tx;
-            let depth_w = if climb_res > 0.0 { 0.25 } else { 0.35 };
-            target_bonus + new_ground_bonus - dist_term * 2.6 + climb_res * 2.55 - depth_f * depth_w - heur_px * 0.02
+            let depth_w = if climb_res > 0.0 { 1.05 } else { 1.65 };
+            target_bonus + new_ground_bonus - dist_term * 1.9 + climb_res * 2.1 - depth_f * depth_w - heur_px * 0.02
                 + djump_bonus - avoid_pen + novelty_bonus * 0.08
         },
+        BeamStrategy::Pickup { tx, ty } => {
+            // Rank by the gap that remains after the current arc and saved jump.
+            // Taking a second jump too early discards the first arc's upward speed.
+            let up = (-vspeed).max(0.0);
+            let reserve = if grounded { 146.0 } else {
+                up * up / 0.8 + if djump_avail { 58.0 } else { 0.0 }
+            };
+            let gap = (y - ty - reserve).max(0.0);
+            let dx = (x - tx).abs();
+            let distance = dx * 2.1 + (y - ty).abs() * 0.85;
+            // Carry the jump until the last part of the approach. A reset
+            // taken while rising leaves enough height for the next pickup.
+            let preserve = if djump_avail && y < ty + 16.0 && dx > 20.0 { 48.0 } else { 0.0 };
+            let arrival = if dx <= 18.0 && (ty - y).abs() < 23.0 && djump_avail {
+                20.0 + up * 8.0
+            } else { 0.0 };
+            let landing_gap = if !grounded && !djump_avail {
+                let frames = ((dx - 14.0) / 3.0).max(0.0);
+                (y + frames * (vspeed + (frames + 1.0) * 0.2) - ty - 20.0).max(0.0)
+            } else { 0.0 };
+            arrival + preserve - distance - gap * 2.0 - landing_gap * 1.5 - depth_f * 0.4 + novelty_bonus * 0.05 - avoid_pen
+        },
         BeamStrategy::GuidanceNovelty | BeamStrategy::WaitThenGuidance { .. } => {
-            new_ground_bonus - heur_px * 2.4 - depth_f * 0.35 + novelty_bonus * 0.35 + djump_bonus - avoid_pen
+            new_ground_bonus - heur_px * 1.9 - depth_f * 1.65 + novelty_bonus * 0.35 + djump_bonus - avoid_pen
         },
         BeamStrategy::PureExplore { bias_dx, bias_dy } => {
             let dir_prog = bias_dx * (x - source_x) + bias_dy * (y - source_y);
@@ -661,6 +691,12 @@ pub(super) fn insert_archive_discovery(
     }
 }
 
+// Distinguish short timing changes within a burst without multiplying
+// permanent archive snapshots. Static levels retain their original key.
+pub(super) fn local_phase(dynamic: bool, frame: usize) -> u8 {
+    if dynamic { frame as u8 } else { 0 }
+}
+
 pub(super) fn select_next_gbfs_burst(
     search: &mut ActiveShortcutSearch,
     best_frame_cap: Option<usize>,
@@ -713,7 +749,7 @@ pub(super) fn select_next_gbfs_burst(
             if !reachable_goal {
                 continue;
             }
-            let score_key = cell.heur_px + (cell.times_selected as f32) * 35.0;
+            let score_key = (cell.g_frames as f32) * 1.5 + cell.heur_px * 1.4 + (cell.times_selected as f32) * 35.0;
             if best_goal_key.map_or(true, |(_, bs, _)| score_key < bs) {
                 best_goal_key = Some((key, score_key, cell.times_selected));
             }
@@ -726,6 +762,106 @@ pub(super) fn select_next_gbfs_burst(
                 _ => (1.80, 3400, 116),
             };
             chosen = Some((gk, BeamStrategy::GuidanceNovelty, None, t1_xy_div, v_scale, max_exp, max_d, false));
+        }
+    }
+
+    // In a chain of airborne jump resets there may be no intermediate ledge.
+    // Aim some bursts at the next pickup, keeping ordinary detours available.
+    let pickups = &search.analysis.static_refreshers;
+    // An air reset can unlock a ledge even if it increases distance to the exit.
+    // Aim at the near lip, including the player's horizontal overhang.
+    if chosen.is_none() && !pickups.is_empty() && search.rollouts_run % 4 == 3 {
+        let mut next = None;
+        for p in &search.platforms {
+            if p.heur_px > search.best_frontier_heur + 350.0 || search.archive.values().any(|c| {
+                c.grounded && (c.end_y as f32 - p.stand_y).abs() < 2.0
+                    && (p.x0 - 8..=p.x1 + 8).contains(&(c.end_x as i32))
+            }) { continue; }
+            for (&key, c) in &search.archive {
+                if c.grounded || !cell_eligible(c) || !c.end_djump.is_some_and(|d| d > 0.0) { continue; }
+                let up = (-c.end_vspeed as f32).max(0.0);
+                let dy = c.end_y as f32 - p.stand_y;
+                if dy < 10.0 || dy > up * up / 0.8 + 64.0 { continue; }
+                let x = c.end_x as f32;
+                let tx = x.clamp((p.x0 - search.analysis.player_bbox_rel[2]) as f32,
+                    (p.x1 - search.analysis.player_bbox_rel[0]) as f32);
+                if (tx-x).abs() > 120.0 { continue; }
+                let cost = p.heur_px + (tx-x).abs() + c.times_selected as f32 * 25.0
+                    + (dy - up * up / 0.8 - 52.0).max(0.0) * 3.0;
+                if next.as_ref().map_or(true, |&(_,_,_,prev)| cost < prev) {
+                    next = Some((key, tx, p.stand_y, cost));
+                }
+            }
+        }
+        if let Some((key, tx, ty, _)) = next {
+            chosen = Some((key, BeamStrategy::Pickup { tx, ty }, None, 1, 2.0, 360, 70, false));
+        }
+    }
+    if chosen.is_none() && !pickups.is_empty() && search.rollouts_run % 2 == 1 {
+        let mut best = None;
+        for (i, &[l, t, r, b]) in pickups.iter().take(64).enumerate() {
+            let tx = (l as f32 + r as f32) * 0.5;
+            let ty = (t as f32 + b as f32) * 0.5;
+            let remaining = search.guidance.heuristic_px(tx.into(), ty.into(), &search.fallback_targets, false);
+            if remaining > search.best_frontier_heur + 380.0 { continue; }
+            let acquired = search.archive.values().any(|c| c.end_djump.is_some_and(|v| v > 0.0)
+                && (c.end_x as f32 - tx).abs() <= 16.0 && (c.end_y as f32 - ty).abs() <= 23.0);
+            let climbing = search.archive.values().any(|c| c.end_djump.is_some_and(|d| d > 0.0)
+                && c.end_vspeed < -1.0 && (c.end_x as f32 - tx).abs() <= 19.0
+                && (c.end_y as f32 - ty).abs() <= 24.0);
+            if climbing && search.rollouts_run % 12 != 5 { continue; }
+            for (&key, c) in &search.archive {
+                if !cell_eligible(c) || c.heur_px > search.best_frontier_heur + 310.0 { continue; }
+                let dx = (tx - c.end_x as f32).abs();
+                let dy = c.end_y as f32 - ty;
+                let up = (-c.end_vspeed as f32).max(0.0);
+                let reach = if c.grounded { 146.0 } else {
+                    up * up / 0.8 + if c.end_djump.is_some_and(|d| d > 0.0) { 58.0 } else { 0.0 }
+                };
+                if dx > 172.0 || dy < -165.0 || dy > reach + 29.0 || dx.hypot(dy) < 22.0 { continue; }
+                if !c.grounded && !c.end_djump.is_some_and(|d| d > 0.0) { continue; }
+                if dx < 28.0 && dy.abs() < 42.0 { continue; }
+                if dy < -85.0 && remaining > c.heur_px { continue; }
+                // Do not chase pickups through a wall.
+                let samples = (dx.hypot(dy) / 8.0) as i32;
+                if (1..samples).any(|k| {
+                    let u = k as f64 / samples as f64;
+                    let (x, y) = search.guidance.cell_coords(
+                        c.end_x + u * (tx as f64 - c.end_x), c.end_y - u * dy as f64);
+                    search.guidance.cell_cost[y * search.guidance.cols + x] <= 0.0
+                }) { continue; }
+                let cost = remaining * 0.5 + dx.hypot(dy) * 0.35 + (dy - reach).max(0.0) * 4.0
+                    + if acquired { 30.0 } else { 0.0 }
+                    + if c.grounded || up >= 2.0 { 0.0 } else { 45.0 }
+                    + f32::from(search.pickup_attempts[i]) * 60.0
+                    + c.times_selected as f32 * 36.0 + c.g_frames as f32 * 0.2;
+                if best.as_ref().map_or(true, |&(_, _, _, _, prev)| cost < prev) {
+                    best = Some((key, tx, ty, i, cost));
+                }
+            }
+        }
+        if let Some((key, tx, ty, i, _)) = best {
+            search.pickup_attempts[i] = search.pickup_attempts[i].saturating_add(1);
+            chosen = Some((key, BeamStrategy::Pickup { tx, ty }, None, 1, 2.0, 360, 84, false));
+        }
+    }
+
+    // Give the obstacle-aware distance field regular turns before committing
+    // to intermediate platforms. Keep alternate rolls for detours and waits.
+    if chosen.is_none() && (search.rollouts_run % 3 == 0 || (!pickups.is_empty() && search.rollouts_run % 4 == 2)) {
+        let guided = search.archive.iter()
+            .filter(|(_, c)| cell_eligible(c) && c.heur_px.is_finite())
+            .min_by_key(|(_, c)| {
+                let reserve = if pickups.is_empty() { 0.0 } else if c.grounded { 82.0 } else {
+                    (-c.end_vspeed as f32).max(0.0).powi(2) / 0.8
+                        + if c.end_djump.is_some_and(|d| d > 0.0) { 56.0 } else { 0.0 }
+                };
+                let cost = c.heur_px - reserve + c.g_frames as f32 * 0.65
+                    + c.times_selected.min(12) as f32 * 24.0;
+                (cost.round() as i64, c.g_frames, c.node_idx)
+            });
+        if let Some((&key, _)) = guided {
+            chosen = Some((key, BeamStrategy::GuidanceNovelty, None, 1, 2.0, 420, 108, false));
         }
     }
 
@@ -785,7 +921,7 @@ pub(super) fn select_next_gbfs_burst(
             // - Drop-in airborne relays near/above the ledge (`eff_dy >= 0.5`, `dx_edge <= 88`, `asel == 0`) allowed on ANY `att` even with `djump == false`
             // - Double-jump airborne relays (`has_dj`, `asel < 2`) allowed on `att >= 2`
             let mut closest_src: Option<(ArchiveCellKey, f64, f64, f32, u32, f32, bool, f32)> = None;
-            let include_air = att >= 2;
+            let include_air = att >= 2 || !pickups.is_empty();
             let consider_sources = grounded_cells
                 .iter()
                 .map(|&(k, gx, gy, gh, gsel)| (k, gx, gy, gh, gsel, false, true, 0.0))
@@ -812,7 +948,7 @@ pub(super) fn select_next_gbfs_burst(
                 if dx_edge > max_dx || !(-160.0..=460.0).contains(&dy) {
                     continue;
                 }
-                if !is_air && cy - p.stand_y > 142.0 {
+                if !is_air && cy - p.stand_y > 150.0 {
                     continue;
                 }
                 let v_up = (-avspeed as f32).max(0.0);
@@ -1019,7 +1155,8 @@ pub(super) fn select_next_gbfs_burst(
                 0.35
             };
             let repeat_decay = 1.0 / (1.0 + (cell.times_selected as f32) * 1.5);
-            let sc = base_sc * tier3_mult * repeat_decay;
+            let g_factor = 1.0 / (1.0 + (cell.g_frames as f32) / 600.0);
+            let sc = base_sc * tier3_mult * repeat_decay * g_factor;
             if sc > best_score {
                 best_score = sc;
                 best_key = Some(key);
@@ -1067,6 +1204,9 @@ pub(super) fn select_next_gbfs_burst(
     }
 
     let (key, strategy, target_dist, xy_div, v_scale, max_expansions, max_depth, is_drop_in) = chosen?;
+    let max_expansions = if pickups.is_empty() || search.best_frontier_heur < 145.0 { max_expansions } else {
+        max_expansions.min(if search.rollouts_run % 8 == 7 { 520 } else { 180 })
+    };
     let (
         cell_node_idx,
         cell_snap,
@@ -1122,6 +1262,7 @@ pub(super) fn select_next_gbfs_burst(
         ((cell_end_vspeed * v_scale).round() as i32).clamp(-20, 20) as i8
     };
     let root_vkey = LocalVisitKey {
+        phase: local_phase(has_moving, cell_g_frames),
         bx: (cell_end_x as i32).div_euclid(xy_div),
         by: (cell_end_y as i32).div_euclid(xy_div),
         v_bucket: root_v_bucket,
@@ -1233,9 +1374,13 @@ pub(super) fn record_complete_candidate(
             goal_label,
             reach_room,
             path_hash: phash,
+            notation_vertical: String::new(),
+            notation_horizontal: String::new(),
         });
         if search.polish_remaining.is_none() {
-            search.polish_remaining = Some(if search.prev_solution_hashes.is_empty() { 4 } else { 10 });
+            // Budget expansions, not whole bursts of up to 3,400 expansions.
+            // Replacements cannot reset the budget and prolong a finished scan.
+            search.polish_remaining = Some(if search.prev_solution_hashes.is_empty() { 48 } else { 128 });
         }
     }
 }
@@ -1245,7 +1390,8 @@ pub(super) fn prune_archive_cells(archive: &mut HashMap<ArchiveCellKey, ArchiveC
         .iter()
         .filter(|(&k, _)| k != protected)
         .map(|(&k, c)| {
-            let s = c.heur_px + (c.times_selected as f32) * 35.0 - if c.grounded { 120.0 } else { 0.0 };
+            let reserve = if c.grounded { 120.0 } else if k.grounded == 1 && k.rise > 0 { 70.0 + (k.rise - 1) as f32 * 32.0 } else { 0.0 };
+            let s = c.heur_px + (c.times_selected as f32) * 35.0 - reserve;
             (k, s)
         })
         .collect();
@@ -1425,6 +1571,7 @@ pub(super) fn smooth_steps_real_engine(
                 lang,
             )
             .is_some()
+                && !goal_has_up_activated_entry(analysis, goal_mode, si.bbox)
             {
                 return Some((cand[..=fi].to_vec(), ()));
             }
@@ -1542,6 +1689,7 @@ pub(super) fn eval_shave_cand(
             lang,
         )
         .is_some()
+            && !goal_has_up_activated_entry(analysis, goal_mode, si.bbox)
         {
             return Some(cand[..=abs_i].to_vec());
         }
@@ -1810,7 +1958,8 @@ pub(super) fn verify_and_trace_solution(
             prev_msig = new_msig;
         }
         let is_jump = (mask & (MASK_JUMP_TAP | MASK_JUMP_REPRESS)) != 0
-            || ((mask & MASK_JUMP) != 0 && (prev_held & MASK_JUMP) == 0);
+            || ((mask & MASK_JUMP) != 0 && (prev_held & MASK_JUMP) == 0)
+            || ((mask & MASK_JUMP_RSHIFT) != 0 && (prev_held & MASK_JUMP_RSHIFT) == 0);
         let is_shoot = ((mask & MASK_SHOOT_TAP) != 0) || ((mask & MASK_SHOOT) != 0 && (prev_held & MASK_SHOOT) == 0);
         trajectory.push(ShortcutTrajPoint {
             room_id: game.room.id,
@@ -1822,6 +1971,9 @@ pub(super) fn verify_and_trace_solution(
         });
     }
 
+    if game.room.id != reach_room {
+        return None;
+    }
     let _ = compute_min_hazard_distance;
     Some(ShortcutSolution {
         anchor_frame,
@@ -1837,6 +1989,8 @@ pub(super) fn verify_and_trace_solution(
         reach_room,
         attempt_number,
         path_hash,
+        notation_vertical: String::new(),
+        notation_horizontal: String::new(),
     })
 }
 

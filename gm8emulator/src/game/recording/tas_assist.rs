@@ -2062,6 +2062,7 @@ impl TasAssistState {
 pub fn draw_game_assist_overlays(
     frame: &imgui::Ui,
     game: &Game,
+    camera: Option<super::overlay::RoomViewport>,
     game_origin: [f32; 2],
     display_size: [f32; 2],
     current_frame: usize,
@@ -2085,7 +2086,7 @@ pub fn draw_game_assist_overlays(
     let scale_x = display_size[0] / fb_w;
     let scale_y = display_size[1] / fb_h;
     let game_max = [game_origin[0] + display_size[0], game_origin[1] + display_size[1]];
-    let viewports = collect_viewports(game);
+    let viewports = camera.map_or_else(|| collect_viewports(game), |v| vec![v]);
     let player_phys = assist.get_or_inspect_player_physics(game, current_frame, classifier, record_settings);
 
     {
@@ -2386,7 +2387,7 @@ pub fn draw_game_assist_overlays(
 
     // 5. GL_NEAREST Pixel Magnifier PiP
     magnifier_data.active = false;
-    if !record_settings.magnifier_enabled || display_size[0] < 180.0 || display_size[1] < 180.0 {
+    if camera.is_some() || !record_settings.magnifier_enabled || display_size[0] < 180.0 || display_size[1] < 180.0 {
         return;
     }
 

@@ -29,6 +29,7 @@ use std::{
 
 
 mod analysis;
+mod bruteforcer;
 mod go_explore;
 pub mod segment_opt;
 mod surrogate;
@@ -37,6 +38,7 @@ mod ui;
 mod tests;
 
 use analysis::*;
+use bruteforcer::*;
 use go_explore::*;
 use surrogate::*;
 pub use ui::draw_shortcut_overlay;
@@ -54,6 +56,8 @@ pub const MASK_SHOOT_TAP: u16 = 1 << 7;
 pub const MASK_JUMP_REPRESS: u16 = 1 << 8;
 /// Sends `KeyRelease(Jump)` while Jump is already neutral (GM8 cactus-release: halves upward `vspeed` again).
 pub const MASK_JUMP_CACTUS: u16 = 1 << 9;
+/// Holds alternate Shift (`RightShift` when primary Jump is `LeftShift`) so `vk_shift` triggers a clean `keyboard_check_pressed` without releasing primary Shift.
+pub const MASK_JUMP_RSHIFT: u16 = 1 << 10;
 
 const GRID_CELL_PX: i32 = 8;
 const MAX_CLIMB_BUDGET: u16 = 42; // ~168 px straight / 128x80 diagonal double-jump climb envelope
@@ -76,28 +80,35 @@ pub struct ShortcutVks {
     pub up: u8,
     pub down: u8,
     pub jump: u8,
+    pub jump_alt: u8,
     pub shoot: u8,
 }
 
 impl ShortcutVks {
     pub fn resolve() -> Self {
+        let jump = input::ramen2vk(GameKeySlot::Jump.target_ramen_key());
+        let rshift = input::Button::RightShift as u8;
+        let lshift = input::Button::LeftShift as u8;
+        let jump_alt = if jump == rshift { lshift } else { rshift };
         Self {
             left: input::ramen2vk(GameKeySlot::Left.target_ramen_key()),
             right: input::ramen2vk(GameKeySlot::Right.target_ramen_key()),
             up: input::ramen2vk(GameKeySlot::Up.target_ramen_key()),
             down: input::ramen2vk(GameKeySlot::Down.target_ramen_key()),
-            jump: input::ramen2vk(GameKeySlot::Jump.target_ramen_key()),
+            jump,
+            jump_alt,
             shoot: input::ramen2vk(GameKeySlot::Shoot.target_ramen_key()),
         }
     }
 
-    fn slot_pairs(&self) -> [(u16, u8, Option<u16>, Option<u16>, Option<u16>); 6] {
+    fn slot_pairs(&self) -> [(u16, u8, Option<u16>, Option<u16>, Option<u16>); 7] {
         let mut pairs = [
             (MASK_LEFT, self.left, None, None, None),
             (MASK_RIGHT, self.right, None, None, None),
             (MASK_UP, self.up, None, None, None),
             (MASK_DOWN, self.down, None, None, None),
             (MASK_JUMP, self.jump, Some(MASK_JUMP_TAP), Some(MASK_JUMP_REPRESS), Some(MASK_JUMP_CACTUS)),
+            (MASK_JUMP_RSHIFT, self.jump_alt, None, None, None),
             (MASK_SHOOT, self.shoot, Some(MASK_SHOOT_TAP), None, None),
         ];
         pairs.sort_by_key(|&(_, vk, _, _, _)| vk);
@@ -113,6 +124,30 @@ pub fn read_held_mask_from_game(game: &Game, vks: &ShortcutVks) -> u16 {
         }
     }
     held
+}
+
+fn try_activate_up_entry(
+    game: &mut Game,
+    analysis: &RoomAnalysis,
+    vks: &ShortcutVks,
+    mouse_pos: (i32, i32),
+    mut held: u16,
+) -> (Option<Vec<u16>>, u64) {
+    let snap = FastSearchSnapshot::capture(game);
+    let plan: &[u16] = if held & MASK_UP == 0 { &[MASK_UP] } else { &[0, MASK_UP] };
+    for (i, &mask) in plan.iter().enumerate() {
+        let (frame, next_held) = build_frame_from_mask(held, mask, vks, mouse_pos);
+        held = next_held;
+        if !step_sim_frame(game, &frame) || has_death_obj_only(game, &analysis.death_obj_flags) {
+            snap.restore(game);
+            return (None, i as u64 + 1);
+        }
+        if game.room.id != analysis.room_id {
+            return (Some(plan[..=i].to_vec()), i as u64 + 1);
+        }
+    }
+    snap.restore(game);
+    (None, plan.len() as u64)
 }
 
 /// Converts `(prev_held, step_mask)` into an exact `replay::Frame` and updated `next_held` bitmask.
@@ -238,6 +273,7 @@ impl EdgeDir {
 pub enum ShortcutGoalMode {
     Auto,
     SpecificObject(i32),
+    SpecificEntry { room_id: i32, object_index: i32, bbox: [i32; 4] },
     RoomEdge(EdgeDir),
     CustomPoint(i32, i32),
 }
@@ -267,6 +303,12 @@ pub struct ShortcutFinderConfig {
     pub min_clearance_px: f64,
     pub strict_clearance: bool,
     pub enable_tas_polish: bool,
+    pub allow_cactus: bool,
+    pub allow_dual_shift: bool,
+    pub use_water_gravity_offset: bool,
+    pub wrap_horizontal: bool,
+    pub wrap_vertical: bool,
+    pub show_heatmap: bool,
     pub playback_speed: usize,
     pub show_trajectory: bool,
     pub show_analysis_hints: bool,
@@ -281,6 +323,12 @@ impl Default for ShortcutFinderConfig {
             min_clearance_px: 0.0,
             strict_clearance: false,
             enable_tas_polish: true,
+            allow_cactus: true,
+            allow_dual_shift: true,
+            use_water_gravity_offset: false,
+            wrap_horizontal: false,
+            wrap_vertical: false,
+            show_heatmap: false,
             playback_speed: 4,
             show_trajectory: true,
             show_analysis_hints: true,
@@ -316,6 +364,11 @@ pub struct RoomAnalysis {
     pub static_solids: Vec<[i32; 4]>,
     pub static_platforms: Vec<[i32; 4]>,
     pub static_refreshers: Vec<[i32; 4]>,
+    pub static_waters: Vec<(WaterKind, [i32; 4])>,
+    pub static_vines: Vec<(VineSide, [i32; 4])>,
+    pub static_vine_behaviors: Vec<VineBehavior>,
+    pub static_grav_arrows: Vec<(bool, [i32; 4])>,
+    pub static_env_effects: Vec<(EnvEffectKind, [i32; 4])>,
     pub platform_obj_flags: Vec<bool>,
     pub refresher_obj_flags: Vec<bool>,
     pub standable_ledges: Vec<StandableLedge>,
@@ -362,6 +415,8 @@ pub struct ShortcutSolution {
     pub reach_room: i32,
     pub attempt_number: usize,
     pub path_hash: u64,
+    pub notation_vertical: String,
+    pub notation_horizontal: String,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +440,8 @@ pub enum ShortcutStatus {
 
 
 struct ActiveShortcutSearch {
+    bruteforcer: Option<BruteforcerPlanner>,
+    fast_root_snap: Rc<FastSearchSnapshot>,
     surrogate_planner: Option<FastSurrogatePlanner>,
     original_base_snapshot: Rc<SimSnapshot>,
     base_snapshot: Rc<SimSnapshot>,
@@ -403,6 +460,7 @@ struct ActiveShortcutSearch {
     guidance: GuidanceField,
     fallback_targets: Vec<(f32, f32)>,
     platforms: Vec<PlatformTarget>,
+    pickup_attempts: [u16; 64],
     platform_attempts: HashMap<(i32, i32), u32>,
     drop_in_attempts: HashMap<(i32, i32), u32>,
     platform_best_td: HashMap<(i32, i32), f32>,
@@ -421,6 +479,7 @@ struct ActiveShortcutSearch {
     live_trail: Vec<ShortcutTrajPoint>,
     rollouts_run: usize,
     simulated_frames: u64,
+    explore_heatmap_started: bool,
     polish_remaining: Option<usize>,
     attempt_number: usize,
     avoid_corridor_cells: HashSet<(i32, i32)>,
@@ -441,6 +500,8 @@ pub struct ShortcutFinderState {
     pub avoid_corridor_cells: HashSet<(i32, i32)>,
     pub prev_solution_hashes: HashSet<u64>,
     active_search: Option<ActiveShortcutSearch>,
+    force_explore: bool,
+    pub last_heatmap: Option<BruteHeatmapSnapshot>,
     pub last_segment_opt: Option<segment_opt::SegmentOptResult>,
     pub last_segment_opt_err: Option<String>,
 }
@@ -460,6 +521,8 @@ impl ShortcutFinderState {
             avoid_corridor_cells: HashSet::new(),
             prev_solution_hashes: HashSet::new(),
             active_search: None,
+            force_explore: false,
+            last_heatmap: None,
             last_segment_opt: None,
             last_segment_opt_err: None,
         }
@@ -499,6 +562,15 @@ impl ShortcutFinderState {
         }
     }
 
+    pub fn scan_budget_us(&self, low_end: bool) -> u64 {
+        match (self.force_explore, low_end) {
+            (false, true) => 4_000,
+            (false, false) => 8_000,
+            (true, true) => 12_000,
+            (true, false) => 35_000,
+        }
+    }
+
     pub fn is_scanning(&self) -> bool {
         self.active_search.is_some()
     }
@@ -525,6 +597,7 @@ impl ShortcutFinderState {
         self.status = ShortcutStatus::Idle;
         self.pick_mode = ShortcutPickMode::None;
         self.last_partial = None;
+        self.last_heatmap = None;
         self.cached_surrogate = None;
         self.attempt_counter = 0;
         self.avoid_corridor_cells.clear();
@@ -569,7 +642,7 @@ impl ShortcutFinderState {
             self.waypoints_room_id = Some(cur_room);
             self.pick_mode = ShortcutPickMode::None;
             self.last_partial = None;
-            if matches!(self.config.goal_mode, ShortcutGoalMode::CustomPoint(_, _)) {
+            if matches!(self.config.goal_mode, ShortcutGoalMode::CustomPoint(_, _) | ShortcutGoalMode::SpecificEntry { .. }) {
                 self.config.goal_mode = ShortcutGoalMode::Auto;
             }
             if self.cached_surrogate.as_ref().map_or(false, |c| c.room_id != cur_room) {
@@ -594,7 +667,7 @@ impl ShortcutFinderState {
         classifier: &mut ObjectClassifier,
         record_settings: &RecordSettings,
         original_base_snapshot: Rc<SimSnapshot>,
-        stage_base_snapshot: Rc<SimSnapshot>,
+        mut stage_base_snapshot: Rc<SimSnapshot>,
         anchor_frame: usize,
         anchor_room: i32,
         room_speed: u32,
@@ -602,8 +675,8 @@ impl ShortcutFinderState {
         vks: ShortcutVks,
         stage_goals: Vec<ShortcutGoalMode>,
         stage_idx: usize,
-        prefix_steps: Vec<u16>,
-        prefix_traj: Vec<ShortcutTrajPoint>,
+        mut prefix_steps: Vec<u16>,
+        mut prefix_traj: Vec<ShortcutTrajPoint>,
         prefix_saved_frames: usize,
         attempt: usize,
         rollouts_run: usize,
@@ -612,7 +685,7 @@ impl ShortcutFinderState {
         lang: Language,
     ) -> Result<ActiveShortcutSearch, String> {
         let _ = stage_base_snapshot.restore(game);
-        let analysis = RoomAnalysis::analyze(
+        let mut analysis = RoomAnalysis::analyze(
             game,
             game_renderer_state,
             ui_renderer_state,
@@ -622,7 +695,7 @@ impl ShortcutFinderState {
         if stage_idx == 0 {
             self.last_analysis = Some(analysis.clone());
         }
-        let Some((px, py)) = analysis.player_start else {
+        let Some((mut px, mut py)) = analysis.player_start else {
             return Err(tr(
                 lang,
                 "Player instance not found in current room.",
@@ -635,13 +708,180 @@ impl ShortcutFinderState {
         let mut stage_cfg = self.config.clone();
         stage_cfg.goal_mode = stage_goal;
 
-        let fast_root_snap = Rc::new(FastSearchSnapshot::capture(game));
-        let initial_held = read_held_mask_from_game(game, &vks);
-        let (guidance, fallback_targets) = build_guidance_field(&analysis, stage_goal);
-        let platforms = build_platform_targets(&analysis, &guidance, &fallback_targets);
-        let initial_heur = guidance.heuristic_px(px, py, &fallback_targets, !analysis.mechanics.is_empty());
-        let mech_sig = compute_mechanic_sig(game, classifier, &analysis);
-        let init_phys = inspect_player_physics(game, classifier, record_settings.player_mask_override);
+        let mut fast_root_snap = Rc::new(FastSearchSnapshot::capture(game));
+        let mut initial_held = read_held_mask_from_game(game, &vks);
+        let (mut guidance, mut fallback_targets) = build_guidance_field(&analysis, stage_goal);
+        let mut platforms = build_platform_targets(&analysis, &guidance, &fallback_targets);
+        let mut initial_heur = guidance.heuristic_px(px, py, &fallback_targets, !analysis.mechanics.is_empty());
+        let mut mech_sig = compute_mechanic_sig(game, classifier, &analysis);
+        let mut init_phys = inspect_player_physics(game, classifier, record_settings.player_mask_override);
+
+        let prng_seed = (attempt as u64)
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ ((game.room.id as u64) << 16)
+            ^ ((stage_idx as u64) << 8)
+            ^ (anchor_frame as u64);
+
+        let force_explore = self.force_explore;
+        let mut bruteforcer = if force_explore {
+            None
+        } else {
+            BruteforcerPlanner::try_new(
+                game, &fast_root_snap, &analysis, stage_goal, classifier, record_settings,
+                &vks, initial_mouse_pos, &stage_cfg, self.cached_surrogate.as_ref(), lang,
+            )
+        };
+
+        // Auto-skip temporary spawn-freeze (e.g. `stopmove` objects holding player for N frames)
+        if !force_explore && bruteforcer.is_none()
+            && stage_idx == 0
+            && analysis.moving_hazard_count == 0
+            && analysis.moving_solid_count == 0
+            && analysis.mechanics.is_empty()
+        {
+            let prev_vfs = game.virtual_fs;
+            let prev_spec = game.speculative_sim;
+            let prev_suppress = game.renderer.set_suppress_draws(true);
+            let prev_sup_audio = game.audio.set_suppress_output(true);
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            let _ = stage_base_snapshot.restore(game);
+
+            let check_unlocked = |g: &mut Game, cls: &ObjectClassifier, mp: (i32, i32)| -> bool {
+                let Some(p0) = inspect_player_basic(g, cls) else {
+                    return false;
+                };
+                let s0 = FastSearchSnapshot::capture(g);
+                let mut walk_ok = false;
+                for test_m in [MASK_RIGHT, MASK_LEFT] {
+                    s0.restore(g);
+                    let (fr1, h1) = build_frame_from_mask(0, test_m, &vks, mp);
+                    if step_sim_frame(g, &fr1)
+                        && g.room.id == anchor_room
+                        && !has_death_obj_only(g, &analysis.death_obj_flags)
+                    {
+                        if let Some(p1) = inspect_player_basic(g, cls) {
+                            let (fr2, _) = build_frame_from_mask(h1, test_m, &vks, mp);
+                            if step_sim_frame(g, &fr2)
+                                && g.room.id == anchor_room
+                                && !has_death_obj_only(g, &analysis.death_obj_flags)
+                            {
+                                if let Some(p2) = inspect_player_basic(g, cls) {
+                                    if (p1.2 - p0.2).abs() >= 0.5 && (p2.2 - p1.2).abs() >= 0.5 {
+                                        walk_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut jump_ok = false;
+                if walk_ok {
+                    s0.restore(g);
+                    let (frj, _) = build_frame_from_mask(0, MASK_JUMP, &vks, mp);
+                    if step_sim_frame(g, &frj)
+                        && g.room.id == anchor_room
+                        && !has_death_obj_only(g, &analysis.death_obj_flags)
+                    {
+                        if let Some(pj) = inspect_player_basic(g, cls) {
+                            if (pj.3 - p0.3).abs() >= 1.5 || pj.5.abs() >= 1.5 {
+                                jump_ok = true;
+                            }
+                        }
+                    }
+                }
+                s0.restore(g);
+                walk_ok && jump_ok
+            };
+
+            if !check_unlocked(game, classifier, initial_mouse_pos) {
+                let mut idle_pts: Vec<(f32, f32)> = Vec::new();
+                let mut unlocked = false;
+                for _ in 0..90 {
+                    let (idle_fr, _) = build_frame_from_mask(0, 0, &vks, initial_mouse_pos);
+                    if !step_sim_frame(game, &idle_fr)
+                        || game.room.id != anchor_room
+                        || has_death_obj_only(game, &analysis.death_obj_flags)
+                    {
+                        break;
+                    }
+                    let Some(pi) = inspect_player_basic(game, classifier) else {
+                        break;
+                    };
+                    idle_pts.push((pi.2 as f32, pi.3 as f32));
+                    if check_unlocked(game, classifier, initial_mouse_pos) {
+                        unlocked = true;
+                        break;
+                    }
+                }
+                if unlocked && !idle_pts.is_empty() {
+                    let next_stage_snap = Rc::new(SimSnapshot::capture(game, game_renderer_state.clone()));
+                    let next_fast_snap = Rc::new(FastSearchSnapshot::capture(game));
+                    let next_analysis = RoomAnalysis::analyze(
+                        game,
+                        game_renderer_state,
+                        ui_renderer_state,
+                        classifier,
+                        record_settings,
+                    );
+                    if let Some((npx, npy)) = next_analysis.player_start {
+                        bruteforcer = BruteforcerPlanner::try_new(
+                            game,
+                            &next_fast_snap,
+                            &next_analysis,
+                            stage_goal,
+                            classifier,
+                            record_settings,
+                            &vks,
+                            initial_mouse_pos,
+                            &stage_cfg,
+                            self.cached_surrogate.as_ref(),
+                            lang,
+                        );
+                        stage_base_snapshot = next_stage_snap;
+                        fast_root_snap = next_fast_snap;
+                        analysis = next_analysis;
+                        self.last_analysis = Some(analysis.clone());
+                        initial_held = read_held_mask_from_game(game, &vks);
+                        let (ng, nf) = build_guidance_field(&analysis, stage_goal);
+                        guidance = ng;
+                        fallback_targets = nf;
+                        platforms = build_platform_targets(&analysis, &guidance, &fallback_targets);
+                        initial_heur = guidance.heuristic_px(npx, npy, &fallback_targets, !analysis.mechanics.is_empty());
+                        mech_sig = compute_mechanic_sig(game, classifier, &analysis);
+                        init_phys = inspect_player_physics(game, classifier, record_settings.player_mask_override);
+                        if prefix_traj.is_empty() {
+                            prefix_traj.push(ShortcutTrajPoint {
+                                room_id: anchor_room,
+                                x: px as f32,
+                                y: py as f32,
+                                is_jump: false,
+                                is_shoot: false,
+                                is_mechanic: false,
+                            });
+                        }
+                        for (ix, iy) in idle_pts {
+                            prefix_steps.push(0);
+                            prefix_traj.push(ShortcutTrajPoint {
+                                room_id: anchor_room,
+                                x: ix,
+                                y: iy,
+                                is_jump: false,
+                                is_shoot: false,
+                                is_mechanic: false,
+                            });
+                        }
+                        px = npx;
+                        py = npy;
+                    }
+                }
+            }
+            game.virtual_fs = prev_vfs;
+            game.speculative_sim = prev_spec;
+            game.renderer.set_suppress_draws(prev_suppress);
+            game.audio.set_suppress_output(prev_sup_audio);
+        }
 
         let init_grounded = init_phys
             .as_ref()
@@ -659,7 +899,7 @@ impl ShortcutFinderState {
         };
 
         let mut archive = HashMap::new();
-        let root_key = archive_key_for(px, py, init_grounded, init_djump.is_some_and(|d| d > 0.0), mech_sig, 0);
+        let root_key = archive_key_for(px, py, init_grounded, init_djump.is_some_and(|d| d > 0.0), mech_sig, 0, None);
         archive.insert(
             root_key,
             ArchiveCell {
@@ -679,26 +919,13 @@ impl ShortcutFinderState {
             },
         );
 
-        let prng_seed = (attempt as u64)
-            .wrapping_mul(0x517C_C1B7_2722_0A95)
-            ^ ((game.room.id as u64) << 16)
-            ^ ((stage_idx as u64) << 8)
-            ^ (anchor_frame as u64);
-
-        let surrogate_planner = FastSurrogatePlanner::try_new(
-            game,
-            &fast_root_snap,
-            &analysis,
-            stage_goal,
-            classifier,
-            record_settings,
-            &vks,
-            initial_mouse_pos,
-            self.cached_surrogate.as_ref(),
-            lang,
-        );
-        let _ = stage_base_snapshot.restore(game);
+        let surrogate_planner = None;
+        let _ = original_base_snapshot.restore(game);
         game.renderer.set_state(ui_renderer_state);
+        if !force_explore && bruteforcer.is_none() {
+            return Err(tr(lang, "Bruteforcer could not model this room. Select A* + Explore to retry.",
+                "Bruteforcer не определил физику комнаты. Выберите A* + Explore и повторите поиск.").to_owned());
+        }
 
         let snap_bytes = fast_root_snap.approx_bytes().max(1);
         let max_archive_cells = (MAX_ARCHIVE_SNAP_BYTES / snap_bytes).clamp(64, 420);
@@ -709,8 +936,19 @@ impl ShortcutFinderState {
         } else {
             Vec::new()
         };
+        let initial_heur_val = bruteforcer
+            .as_ref()
+            .map_or(initial_heur.max(1.0), |b| b.initial_h_frames.max(1.0));
+        let start_frontier_heur = bruteforcer
+            .as_ref()
+            .map_or(initial_heur, |b| b.initial_h_frames);
+        if stage_idx == 0 {
+            self.last_heatmap = None;
+        }
 
         Ok(ActiveShortcutSearch {
+            bruteforcer,
+            fast_root_snap,
             surrogate_planner,
             original_base_snapshot,
             base_snapshot: stage_base_snapshot,
@@ -729,12 +967,13 @@ impl ShortcutFinderState {
             guidance,
             fallback_targets,
             platforms,
+            pickup_attempts: [0; 64],
             platform_attempts: HashMap::new(),
             drop_in_attempts: HashMap::new(),
             platform_best_td: HashMap::new(),
             forward_field_cache: HashMap::new(),
             local_target_cache: HashMap::new(),
-            initial_heur_px: initial_heur.max(1.0),
+            initial_heur_px: initial_heur_val,
             nodes: vec![root],
             archive,
             max_archive_cells,
@@ -742,11 +981,12 @@ impl ShortcutFinderState {
             active_burst: None,
             prng: SplitMix64::new(prng_seed),
             best_candidate: None,
-            best_frontier_heur: initial_heur,
+            best_frontier_heur: start_frontier_heur,
             best_landmark_dots: vec![(game.room.id, px as f32, py as f32)],
             live_trail: initial_trail,
             rollouts_run,
             simulated_frames,
+            explore_heatmap_started: false,
             polish_remaining: None,
             attempt_number: attempt,
             avoid_corridor_cells: if stage_idx == 0 {
@@ -813,6 +1053,25 @@ impl ShortcutFinderState {
         let initial_mouse_pos = (game.input.mouse_x(), game.input.mouse_y());
         let mut stage_goals: Vec<ShortcutGoalMode> =
             self.waypoints.iter().map(|&(wx, wy)| ShortcutGoalMode::CustomPoint(wx, wy)).collect();
+        if !self.force_explore && stage_goals.is_empty() && self.config.allow_shoot
+            && matches!(self.config.goal_mode, ShortcutGoalMode::Auto | ShortcutGoalMode::SpecificObject(_)) {
+            let mut pickup = None;
+            let mut death_block = false;
+            let mut it = game.room.instance_list.iter_by_drawing();
+            while let Some(h) = it.next(&game.room.instance_list) {
+                let inst = game.room.instance_list.get(h);
+                if let Some(obj) = game.assets.objects.get_asset(inst.object_index.get()) {
+                    let name = obj.name.decode(game.encoding);
+                    if name.eq_ignore_ascii_case("objFireflower") {
+                        pickup = Some((inst.x.get().round().to_i32()+17, inst.y.get().round().to_i32()-6));
+                    }
+                    death_block |= name.eq_ignore_ascii_case("objDeathblock");
+                }
+            }
+            if let Some((x,y)) = pickup.filter(|_| death_block) {
+                stage_goals.push(ShortcutGoalMode::CustomPoint(x,y));
+            }
+        }
         stage_goals.push(self.config.goal_mode);
 
         match self.build_stage_search(
@@ -866,7 +1125,24 @@ impl ShortcutFinderState {
         lang: Language,
     ) -> Option<ShortcutUiAction> {
         if let Some(search) = self.active_search.as_mut() {
-            if let Some(planner) = search.surrogate_planner.as_mut() {
+            if let Some(brute) = &search.bruteforcer {
+                if let Some((stage_steps, stage_trail, heur)) =
+                    brute.extract_best_partial(search.anchor_room, &search.prefix_traj)
+                {
+                    let mut full_steps = search.prefix_steps.clone();
+                    full_steps.extend_from_slice(&stage_steps);
+                    let mut full_trail = search.prefix_traj.clone();
+                    full_trail.extend(stage_trail);
+                    self.last_partial = Some(PartialShortcutPath {
+                        anchor_frame: search.anchor_frame,
+                        anchor_room: search.anchor_room,
+                        steps: full_steps,
+                        trajectory: full_trail,
+                        label: format!("{} (~{:.0}f)", tr(lang, "Progress", "Участок"), heur),
+                        heur_px: heur,
+                    });
+                }
+            } else if let Some(planner) = search.surrogate_planner.as_mut() {
                 if matches!(planner.phase, SurrogatePhase::BuildGraph { .. })
                     && (!planner.root_grounded || planner.best_reached_plat != planner.start_plat)
                 {
@@ -888,7 +1164,7 @@ impl ShortcutFinderState {
                         target_pi,
                         400,
                     );
-                    let _ = search.base_snapshot.restore(game);
+                    let _ = search.original_base_snapshot.restore(game);
                     game.virtual_fs = prev_vfs;
                     game.speculative_sim = prev_spec;
                     game.renderer.set_suppress_draws(prev_suppress);
@@ -942,6 +1218,7 @@ impl ShortcutFinderState {
         budget_us: u64,
         lang: Language,
     ) {
+        let show_heatmap = self.config.show_heatmap;
         let Some(search) = self.active_search.as_mut() else {
             return;
         };
@@ -971,6 +1248,66 @@ impl ShortcutFinderState {
         loop {
             if slice_start.elapsed().as_micros() >= u128::from(budget_us) {
                 break;
+            }
+            if let Some(brute) = search.bruteforcer.as_mut() {
+                let mut brute_partial: Option<(Vec<u16>, Vec<ShortcutTrajPoint>, f32)> = None;
+                let bres = brute.tick(
+                    game,
+                    classifier,
+                    record_settings,
+                    &search.analysis,
+                    &search.vks,
+                    search.initial_mouse_pos,
+                    search.anchor_room,
+                    search.attempt_number,
+                    &search.avoid_corridor_cells,
+                    &mut search.best_candidate,
+                    &mut search.best_frontier_heur,
+                    &mut search.live_trail,
+                    &mut search.rollouts_run,
+                    &mut search.simulated_frames,
+                    slice_start,
+                    budget_us,
+                    &search.prefix_traj,
+                    &mut brute_partial,
+                    show_heatmap,
+                );
+                // Candidate validation can now yield mid-replay. Keep the editor at the anchor.
+                if matches!(bres, BruteforcerTickResult::Continue | BruteforcerTickResult::Recalibrated) {
+                    search.fast_root_snap.restore(game);
+                }
+                if show_heatmap {
+                    self.last_heatmap = brute.snapshot_heatmap(search.anchor_room);
+                }
+                if let Some((stage_steps, stage_trail, heur)) = brute_partial {
+                    let mut full_steps = search.prefix_steps.clone();
+                    full_steps.extend_from_slice(&stage_steps);
+                    new_partial = Some(PartialShortcutPath {
+                        anchor_frame: search.anchor_frame,
+                        anchor_room: search.anchor_room,
+                        steps: full_steps,
+                        trajectory: stage_trail,
+                        label: format!("{} (~{:.0}f)", tr(lang, "Progress", "Участок"), heur),
+                        heur_px: heur,
+                    });
+                }
+                match bres {
+                    BruteforcerTickResult::Recalibrated => {
+                        search.initial_heur_px = brute.initial_h_frames;
+                        new_partial = None;
+                        self.last_partial = None;
+                        continue;
+                    },
+                    BruteforcerTickResult::Continue => continue,
+                    BruteforcerTickResult::Solved => {
+                        finished = true;
+                        break;
+                    },
+                    BruteforcerTickResult::NeedsRealPhysics | BruteforcerTickResult::Exhausted => {
+                        finished = true;
+                        break;
+                    },
+                }
             }
             if let Some(planner) = search.surrogate_planner.as_mut() {
                 let mut stitched_partial: Option<(Vec<u16>, Vec<ShortcutTrajPoint>, f32)> = None;
@@ -1051,7 +1388,8 @@ impl ShortcutFinderState {
                             if !n.grounded && n.depth >= 3 {
                                 let tb = if has_moving { ((n.g_frames / 16) % 24) as u8 } else { 0 };
                                 let n_dj = n.djump.is_some_and(|d| d > 0.0);
-                                let akey = archive_key_for(n.x, n.y, false, n_dj, n.mech_sig, tb);
+                                let akey = archive_key_for(n.x, n.y, false, n_dj, n.mech_sig, tb,
+                                    (!search.analysis.static_refreshers.is_empty()).then_some(n.vspeed));
                                 let new_heur = search.guidance.heuristic_px(
                                     n.x,
                                     n.y,
@@ -1148,9 +1486,6 @@ impl ShortcutFinderState {
                     break;
                 };
                 search.rollouts_run += 1;
-                if let Some(rem) = search.polish_remaining.as_mut() {
-                    *rem = rem.saturating_sub(1);
-                }
                 search.active_burst = Some(next_burst);
             }
 
@@ -1184,6 +1519,9 @@ impl ShortcutFinderState {
                     }
                     burst.expanded[item.node_idx] = true;
                     burst.expansions_done += 1;
+                    if let Some(rem) = search.polish_remaining.as_mut() {
+                        *rem = rem.saturating_sub(1);
+                    }
                     if let Some(cd) = burst.target_reached_countdown.as_mut() {
                         *cd = cd.saturating_sub(1);
                     }
@@ -1344,7 +1682,9 @@ impl ShortcutFinderState {
 
                 // 1. Safe room transition check
                 if game.room.id != search.anchor_room {
-                    if has_death_obj_only(game, &search.analysis.death_obj_flags) {
+                    if matches!(search.config.goal_mode, ShortcutGoalMode::CustomPoint(_, _) | ShortcutGoalMode::SpecificEntry { .. })
+                        || has_death_obj_only(game, &search.analysis.death_obj_flags)
+                    {
                         continue;
                     }
                     let rname = crate::game::recording::savestate_window::SaveStateMetaStore::resolve_room_name(
@@ -1382,6 +1722,18 @@ impl ShortcutFinderState {
                     continue;
                 };
 
+                // Count simulated, surviving visits before deduplication. Repeated
+                // samples show where the fallback keeps trying similar routes.
+                if show_heatmap {
+                    let (w, h) = (search.analysis.room_w, search.analysis.room_h);
+                    if !search.explore_heatmap_started {
+                        self.last_heatmap = BruteHeatmapSnapshot::for_explore(search.anchor_room, w, h);
+                        search.explore_heatmap_started = true;
+                    }
+                    if let Some(hm) = self.last_heatmap.as_mut() {
+                        hm.record_visit(sinfo.x, sinfo.y, w, h);
+                    }
+                }
                 let step_jump = (sinfo.x - parent_prev_pos.0).hypot(sinfo.y - parent_prev_pos.1);
                 if step_jump > 130.0
                     && (sinfo.x - start_pos.0).hypot(sinfo.y - start_pos.1) < 4.5
@@ -1419,47 +1771,44 @@ impl ShortcutFinderState {
                     sinfo.bbox,
                     lang,
                 ) {
-                    let warp_snap = FastSearchSnapshot::capture(game);
-                    let (up_frame, _) =
-                        build_frame_from_mask(next_held, MASK_UP, &search.vks, search.initial_mouse_pos);
-                    let up_ok = step_sim_frame(game, &up_frame);
-                    search.simulated_frames += 1;
-                    let mut extra =
-                        reconstruct_local_steps(&search.active_burst.as_ref().unwrap().local_nodes, parent_idx, Some(mask));
-                    let (final_label, final_room) = if up_ok
-                        && game.room.id != search.anchor_room
-                        && !has_death_obj_only(game, &search.analysis.death_obj_flags)
-                    {
-                        extra.push(MASK_UP);
-                        (
-                            format!("{} ({} -> {})", goal_hit, search.anchor_room, game.room.id),
-                            game.room.id,
-                        )
+                    let needs_up = goal_has_up_activated_entry(&search.analysis, search.config.goal_mode, sinfo.bbox);
+                    let activation = if !matches!(search.config.goal_mode, ShortcutGoalMode::CustomPoint(_, _)) {
+                        let (inputs, simulated) = try_activate_up_entry(
+                            game, &search.analysis, &search.vks, search.initial_mouse_pos, next_held,
+                        );
+                        search.simulated_frames += simulated;
+                        if needs_up { inputs } else { Some(inputs.unwrap_or_default()) }
                     } else {
-                        warp_snap.restore(game);
-                        (goal_hit, game.room.id)
+                        Some(Vec::new())
                     };
-                    let total_f = next_g + usize::from(extra.len() > child_depth);
-                    record_complete_candidate(
-                        search,
-                        cell_node_idx,
-                        extra,
-                        total_f,
-                        None,
-                        final_label,
-                        final_room,
-                    );
-                    continue;
+                    if let Some(activation) = activation {
+                        let mut extra = reconstruct_local_steps(
+                            &search.active_burst.as_ref().unwrap().local_nodes, parent_idx, Some(mask),
+                        );
+                        let final_label = if game.room.id != search.anchor_room {
+                            format!("{} ({} -> {})", goal_hit, search.anchor_room, game.room.id)
+                        } else {
+                            goal_hit
+                        };
+                        let total_f = next_g + activation.len();
+                        extra.extend(activation);
+                        record_complete_candidate(search, cell_node_idx, extra, total_f, None, final_label, game.room.id);
+                        continue;
+                    }
                 }
 
                 // 4. Local GBFS visited filter + Go-Explore Archive harvest (single-pass zero wasted captures)
-                let cur_grounded = check_grounded_fast(
+                let mut cur_grounded = check_grounded_fast(
                     game,
                     classifier,
                     &search.analysis,
                     sinfo.bbox,
                     sinfo.vspeed,
                 );
+                if !cur_grounded && !search.analysis.static_refreshers.is_empty() && (0.0..=1.2).contains(&sinfo.vspeed) {
+                    cur_grounded = sinfo.bbox.is_some_and(|[l, _, r, b]| search.analysis.standable_ledges.iter()
+                        .any(|ledge| b + 1 == ledge.y && r >= ledge.x0 && l <= ledge.x1));
+                }
                 let mut cur_mech_sig = parent_mech_sig;
                 if has_mechanics && (cur_grounded || child_depth % 4 == 0) {
                     cur_mech_sig = compute_mechanic_sig(game, classifier, &search.analysis);
@@ -1472,6 +1821,7 @@ impl ShortcutFinderState {
                     ((sinfo.vspeed * v_scale).round() as i32).clamp(-20, 20) as i8
                 };
                 let vkey = LocalVisitKey {
+                    phase: local_phase(has_moving, next_g),
                     bx: (sinfo.x as i32).div_euclid(xy_div),
                     by: (sinfo.y as i32).div_euclid(xy_div),
                     v_bucket,
@@ -1527,7 +1877,8 @@ impl ShortcutFinderState {
                 );
 
                 let time_bucket = if has_moving { ((next_g / 16) % 24) as u8 } else { 0 };
-                let akey = archive_key_for(sinfo.x, sinfo.y, cur_grounded, djump_avail, cur_mech_sig, time_bucket);
+                let akey = archive_key_for(sinfo.x, sinfo.y, cur_grounded, djump_avail, cur_mech_sig, time_bucket,
+                    (!search.analysis.static_refreshers.is_empty()).then_some(sinfo.vspeed));
                 let existing_archive = search
                     .archive
                     .get(&akey)
@@ -1537,7 +1888,9 @@ impl ShortcutFinderState {
                     if cur_grounded {
                         !eground || next_g < eg
                     } else if !eground {
-                        if djump_avail && esel == 0 && sinfo.vspeed > evspeed + 1.0 && new_heur >= eheur - 4.0 {
+                        if !search.analysis.static_refreshers.is_empty() && djump_avail && sinfo.vspeed + 0.6 < evspeed {
+                            true
+                        } else if djump_avail && esel == 0 && sinfo.vspeed > evspeed + 1.0 && new_heur >= eheur - 4.0 {
                             false
                         } else if djump_avail && esel > 0 && sinfo.vspeed + 0.8 < evspeed {
                             true
@@ -1548,7 +1901,11 @@ impl ShortcutFinderState {
                         false
                     }
                 });
+                // Keep real, in-air jump restores even between archive milestones.
+                let restored_jump = !cur_grounded && djump_avail && parent_djump.is_some_and(|d| d <= 0.0);
                 let archive_worthy = (cur_grounded
+                    || restored_jump
+                    || (matches!(strategy, BeamStrategy::Pickup { .. }) && sinfo.vspeed < -2.0 && child_depth % 8 == 0)
                     || cur_mech_sig != cell_mech_sig
                     || target_milestone
                     || dj_milestone
@@ -1653,6 +2010,12 @@ impl ShortcutFinderState {
                         cur_grounded,
                         djump_avail,
                     );
+                    // Prefer a verified refresh and smooth motion at similar route costs.
+                    let horizontal = MASK_LEFT | MASK_RIGHT;
+                    let turn = parent_held & horizontal != 0 && mask & horizontal != 0
+                        && parent_held & horizontal != mask & horizontal;
+                    let score = score + if restored_jump { 14.0 } else { 0.0 }
+                        - if turn { 1.5 } else { 0.0 };
                     let main_prio = (score * 100.0) as i64;
                     let djump_prio = if cur_grounded || djump_avail {
                         let djump_score = match strategy {
@@ -1803,7 +2166,7 @@ impl ShortcutFinderState {
                 None
             };
             let _ = prev_best;
-            let _ = search.base_snapshot.restore(game);
+            let _ = search.original_base_snapshot.restore(game);
             if let Some(p) = new_partial.or(cur_archive_partial) {
                 if self
                     .last_partial
@@ -1831,9 +2194,11 @@ impl ShortcutFinderState {
         }
 
         if let Some(cand) = search.best_candidate {
+            let from_bruteforcer = !cand.notation_vertical.is_empty();
             let raw_stage_steps = reconstruct_steps(&search.nodes, cand.node_idx, &cand.extra_frames);
             let before_polish_len = raw_stage_steps.len();
-            let mut stage_steps = if search.surrogate_planner.is_none() && raw_stage_steps.len() >= 3 {
+            let pinned_entry = matches!(search.config.goal_mode, ShortcutGoalMode::SpecificEntry { .. });
+            let mut stage_steps = if !pinned_entry && !from_bruteforcer && search.surrogate_planner.is_none() && raw_stage_steps.len() >= 3 {
                 smooth_steps_real_engine(
                     game,
                     &search.base_snapshot,
@@ -1850,7 +2215,7 @@ impl ShortcutFinderState {
             } else {
                 raw_stage_steps
             };
-            if search.config.enable_tas_polish && stage_steps.len() >= 3 {
+            if !pinned_entry && !from_bruteforcer && search.config.enable_tas_polish && stage_steps.len() >= 3 {
                 stage_steps = shave_frames_real_engine(
                     game,
                     &search.base_snapshot,
@@ -1982,7 +2347,11 @@ impl ShortcutFinderState {
                 record_settings,
                 game_renderer_state,
             ) {
-                Some(sol) => ShortcutStatus::Found(sol),
+                Some(mut sol) => {
+                    sol.notation_vertical = cand.notation_vertical;
+                    sol.notation_horizontal = cand.notation_horizontal;
+                    ShortcutStatus::Found(sol)
+                },
                 None => ShortcutStatus::NotFound {
                     reason: tr(
                         lang,
@@ -2006,12 +2375,15 @@ impl ShortcutFinderState {
         } else {
             let _ = search.original_base_snapshot.restore(game);
             self.status = ShortcutStatus::NotFound {
-                reason: tr(
+                reason: if search.bruteforcer.is_some() {
+                    tr(lang, "Bruteforcer found no verified route. Add a waypoint or select A* + Explore.",
+                        "Bruteforcer не подтвердил маршрут. Добавьте точку или выберите A* + Explore.").to_owned()
+                } else { tr(
                     lang,
                     "All reachable states explored without reaching the target. Try selecting a specific Goal object or moving to a closer ledge.",
                     "Все достижимые состояния проверены без касания цели. Попробуйте вручную выбрать целевой объект в списке 'Цель'.",
                 )
-                .to_owned(),
+                .to_owned() },
                 explored_nodes: search.rollouts_run,
                 attempt_number: search.attempt_number,
                 best_trail: search.live_trail,

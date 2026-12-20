@@ -782,6 +782,13 @@ impl ObjectClassifier {
             }
         }
 
+        // Cultured 2's bottle collision restores djump. Restrict the exception
+        // to this object set so other games can still have dangerous bottles.
+        let fire_pickup = ["objfireflower", "objqblock", "objdeathblock", "objiceblock"]
+            .iter().all(|wanted| names.iter().any(|name| name == wanted));
+        let cultured_bottles = names.iter().any(|n| n == "o_hellblock")
+            && names.iter().any(|n| n == "bifftrigger");
+
         // 3. Classify every object
         self.categories.clear();
         self.explicit_ignore.clear();
@@ -839,6 +846,18 @@ impl ObjectClassifier {
             let is_player_proj = is_player_projectile_name(name) && !collides_with_player[idx] && !parent_is_hazard;
             if is_player_proj {
                 self.categories.push(HitboxCategory::Other);
+                self.explicit_ignore.push(false);
+                continue;
+            }
+
+            if fire_pickup && name == "objfireflower" && !parent_is_hazard {
+                self.categories.push(HitboxCategory::Other);
+                self.explicit_ignore.push(false);
+                continue;
+            }
+
+            if cultured_bottles && name == "o_bottle" && !obj.solid && !parent_is_hazard {
+                self.categories.push(HitboxCategory::Trigger);
                 self.explicit_ignore.push(false);
                 continue;
             }
@@ -1192,6 +1211,12 @@ pub fn is_jump_refresher_name(name: &str) -> bool {
         || lower.contains("jump_refresh")
         || lower.contains("djumprefresh")
         || lower.contains("djump_refresh")
+        || lower.contains("refreshblock")
+        || lower.contains("refresh_block")
+        || lower.contains("fruitrefresher")
+        || lower.contains("fruit_refresher")
+        || lower.contains("djumpitem")
+        || lower.contains("djump_item")
         || lower.contains("refresher")
         || lower.contains("jumporb")
         || lower.contains("jump_orb")
@@ -1253,7 +1278,8 @@ fn is_benign_collider_name(name: &str) -> bool {
     const BENIGN: &[&str] = &[
         "save", "warp", "portal", "door", "sign", "npc", "item", "coin", "pickup", "refresher", "water", "gravity",
         "vine", "ladder", "platform", "trigger", "checkpoint", "goal", "clear", "switch", "button", "block", "wall",
-        "floor", "ground", "slope", "ice", "conveyor",
+        "floor", "ground", "slope", "ice", "conveyor", "walljump", "wall_jump", "booster", "elevator", "spring",
+        "bounce", "triple", "dotfield", "nodot", "djump", "grav", "cath",
     ];
     let lower = name.to_ascii_lowercase();
     BENIGN.iter().any(|kw| lower.contains(kw))
@@ -1289,6 +1315,23 @@ fn is_solid_name(name: &str) -> bool {
         || lower.contains("saveblocker")
         || lower.contains("background")
         || lower.contains("foreground")
+        || lower.contains("walljump")
+        || lower.contains("wall_jump")
+        || lower.contains("vine")
+        || lower.contains("water")
+        || lower.contains("gravity")
+        || lower.contains("gravarrow")
+        || lower.contains("grav_arrow")
+        || lower.contains("gravblock")
+        || lower.contains("grav_block")
+        || lower.contains("booster")
+        || lower.contains("elevator")
+        || lower.contains("refresher")
+        || lower.contains("refreshblock")
+        || lower.contains("refresh_block")
+        || lower.contains("triple")
+        || lower.contains("dotfield")
+        || lower.contains("nodot")
     {
         return false;
     }
@@ -1665,6 +1708,7 @@ pub fn draw_overlays(
 pub fn draw_record_overlays(
     frame: &imgui::Ui,
     game: &Game,
+    camera: Option<RoomViewport>,
     game_origin: [f32; 2],
     display_size: [f32; 2],
     classifier: &mut ObjectClassifier,
@@ -1686,7 +1730,7 @@ pub fn draw_record_overlays(
     let game_max = [game_origin[0] + display_size[0], game_origin[1] + display_size[1]];
 
     if params.show_trajectory || params.show_hitboxes || params.enable_visual_triggers {
-        let viewports = collect_viewports(game);
+        let viewports = camera.map_or_else(|| collect_viewports(game), |v| vec![v]);
         for vp in &viewports {
             let (vp_min, vp_max) = vp.clip_rect(game_origin, scale_x, scale_y);
             let clip_min = [vp_min[0].max(game_origin[0]), vp_min[1].max(game_origin[1])];

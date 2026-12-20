@@ -125,6 +125,10 @@ cargo +stable test --release -p gm8emulator --bin gm8emulator -- game::
 
 ## Quick Usage Guide
 
+**Free camera in TAS Studio** — Hover over the game and scroll to zoom, or drag with the middle mouse button to pan. Press `Home` to fit the whole room. Use `Page Up` and `Page Down` to zoom, and numpad `4/6/8/2` to move left, right, up and down. Press `End` or double-click the middle button to return to the game camera. The keyboard shortcuts can be reassigned in Keybindings.
+
+You can pick a Shortcut Finder goal or waypoint anywhere in the overview. The camera draws room backgrounds, tiles and sprites without running game scripts. Custom Draw effects and the magnifier are available in the normal game view. Entering a new room or setting the TAS mouse position restores that view.
+
 1. **Start a project**: Run `gm8emulator.exe`, pick your GM8 `.exe`, and choose **TAS Studio / Record** or **Replay**. Language, themes, `VSync`, and `Unlimited FPS` live in **Themes & Client**.
 2. **Basic controls**: `Space` advances 1 frame, `Q`/`W` quicksave & quickload, `X`/`C` step backward/forward. In the input keyboard, **`F2`** sends a full `game_restart()` to the game, while **`R`** does a normal save-point restart.
 3. **Input Editor & Greenzone**: Open `Windows -> Open -> Input Editor`. Use **`+ Key`** to add columns, click cells on any frame to edit inputs/`RNG`/`Mouse`, double-click a frame number to seek, or click **`WT`** to edit Window Tricks. Click **`GZ...`** on the status bar to adjust Greenzone RAM limit/checkpoint interval, or **`Opt Seg`** to trim frames from a recorded range.

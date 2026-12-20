@@ -116,6 +116,150 @@ pub(super) struct SurrogateNode {
     pub(super) smooth_pen: u16,
 }
 
+#[inline(always)]
+fn mix_u64(mut k: u64) -> usize {
+    k ^= k >> 30;
+    k = k.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    k ^= k >> 27;
+    k as usize
+}
+
+/// Open-addressed flat hash table mapping packed kinematic state keys to best known `g` depth (`u8::MAX` = empty).
+pub(super) struct FastGTable {
+    keys: Vec<u64>,
+    best_g: Vec<u8>,
+    mask: usize,
+    len: usize,
+}
+
+impl FastGTable {
+    pub(super) fn with_capacity(cap_hint: usize) -> Self {
+        let cap = (cap_hint.max(64) * 2).next_power_of_two();
+        Self {
+            keys: vec![0u64; cap],
+            best_g: vec![u8::MAX; cap],
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.keys.len() * 2).max(128);
+        let new_mask = new_cap - 1;
+        let mut new_keys = vec![0u64; new_cap];
+        let mut new_g = vec![u8::MAX; new_cap];
+        for i in 0..self.keys.len() {
+            let g = self.best_g[i];
+            if g != u8::MAX {
+                let k = self.keys[i];
+                let mut slot = mix_u64(k) & new_mask;
+                while new_g[slot] != u8::MAX {
+                    slot = (slot + 1) & new_mask;
+                }
+                new_keys[slot] = k;
+                new_g[slot] = g;
+            }
+        }
+        self.keys = new_keys;
+        self.best_g = new_g;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    pub(super) fn insert_if_better(&mut self, key: u64, g: u8) -> bool {
+        if g == u8::MAX {
+            return false;
+        }
+        if self.len * 3 >= self.keys.len() * 2 {
+            self.grow();
+        }
+        let mut slot = mix_u64(key) & self.mask;
+        loop {
+            let cur_g = self.best_g[slot];
+            if cur_g == u8::MAX {
+                self.keys[slot] = key;
+                self.best_g[slot] = g;
+                self.len += 1;
+                return true;
+            }
+            if self.keys[slot] == key {
+                if g < cur_g {
+                    self.best_g[slot] = g;
+                    return true;
+                }
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: u64) -> u8 {
+        let mut slot = mix_u64(key) & self.mask;
+        loop {
+            let cur_g = self.best_g[slot];
+            if cur_g == u8::MAX {
+                return u8::MAX;
+            }
+            if self.keys[slot] == key {
+                return cur_g;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
+#[inline(always)]
+fn pack_heap_item(prio_f32: f32, node_idx: usize) -> u64 {
+    let clamped = (prio_f32 * 100.0).clamp(-2_000_000_000.0, 2_000_000_000.0) as i32;
+    let shifted = (i64::from(clamped) - i64::from(i32::MIN)) as u64;
+    (shifted << 32) | ((node_idx as u32) as u64)
+}
+
+#[inline(always)]
+fn unpack_node_idx(item: u64) -> usize {
+    (item & 0xFFFF_FFFF) as usize
+}
+
+#[inline]
+fn min_frames_to_target(
+    phys: &SurrogatePhysics,
+    nx: f64,
+    ny: f64,
+    rel: [i32; 4],
+    exact_plats: &[ExactPlat],
+    goal_id: usize,
+    goal_bboxes: &[[i32; 4]],
+    target_pj: usize,
+) -> usize {
+    let (dx, dy) = if target_pj == goal_id {
+        let mut best_dx = f64::INFINITY;
+        let mut best_dy = f64::INFINITY;
+        let mut best_sum = f64::INFINITY;
+        for &[ol, ot, or, ob] in goal_bboxes {
+            let ddx = (f64::from(ol - rel[2]) - nx).max(nx - f64::from(or - rel[0])).max(0.0);
+            let ddy = (f64::from(ot - rel[3]) - ny).max(ny - f64::from(ob - rel[1])).max(0.0);
+            let s = ddx + ddy;
+            if s < best_sum {
+                best_sum = s;
+                best_dx = ddx;
+                best_dy = ddy;
+            }
+        }
+        (if best_dx.is_finite() { best_dx } else { 0.0 }, if best_dy.is_finite() { best_dy } else { 0.0 })
+    } else {
+        let q = &exact_plats[target_pj];
+        let ddx = (f64::from(q.safe_x0) - nx).max(nx - f64::from(q.safe_x1)).max(0.0);
+        let ddy = (f64::from(q.sy_i) - ny).abs();
+        (ddx, ddy)
+    };
+    let dx = (dx - 1.5).max(0.0);
+    let dy = (dy - 1.5).max(0.0);
+    let v_h = phys.max_speed.max(0.5);
+    let v_v = phys.max_vspeed.max(phys.jump1_v.abs()).max(1.0);
+    (dx / v_h).max(dy / v_v).floor() as usize
+}
+
 #[inline]
 pub(super) fn mask_horiz_dir(m: u16) -> i8 {
     match ((m & MASK_LEFT) != 0, (m & MASK_RIGHT) != 0) {
@@ -135,6 +279,8 @@ pub(super) struct SurrogatePhysics {
     pub(super) vjump_mult: f64,
     pub(super) has_djump: bool,
     pub(super) supports_cactus: bool,
+    pub(super) supports_rshift: bool,
+    pub(super) initial_inverted: bool,
 }
 
 impl SurrogatePhysics {
@@ -372,6 +518,39 @@ impl SurrogatePhysics {
             fast_root_snap.restore(game);
             let start_si = fast_step_check(game, classifier, record_settings.player_mask_override, analysis)?;
             let init_held = read_held_mask_from_game(game, vks);
+            let initial_inverted = {
+                let primary_id = analysis.player_obj_id.or_else(|| classifier.primary_player_id());
+                let mut inv = false;
+                let mut it_p = game.room.instance_list.iter_by_drawing();
+                while let Some(h) = it_p.next(&game.room.instance_list) {
+                    let inst = game.room.instance_list.get(h);
+                    let oid = inst.object_index.get();
+                    if Some(oid) == primary_id || classifier.category_of(oid) == HitboxCategory::Player {
+                        let gd = inst.gravity_direction.get().into_inner().rem_euclid(360.0);
+                        let g = inst.gravity.get().into_inner();
+                        let ys = inst.image_yscale.get().into_inner();
+                        let oname = game
+                            .assets
+                            .objects
+                            .get_asset(oid)
+                            .map(|o| o.name.decode(game.encoding).to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if (gd - 90.0).abs() < 15.0
+                            || g < -1e-4
+                            || ys < 0.0
+                            || oname.contains("player2")
+                            || oname.contains("flip")
+                            || oname.contains("upside")
+                        {
+                            inv = true;
+                        }
+                        if Some(oid) == primary_id {
+                            break;
+                        }
+                    }
+                }
+                inv
+            };
 
             let is_grounded_at = |ix: i32, iy: i32, vspeed: f64| -> bool {
                 if vspeed < -0.05 || vspeed > 1.2 {
@@ -661,6 +840,35 @@ impl SurrogatePhysics {
                     }
                 }
             }
+            // Ensure probe_snap starts with all keys neutral (released): if a savestate or room transition
+            // enters grounded with LShift/RShift already held, probing MASK_JUMP either fails to trigger
+            // KeyPress or emits KeyPress(LShift)+KeyRelease(RShift) (measuring half-height jump1_v = 3.825
+            // and supports_rshift = false).
+            {
+                let cur_snap = probe_snap_owned.as_ref().unwrap_or(fast_root_snap);
+                cur_snap.restore(game);
+                let cur_held = read_held_mask_from_game(game, vks);
+                if cur_held != 0 {
+                    let (nfr, _) = build_frame_from_mask(cur_held, 0, vks, mouse_pos);
+                    if step_sim_frame(game, &nfr)
+                        && game.room.id == analysis.room_id
+                        && !has_death_obj_only(game, &analysis.death_obj_flags)
+                    {
+                        if let Some(nsi) =
+                            fast_step_check(game, classifier, record_settings.player_mask_override, analysis)
+                        {
+                            let nix = gm8_round(nsi.x);
+                            let niy = gm8_round(nsi.y);
+                            if !rect_hit_solid(solid_pref, pw, rel, rw, rh, nix, niy)
+                                && !rect_hit_hazard(hazard_pref, pw, rel, rw, rh, nix, niy)
+                                && is_grounded_at(nix, niy, nsi.vspeed)
+                            {
+                                probe_snap_owned = Some(FastSearchSnapshot::capture(game));
+                            }
+                        }
+                    }
+                }
+            }
             let probe_snap = probe_snap_owned.as_ref().unwrap_or(fast_root_snap);
             probe_snap.restore(game);
             let probe_si = fast_step_check(game, classifier, record_settings.player_mask_override, analysis)?;
@@ -716,24 +924,29 @@ impl SurrogatePhysics {
                 let v1 = frames[1].2;
                 let v2 = frames[2].2;
                 let v3 = frames[3].2;
-                if v0 >= -1.5 {
+                let sign = if initial_inverted { -1.0 } else { 1.0 };
+                let sv0 = v0 * sign;
+                let sv1 = v1 * sign;
+                let sv2 = v2 * sign;
+                let sv3 = v3 * sign;
+                if sv0 >= -1.5 {
                     continue;
                 }
-                let gravity = v1 - v0;
+                let gravity = sv1 - sv0;
                 if gravity <= 0.05 || gravity >= 2.0 {
                     continue;
                 }
-                let jump1_v = v0 - gravity;
-                let mut vjump_mult = if v1 < -1.0 {
-                    ((v2 - gravity) / v1).clamp(0.05, 1.0)
+                let jump1_v = sv0 - gravity;
+                let mut vjump_mult = if sv1 < -1.0 {
+                    ((sv2 - gravity) / sv1).clamp(0.05, 1.0)
                 } else {
                     1.0
                 };
                 if (vjump_mult - 1.0).abs() < 0.03 {
                     vjump_mult = 1.0;
                 }
-                let (has_djump, jump2_v) = if v3 < v2 - 1.5 {
-                    (true, v3 - gravity)
+                let (has_djump, jump2_v) = if sv3 < sv2 - 1.5 {
+                    (true, sv3 - gravity)
                 } else {
                     (false, 0.0)
                 };
@@ -756,9 +969,22 @@ impl SurrogatePhysics {
                         analysis,
                         &cactus_seq,
                     ) {
-                        let expected_v4 = v3 * vjump_mult + gravity;
-                        supports_cactus = (cf[4].2 - expected_v4).abs() < 0.08;
+                        let expected_v4 = sv3 * vjump_mult + gravity;
+                        supports_cactus = (cf[4].2 * sign - expected_v4).abs() < 0.08;
                     }
+                }
+                let mut supports_rshift = false;
+                if let Some(rf) = Self::step_real_seq(
+                    game,
+                    probe_snap,
+                    vks,
+                    mouse_pos,
+                    classifier,
+                    record_settings,
+                    analysis,
+                    &[MASK_JUMP_RSHIFT | dir_m],
+                ) {
+                    supports_rshift = (rf[0].2 * sign - (jump1_v + gravity)).abs() < 0.15;
                 }
                 let max_vspeed = 9.0f64.max(jump1_v.abs());
                 probed_dir_mask = dir_m;
@@ -771,6 +997,8 @@ impl SurrogatePhysics {
                     vjump_mult,
                     has_djump,
                     supports_cactus,
+                    supports_rshift,
+                    initial_inverted,
                 });
                 break;
             }
@@ -924,13 +1152,13 @@ impl SurrogatePhysics {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlatQueueItem {
-    pub(super) neg_dist: i32,
+    pub(super) neg_f_x10: i32,
     pub(super) pi: usize,
 }
 
 impl Ord for PlatQueueItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.neg_dist.cmp(&other.neg_dist).then_with(|| other.pi.cmp(&self.pi))
+        self.neg_f_x10.cmp(&other.neg_f_x10).then_with(|| other.pi.cmp(&self.pi))
     }
 }
 
@@ -950,11 +1178,10 @@ pub(super) enum SurrogatePhase {
     BuildGraph {
         pass: u8,
         frontier: BinaryHeap<PlatQueueItem>,
-        frontier_seen: Vec<bool>,
-        expanded: Vec<bool>,
-        cur_pi: Option<usize>,
-        cand_neighbors: Vec<(f32, usize)>,
-        cand_idx: usize,
+        g_plat: Vec<u32>,
+        plat_next_f_x10: Vec<i32>,
+        plat_cands: Vec<Option<Vec<(f32, f32, usize)>>>,
+        plat_cand_idx: Vec<usize>,
         goal_tried_pass: Vec<bool>,
         found_any_goal_edge: bool,
     },
@@ -1175,6 +1402,11 @@ pub(super) fn compute_static_geom_hash(analysis: &RoomAnalysis) -> u64 {
     analysis.static_solids.hash(&mut h);
     analysis.static_platforms.hash(&mut h);
     analysis.static_refreshers.hash(&mut h);
+    analysis.static_waters.hash(&mut h);
+    analysis.static_vines.hash(&mut h);
+    analysis.static_vine_behaviors.hash(&mut h);
+    analysis.static_grav_arrows.hash(&mut h);
+    analysis.static_env_effects.hash(&mut h);
     analysis.hazard_density.hash(&mut h);
     h.finish()
 }
@@ -1195,7 +1427,9 @@ impl FastSurrogatePlanner {
     ) -> Option<Self> {
         let rw = analysis.room_w;
         let rh = analysis.room_h;
-        if rw <= 0 || rh <= 0 || rw > 2048 || rh > 2048 {
+        if rw <= 0 || rh <= 0 || rw > 2048 || rh > 2048
+            || goal_has_up_activated_entry(analysis, goal_mode, None)
+        {
             return None;
         }
         let goal_warp_moving = match goal_mode {
@@ -1216,6 +1450,7 @@ impl FastSurrogatePlanner {
                 }
                 moving
             },
+            ShortcutGoalMode::SpecificEntry { .. } => return None,
             ShortcutGoalMode::RoomEdge(_) | ShortcutGoalMode::CustomPoint(_, _) => false,
         };
         if analysis.moving_hazard_count > 0
@@ -1251,6 +1486,7 @@ impl FastSurrogatePlanner {
                         default_goal_label = format!("{}: {}", tr(lang, "Warp", "Варп"), w.name);
                     }
                 },
+                ShortcutGoalMode::SpecificEntry { .. } => return None,
                 ShortcutGoalMode::SpecificObject(target_oid) => {
                     let mut it = game.room.instance_list.iter_by_drawing();
                     while let Some(h) = it.next(&game.room.instance_list) {
@@ -1595,28 +1831,7 @@ impl FastSurrogatePlanner {
             vec![Vec::new(); n_plats]
         };
 
-        let mut frontier = BinaryHeap::new();
-        let mut frontier_seen = vec![false; n_plats];
         if root_grounded {
-            let mut bfs_q = VecDeque::new();
-            frontier_seen[start_plat] = true;
-            bfs_q.push_back(start_plat);
-            frontier.push(PlatQueueItem {
-                neg_dist: -i32::from(min_dist1_goal[start_plat].min(30_000)),
-                pi: start_plat,
-            });
-            while let Some(u) = bfs_q.pop_front() {
-                for &(v, _) in &adj[u] {
-                    if v < n_plats && !frontier_seen[v] {
-                        frontier_seen[v] = true;
-                        bfs_q.push_back(v);
-                        frontier.push(PlatQueueItem {
-                            neg_dist: -i32::from(min_dist1_goal[v].min(30_000)),
-                            pi: v,
-                        });
-                    }
-                }
-            }
             #[cfg(test)]
             println!(
                 "SURROGATE {}: {:?} plats={} refreshers={} start_plat={} d1_start={}",
@@ -1675,18 +1890,11 @@ impl FastSurrogatePlanner {
             root_jh,
             root_held,
             stand_y_off,
-            phase: SurrogatePhase::BuildGraph {
-                pass: 0,
-                frontier,
-                frontier_seen,
-                expanded: vec![false; n_plats],
-                cur_pi: None,
-                cand_neighbors: Vec::new(),
-                cand_idx: 0,
-                goal_tried_pass: vec![false; n_plats],
-                found_any_goal_edge: false,
-            },
+            phase: SurrogatePhase::Exhausted,
         };
+        if planner.root_grounded {
+            planner.phase = planner.make_build_graph_phase(0);
+        }
 
         if !planner.root_grounded {
             let init = [(root_x, root_y, root_v, root_dj, root_jh, false)];
@@ -1743,7 +1951,7 @@ impl FastSurrogatePlanner {
                     .collect();
 
                 let run_one = |(idx, pj, max_d, opt_slice): &(usize, usize, u8, Option<&[f32]>)| {
-                    let (mut win, _) = Self::run_gbfs_core(
+                    let (mut win, _) = Self::run_weighted_astar_opt4(
                         &map_ref,
                         &init,
                         *pj,
@@ -1753,9 +1961,21 @@ impl FastSurrogatePlanner {
                         false,
                         None,
                         0,
+                        1.65,
                     );
                     if win.is_none() && *idx < 6 {
-                        let (w2, _) = Self::run_gbfs_core(&map_ref, &init, *pj, None, 30_000, *max_d, true, None, 0);
+                        let (w2, _) = Self::run_weighted_astar_opt4(
+                            &map_ref,
+                            &init,
+                            *pj,
+                            None,
+                            30_000,
+                            *max_d,
+                            true,
+                            None,
+                            0,
+                            1.45,
+                        );
                         win = w2;
                     }
                     (*pj, win)
@@ -1805,33 +2025,8 @@ impl FastSurrogatePlanner {
                 .unwrap_or(0);
             planner.best_reached_plat = planner.start_plat;
 
-            let midair_edges_snapshot = planner.midair_root_edges.clone();
-            if let SurrogatePhase::BuildGraph { frontier, frontier_seen, .. } = &mut planner.phase {
-                let mut bfs_q = VecDeque::new();
-                for &(v, _) in &midair_edges_snapshot {
-                    if v < n_plats && !frontier_seen[v] {
-                        frontier_seen[v] = true;
-                        bfs_q.push_back(v);
-                        frontier.push(PlatQueueItem {
-                            neg_dist: -i32::from(planner.min_dist1_goal[v].min(30_000)),
-                            pi: v,
-                        });
-                    }
-                }
-                while let Some(u) = bfs_q.pop_front() {
-                    for &(v, _) in &planner.adj[u] {
-                        if v < n_plats && !frontier_seen[v] {
-                            frontier_seen[v] = true;
-                            bfs_q.push_back(v);
-                            frontier.push(PlatQueueItem {
-                                neg_dist: -i32::from(planner.min_dist1_goal[v].min(30_000)),
-                                pi: v,
-                            });
-                        }
-                    }
-                }
-            }
-            if midair_edges_snapshot.iter().any(|&(v, _)| v == planner.goal_id) {
+            planner.phase = planner.make_build_graph_phase(0);
+            if planner.midair_root_edges.iter().any(|&(v, _)| v == planner.goal_id) {
                 planner.phase = planner.make_stitching_phase(0);
             }
             #[cfg(test)]
@@ -2319,32 +2514,71 @@ impl FastSurrogatePlanner {
             seeds.sort_unstable();
             seeds.dedup();
 
-            let mut dist = vec![f32::INFINITY; self.cw * self.ch];
-            let mut q = VecDeque::with_capacity(1024);
+            // Dial's 8-bucket exact octile distance on 4x4 grid (cardinal = 5 -> 4.0px, diag = 7 -> 5.6px).
+            let total = self.cw * self.ch;
+            let mut dist_u = vec![u32::MAX; total];
+            let mut buckets: [Vec<usize>; 8] = Default::default();
+            let mut remaining = 0usize;
             for (cx, cy) in seeds {
-                if cx < self.cw && cy < self.ch && self.open4[cy * self.cw + cx] && dist[cy * self.cw + cx].is_infinite() {
-                    dist[cy * self.cw + cx] = 0.0;
-                    q.push_back((cx, cy));
-                }
-            }
-            const DIRS: [(i32, i32); 8] = [
-                (-1, 0), (1, 0), (0, -1), (0, 1),
-                (-1, -1), (1, -1), (-1, 1), (1, 1),
-            ];
-            while let Some((cx, cy)) = q.pop_front() {
-                let next_d = dist[cy * self.cw + cx] + 4.0;
-                for (dx, dy) in DIRS {
-                    let nx = cx as i32 + dx;
-                    let ny = cy as i32 + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < self.cw && (ny as usize) < self.ch {
-                        let idx = (ny as usize) * self.cw + (nx as usize);
-                        if self.open4[idx] && next_d < dist[idx] {
-                            dist[idx] = next_d;
-                            q.push_back((nx as usize, ny as usize));
-                        }
+                if cx < self.cw && cy < self.ch {
+                    let idx = cy * self.cw + cx;
+                    if self.open4[idx] && dist_u[idx] == u32::MAX {
+                        dist_u[idx] = 0;
+                        buckets[0].push(idx);
+                        remaining += 1;
                     }
                 }
             }
+            const DIRS: [(i32, i32, u32); 8] = [
+                (-1, 0, 5), (1, 0, 5), (0, -1, 5), (0, 1, 5),
+                (-1, -1, 7), (1, -1, 7), (-1, 1, 7), (1, 1, 7),
+            ];
+            let cw_i = self.cw as i32;
+            let ch_i = self.ch as i32;
+            let mut cur_d = 0u32;
+            while remaining > 0 {
+                let b = (cur_d as usize) & 7;
+                if buckets[b].is_empty() {
+                    cur_d += 1;
+                    continue;
+                }
+                while let Some(idx) = buckets[b].pop() {
+                    remaining -= 1;
+                    if dist_u[idx] != cur_d {
+                        continue;
+                    }
+                    let cx = (idx % self.cw) as i32;
+                    let cy = (idx / self.cw) as i32;
+                    for &(dx, dy, w) in &DIRS {
+                        let nx = cx + dx;
+                        let ny = cy + dy;
+                        if nx >= 0 && ny >= 0 && nx < cw_i && ny < ch_i {
+                            let nidx = (ny as usize) * self.cw + (nx as usize);
+                            if !self.open4[nidx] {
+                                continue;
+                            }
+                            if dx != 0 && dy != 0 {
+                                let c1 = (cy as usize) * self.cw + (nx as usize);
+                                let c2 = (ny as usize) * self.cw + (cx as usize);
+                                if !self.open4[c1] && !self.open4[c2] {
+                                    continue;
+                                }
+                            }
+                            let nd = cur_d + w;
+                            if nd < dist_u[nidx] {
+                                dist_u[nidx] = nd;
+                                buckets[(nd as usize) & 7].push(nidx);
+                                remaining += 1;
+                            }
+                        }
+                    }
+                }
+                cur_d += 1;
+            }
+            let dist: Vec<f32> = dist_u
+                .into_iter()
+                .map(|d| if d == u32::MAX { f32::INFINITY } else { (d as f32) * 0.8 })
+                .collect();
             while self.opt_field_order.len() >= MAX_OPT_FIELDS_CACHED {
                 if let Some(old_pj) = self.opt_field_order.pop_front() {
                     if old_pj != pj {
@@ -2429,7 +2663,7 @@ impl FastSurrogatePlanner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_gbfs_core(
+    pub(super) fn run_weighted_astar_opt4(
         map: &SurrogateMapRef<'_>,
         init_states: &[(f64, f64, f64, bool, bool, bool)],
         target_pj: usize,
@@ -2439,48 +2673,84 @@ impl FastSurrogatePlanner {
         use_direct_xy: bool,
         avoid: Option<&HashSet<(i32, i32)>>,
         init_used_ref: u64,
+        w_astar: f32,
     ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
         if init_states.is_empty() {
             return (None, 0);
         }
-        let (tx, ty) = if target_pj == map.goal_id {
-            map.goal_center
+        let v_h = map.phys.max_speed.max(1.0) as f32;
+        let ty = if target_pj == map.goal_id {
+            map.goal_center.1
         } else {
-            let q = &map.exact_plats[target_pj];
-            (f64::from(q.safe_x0 + q.safe_x1) * 0.5, f64::from(q.sy_i))
+            f64::from(map.exact_plats[target_pj].sy_i)
         };
         let score_fn = |nx: f64, ny: f64, ndj: bool, ngr: bool, non_plat: bool, n_used: u64, nd: usize, sm_pen: u16| -> f32 {
-            let plat_bonus = if !ngr && non_plat && (!ndj || ny > ty + 24.0) { 26.0 } else { 0.0 };
-            let ref_bonus = Self::refresher_approach_bonus(map.static_refreshers, n_used, nx, ny, ndj);
-            let smooth_cost = (sm_pen as f32) * 1.2;
-            if use_direct_xy || opt_field.is_none() {
-                let d_eucl = ((nx - tx).abs() * 1.5 + (ny - ty).abs() * 1.2) as f32;
-                -d_eucl * 2.0
-                    + if ndj && d_eucl > 40.0 { 60.0 } else { 0.0 }
-                    + plat_bonus
-                    + ref_bonus
-                    - (nd as f32) * 0.25
-                    - smooth_cost
+            let h_px = if !use_direct_xy {
+                if let Some(f) = opt_field {
+                    map.sample_opt4(f, nx, ny)
+                } else {
+                    let (dx, dy) = if target_pj == map.goal_id {
+                        let mut bdx = f64::INFINITY;
+                        let mut bdy = f64::INFINITY;
+                        let mut bs = f64::INFINITY;
+                        for &[ol, ot, or, ob] in map.goal_bboxes {
+                            let ddx = (f64::from(ol - map.rel[2]) - nx).max(nx - f64::from(or - map.rel[0])).max(0.0);
+                            let ddy = (f64::from(ot - map.rel[3]) - ny).max(ny - f64::from(ob - map.rel[1])).max(0.0);
+                            if ddx + ddy < bs {
+                                bs = ddx + ddy;
+                                bdx = ddx;
+                                bdy = ddy;
+                            }
+                        }
+                        (if bdx.is_finite() { bdx } else { 0.0 }, if bdy.is_finite() { bdy } else { 0.0 })
+                    } else {
+                        let q = &map.exact_plats[target_pj];
+                        let ddx = (f64::from(q.safe_x0) - nx).max(nx - f64::from(q.safe_x1)).max(0.0);
+                        let ddy = (f64::from(q.sy_i) - ny).abs();
+                        (ddx, ddy)
+                    };
+                    (dx.max(dy) + 0.414 * dx.min(dy)) as f32
+                }
             } else {
-                let d_field = map.sample_opt4(opt_field.unwrap(), nx, ny);
-                -d_field * 2.0
-                    + if ndj && d_field > 40.0 { 45.0 } else { 0.0 }
-                    + plat_bonus
-                    + ref_bonus
-                    - (nd as f32) * 0.25
-                    - smooth_cost
-            }
+                let (dx, dy) = if target_pj == map.goal_id {
+                    let mut bdx = f64::INFINITY;
+                    let mut bdy = f64::INFINITY;
+                    let mut bs = f64::INFINITY;
+                    for &[ol, ot, or, ob] in map.goal_bboxes {
+                        let ddx = (f64::from(ol - map.rel[2]) - nx).max(nx - f64::from(or - map.rel[0])).max(0.0);
+                        let ddy = (f64::from(ot - map.rel[3]) - ny).max(ny - f64::from(ob - map.rel[1])).max(0.0);
+                        if ddx + ddy < bs {
+                            bs = ddx + ddy;
+                            bdx = ddx;
+                            bdy = ddy;
+                        }
+                    }
+                    (if bdx.is_finite() { bdx } else { 0.0 }, if bdy.is_finite() { bdy } else { 0.0 })
+                } else {
+                    let q = &map.exact_plats[target_pj];
+                    let ddx = (f64::from(q.safe_x0) - nx).max(nx - f64::from(q.safe_x1)).max(0.0);
+                    let ddy = (f64::from(q.sy_i) - ny).abs();
+                    (ddx, ddy)
+                };
+                (dx.max(dy) + 0.414 * dx.min(dy)) as f32
+            };
+            let h_frames = h_px / v_h;
+            let djump_bonus = if ndj && h_px > 36.0 { 7.5 } else { 0.0 };
+            let plat_bonus = if !ngr && non_plat && (!ndj || ny > ty + 24.0) { 4.5 } else { 0.0 };
+            let ref_bonus = Self::refresher_approach_bonus(map.static_refreshers, n_used, nx, ny, ndj) * (1.0 / 3.0);
+            let smooth_frames = (sm_pen as f32) * 0.25;
+            -(nd as f32) - w_astar * h_frames - smooth_frames + djump_bonus + plat_bonus + ref_bonus
         };
 
-        let mut nodes: Vec<SurrogateNode> = Vec::with_capacity(4096);
-        let mut roots_of: Vec<usize> = Vec::with_capacity(4096);
-        let mut heap: BinaryHeap<LocalQueueItem> = BinaryHeap::new();
-        let mut vis: HashSet<u64> = HashSet::with_capacity(16384);
+        let mut nodes: Vec<SurrogateNode> = Vec::with_capacity(512);
+        let mut roots_of: Vec<usize> = Vec::with_capacity(512);
+        let mut heap: BinaryHeap<u64> = BinaryHeap::with_capacity(512);
+        let mut vis = FastGTable::with_capacity(2048);
 
         for (si_idx, &(sx, sy, sv, sdj, sjh, sgr)) in init_states.iter().enumerate() {
             let son_plat = map.is_touching_plat(gm8_round(sx), gm8_round(sy));
             let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr, son_plat, init_used_ref);
-            if vis.insert(k) {
+            if vis.insert_if_better(k, 0) {
                 let idx = nodes.len();
                 nodes.push(SurrogateNode {
                     parent: u32::MAX,
@@ -2499,22 +2769,24 @@ impl FastSurrogatePlanner {
                 });
                 roots_of.push(si_idx);
                 let sc = score_fn(sx, sy, sdj, sgr, son_plat, init_used_ref, 0, 0);
-                heap.push(LocalQueueItem {
-                    priority: (sc * 100.0) as i64,
-                    node_idx: idx,
-                });
+                heap.push(pack_heap_item(sc, idx));
             }
         }
 
+        let max_depth_u = max_depth as usize;
         let mut exp = 0usize;
         let mut act_buf = [0u16; 18];
         while let Some(item) = heap.pop() {
             if exp >= max_exp {
                 break;
             }
-            exp += 1;
-            let ni = item.node_idx;
+            let ni = unpack_node_idx(item);
             let n = nodes[ni];
+            let nk = Self::pack_key(n.x, n.y, n.v, n.dj, n.jh, n.gr, n.on_plat, n.used_ref);
+            if n.d > vis.get(nk) {
+                continue;
+            }
+            exp += 1;
             if n.d >= max_depth {
                 continue;
             }
@@ -2553,8 +2825,11 @@ impl FastSurrogatePlanner {
                     seq.reverse();
                     return (Some((root_idx, seq, nx, ny)), exp);
                 }
+                if nd + min_frames_to_target(map.phys, nx, ny, map.rel, map.exact_plats, map.goal_id, map.goal_bboxes, target_pj) > max_depth_u {
+                    continue;
+                }
                 let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr, non_plat, n_used);
-                if !vis.insert(k) {
+                if !vis.insert_if_better(k, nd.min(250) as u8) {
                     continue;
                 }
                 let ndir = mask_horiz_dir(m);
@@ -2587,13 +2862,64 @@ impl FastSurrogatePlanner {
                     smooth_pen: new_sm_pen,
                 });
                 roots_of.push(0);
-                heap.push(LocalQueueItem {
-                    priority: (sc * 100.0) as i64,
-                    node_idx: cidx,
-                });
+                heap.push(pack_heap_item(sc, cidx));
             }
         }
         (None, exp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_gbfs_core(
+        map: &SurrogateMapRef<'_>,
+        init_states: &[(f64, f64, f64, bool, bool, bool)],
+        target_pj: usize,
+        opt_field: Option<&[f32]>,
+        max_exp: usize,
+        max_depth: u8,
+        use_direct_xy: bool,
+        avoid: Option<&HashSet<(i32, i32)>>,
+        init_used_ref: u64,
+    ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
+        Self::run_weighted_astar_opt4(
+            map,
+            init_states,
+            target_pj,
+            opt_field,
+            max_exp,
+            max_depth,
+            use_direct_xy,
+            avoid,
+            init_used_ref,
+            1.65,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fast_weighted_astar_opt4(
+        &self,
+        init_states: &[(f64, f64, f64, bool, bool, bool)],
+        target_pj: usize,
+        opt_field: Option<&[f32]>,
+        max_exp: usize,
+        max_depth: u8,
+        use_direct_xy: bool,
+        avoid: Option<&HashSet<(i32, i32)>>,
+        init_used_ref: u64,
+        w_astar: f32,
+    ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
+        let map = self.map_ref();
+        Self::run_weighted_astar_opt4(
+            &map,
+            init_states,
+            target_pj,
+            opt_field,
+            max_exp,
+            max_depth,
+            use_direct_xy,
+            avoid,
+            init_used_ref,
+            w_astar,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2609,7 +2935,7 @@ impl FastSurrogatePlanner {
         init_used_ref: u64,
     ) -> (Option<(usize, Vec<u16>, f64, f64)>, usize) {
         let map = self.map_ref();
-        Self::run_gbfs_core(
+        Self::run_weighted_astar_opt4(
             &map,
             init_states,
             target_pj,
@@ -2619,6 +2945,7 @@ impl FastSurrogatePlanner {
             use_direct_xy,
             avoid,
             init_used_ref,
+            1.65,
         )
     }
 
@@ -2709,16 +3036,16 @@ impl FastSurrogatePlanner {
                 - (sm_pen as f32) * 1.2
         };
 
-        let mut nodes: Vec<SurrogateNode> = Vec::with_capacity(8192);
-        let mut roots_of: Vec<usize> = Vec::with_capacity(8192);
-        let mut heap: BinaryHeap<LocalQueueItem> = BinaryHeap::new();
-        let mut vis: HashSet<u64> = HashSet::with_capacity(32768);
+        let mut nodes: Vec<SurrogateNode> = Vec::with_capacity(1024);
+        let mut roots_of: Vec<usize> = Vec::with_capacity(1024);
+        let mut heap: BinaryHeap<u64> = BinaryHeap::with_capacity(1024);
+        let mut vis = FastGTable::with_capacity(4096);
 
         for (si_idx, &(sx, sy, sv, sdj, sjh, sgr)) in init_states.iter().enumerate() {
             let son_plat = rect_hit_solid(solid_pref, pw, rel, rw, rh, gm8_round(sx), gm8_round(sy) + 1)
                 || plat_opt.is_some_and(|pp| rect_hit_solid(pp, pw, rel, rw, rh, gm8_round(sx), gm8_round(sy) + 1));
             let k = Self::pack_key(sx, sy, sv, sdj, sjh, sgr, son_plat, init_used_ref);
-            if vis.insert(k) {
+            if vis.insert_if_better(k, 0) {
                 let idx = nodes.len();
                 nodes.push(SurrogateNode {
                     parent: u32::MAX,
@@ -2737,22 +3064,27 @@ impl FastSurrogatePlanner {
                 });
                 roots_of.push(si_idx);
                 let sc = score_fn(sx, sy, sdj, sgr, son_plat, init_used_ref, 0, 0);
-                heap.push(LocalQueueItem {
-                    priority: (sc * 100.0) as i64,
-                    node_idx: idx,
-                });
+                heap.push(pack_heap_item(sc, idx));
             }
         }
 
+        let max_depth_u = max_depth as usize;
+        let v_h = phys.max_speed.max(0.5);
+        let v_v = phys.max_vspeed.max(phys.jump1_v.abs()).max(1.0);
+        let v_diag = v_h + v_v;
         let mut exp = 0usize;
         let mut act_buf = [0u16; 18];
         while let Some(item) = heap.pop() {
             if exp >= max_exp {
                 break;
             }
-            exp += 1;
-            let ni = item.node_idx;
+            let ni = unpack_node_idx(item);
             let n = nodes[ni];
+            let nk = Self::pack_key(n.x, n.y, n.v, n.dj, n.jh, n.gr, n.on_plat, n.used_ref);
+            if n.d > vis.get(nk) {
+                continue;
+            }
+            exp += 1;
             if n.d >= max_depth {
                 continue;
             }
@@ -2813,8 +3145,17 @@ impl FastSurrogatePlanner {
                     seq.reverse();
                     return (Some((root_idx, seq, nx, ny)), exp);
                 }
+                let mut min_rem = min_frames_to_target(phys, nx, ny, rel, exact_plats, goal_id, goal_bboxes, target_pj);
+                let d1_c = lookup_d1(nx, ny);
+                if d1_c < u16::MAX {
+                    let d1_lb = ((f64::from(d1_c) - 1.5).max(0.0) / v_diag).floor() as usize;
+                    min_rem = min_rem.max(d1_lb);
+                }
+                if nd + min_rem > max_depth_u {
+                    continue;
+                }
                 let k = Self::pack_key(nx, ny, nv, ndj, njh, ngr, non_plat, n_used);
-                if !vis.insert(k) {
+                if !vis.insert_if_better(k, nd.min(250) as u8) {
                     continue;
                 }
                 let ndir = mask_horiz_dir(m);
@@ -2847,10 +3188,7 @@ impl FastSurrogatePlanner {
                     smooth_pen: new_sm_pen,
                 });
                 roots_of.push(0);
-                heap.push(LocalQueueItem {
-                    priority: (sc * 100.0) as i64,
-                    node_idx: cidx,
-                });
+                heap.push(pack_heap_item(sc, cidx));
             }
         }
         (None, exp)
@@ -2890,10 +3228,18 @@ impl FastSurrogatePlanner {
         let n_nodes = self.exact_plats.len() + 1;
         let mut dist = vec![u64::MAX; n_nodes];
         let mut prev: Vec<Option<usize>> = vec![None; n_nodes];
-        let mut pq: BinaryHeap<std::cmp::Reverse<(u64, usize)>> = BinaryHeap::new();
+        let v_max = self.phys.max_speed.max(self.phys.max_vspeed).max(self.phys.jump1_v.abs()).max(1.0);
+        let h_of = |u: usize| -> u64 {
+            if u >= self.exact_plats.len() || self.min_dist1_goal[u] == u16::MAX {
+                0
+            } else {
+                ((f64::from(self.min_dist1_goal[u]) / v_max) * 100.0) as u64
+            }
+        };
+        let mut pq: BinaryHeap<std::cmp::Reverse<(u64, u64, usize)>> = BinaryHeap::new();
         if self.root_grounded {
             dist[self.start_plat] = 0;
-            pq.push(std::cmp::Reverse((0, self.start_plat)));
+            pq.push(std::cmp::Reverse((h_of(self.start_plat), 0, self.start_plat)));
         } else {
             for &(v, w) in &self.midair_root_edges {
                 if banned_edges.contains(&(MIDAIR_ROOT_NODE, v)) {
@@ -2903,14 +3249,17 @@ impl FastSurrogatePlanner {
                 if eff_w < dist[v] {
                     dist[v] = eff_w;
                     prev[v] = Some(MIDAIR_ROOT_NODE);
-                    pq.push(std::cmp::Reverse((eff_w, v)));
+                    pq.push(std::cmp::Reverse((eff_w.saturating_add(h_of(v)), eff_w, v)));
                 }
             }
         }
 
-        while let Some(std::cmp::Reverse((du, u))) = pq.pop() {
-            if du > dist[u] || u == self.goal_id {
+        while let Some(std::cmp::Reverse((_, du, u))) = pq.pop() {
+            if du > dist[u] {
                 continue;
+            }
+            if u == self.goal_id {
+                break;
             }
             for &(v, w) in &self.adj[u] {
                 if banned_edges.contains(&(u, v)) {
@@ -2921,7 +3270,7 @@ impl FastSurrogatePlanner {
                 if nd < dist[v] {
                     dist[v] = nd;
                     prev[v] = Some(u);
-                    pq.push(std::cmp::Reverse((nd, v)));
+                    pq.push(std::cmp::Reverse((nd.saturating_add(h_of(v)), nd, v)));
                 }
             }
         }
@@ -3521,53 +3870,74 @@ impl FastSurrogatePlanner {
         }
     }
 
-    pub(super) fn make_pass1_phase(&self) -> SurrogatePhase {
+    #[inline]
+    pub(super) fn macro_h_frames(&self, pi: usize) -> f32 {
+        f32::from(self.min_dist1_goal[pi].min(30_000)) / (self.phys.max_speed.max(1.0) as f32)
+    }
+
+    pub(super) fn compute_g_plat(&self) -> Vec<u32> {
         let n_plats = self.exact_plats.len();
-        let mut frontier = BinaryHeap::new();
-        let mut frontier_seen = vec![false; n_plats];
-        let mut q = VecDeque::new();
+        let mut g_plat = vec![u32::MAX; n_plats];
+        let mut pq: BinaryHeap<std::cmp::Reverse<(u32, usize)>> = BinaryHeap::new();
         if self.root_grounded {
-            frontier_seen[self.start_plat] = true;
-            q.push_back(self.start_plat);
-            frontier.push(PlatQueueItem {
-                neg_dist: -i32::from(self.min_dist1_goal[self.start_plat].min(30_000)),
-                pi: self.start_plat,
-            });
+            if self.start_plat < n_plats {
+                g_plat[self.start_plat] = 0;
+                pq.push(std::cmp::Reverse((0, self.start_plat)));
+            }
         } else {
-            for &(v, _) in &self.midair_root_edges {
-                if v < n_plats && !self.banned_edges.contains(&(MIDAIR_ROOT_NODE, v)) && !frontier_seen[v] {
-                    frontier_seen[v] = true;
-                    q.push_back(v);
-                    frontier.push(PlatQueueItem {
-                        neg_dist: -i32::from(self.min_dist1_goal[v].min(30_000)),
-                        pi: v,
-                    });
+            for &(v, w) in &self.midair_root_edges {
+                if v < n_plats && !self.banned_edges.contains(&(MIDAIR_ROOT_NODE, v)) && (w as u32) < g_plat[v] {
+                    g_plat[v] = w as u32;
+                    pq.push(std::cmp::Reverse((w as u32, v)));
                 }
             }
         }
-        while let Some(u) = q.pop_front() {
-            for &(v, _) in &self.adj[u] {
-                if v < n_plats && !self.banned_edges.contains(&(u, v)) && !frontier_seen[v] {
-                    frontier_seen[v] = true;
-                    q.push_back(v);
-                    frontier.push(PlatQueueItem {
-                        neg_dist: -i32::from(self.min_dist1_goal[v].min(30_000)),
-                        pi: v,
-                    });
+        while let Some(std::cmp::Reverse((du, u))) = pq.pop() {
+            if du > g_plat[u] {
+                continue;
+            }
+            for &(v, w) in &self.adj[u] {
+                if v < n_plats && !self.banned_edges.contains(&(u, v)) {
+                    let nd = du.saturating_add(w as u32);
+                    if nd < g_plat[v] {
+                        g_plat[v] = nd;
+                        pq.push(std::cmp::Reverse((nd, v)));
+                    }
                 }
+            }
+        }
+        g_plat
+    }
+
+    pub(super) fn make_build_graph_phase(&self, pass: u8) -> SurrogatePhase {
+        let n_plats = self.exact_plats.len();
+        let g_plat = self.compute_g_plat();
+        let mut frontier = BinaryHeap::new();
+        let mut plat_next_f_x10 = vec![i32::MAX; n_plats];
+        for pi in 0..n_plats {
+            if g_plat[pi] < u32::MAX {
+                let f_x10 = ((g_plat[pi] as f32 + 1.55 * self.macro_h_frames(pi)) * 10.0) as i32;
+                plat_next_f_x10[pi] = f_x10;
+                frontier.push(PlatQueueItem {
+                    neg_f_x10: -f_x10,
+                    pi,
+                });
             }
         }
         SurrogatePhase::BuildGraph {
-            pass: 1,
+            pass,
             frontier,
-            frontier_seen,
-            expanded: vec![false; n_plats],
-            cur_pi: None,
-            cand_neighbors: Vec::new(),
-            cand_idx: 0,
+            g_plat,
+            plat_next_f_x10,
+            plat_cands: vec![None; n_plats],
+            plat_cand_idx: vec![0; n_plats],
             goal_tried_pass: vec![false; n_plats],
             found_any_goal_edge: false,
         }
+    }
+
+    pub(super) fn make_pass1_phase(&self) -> SurrogatePhase {
+        self.make_build_graph_phase(1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3607,22 +3977,23 @@ impl FastSurrogatePlanner {
             };
 
             if step_action == 0 {
-                // Take cur_pi or pop next frontier platform
+                // Lazy Macro-A*: pop next non-stale (platform, expected_f) from frontier
                 let (pass, popped_opt) = match &mut self.phase {
-                    SurrogatePhase::BuildGraph { pass, cur_pi, frontier, .. } => {
-                        if let Some(pi) = *cur_pi {
-                            (*pass, Some((pi, false)))
-                        } else if let Some(item) = frontier.pop() {
-                            *cur_pi = Some(item.pi);
-                            (*pass, Some((item.pi, true)))
-                        } else {
-                            (*pass, None)
+                    SurrogatePhase::BuildGraph { pass, frontier, plat_next_f_x10, .. } => {
+                        let mut found = None;
+                        while let Some(item) = frontier.pop() {
+                            let expected = plat_next_f_x10[item.pi];
+                            if expected != i32::MAX && -item.neg_f_x10 == expected {
+                                found = Some(item.pi);
+                                break;
+                            }
                         }
+                        (*pass, found)
                     },
                     _ => unreachable!(),
                 };
 
-                let Some((pi, just_popped)) = popped_opt else {
+                let Some(pi) = popped_opt else {
                     // Frontier exhausted for current pass
                     let has_chain = self
                         .shortest_chain(&self.banned_edges, attempt_number, avoid_corridor_cells, prng)
@@ -3641,59 +4012,6 @@ impl FastSurrogatePlanner {
                     self.phase = SurrogatePhase::Exhausted;
                     return SurrogateTickResult::Exhausted;
                 };
-
-                if just_popped {
-                    // Build sorted candidate neighbor list for `pi`
-                    let p = self.exact_plats[pi];
-                    let n_plats = self.exact_plats.len();
-                    let mut raw_cands = Vec::new();
-                    for pj in 0..n_plats {
-                        if pj == pi
-                            || self.banned_edges.contains(&(pi, pj))
-                            || self.adj[pi].iter().any(|&(to, _)| to == pj)
-                        {
-                            continue;
-                        }
-                        let q = self.exact_plats[pj];
-                        let has_aid = self.has_platform_between(p, q) || self.has_refresher_between(p, q);
-                        let dx_gap = (q.safe_x0 - p.safe_x1).max(p.safe_x0 - q.safe_x1).max(0);
-                        let has_climb_skip = !has_aid
-                            && p.y - q.y > 130
-                            && p.y - q.y <= 340
-                            && dx_gap <= 280
-                            && self.has_stepping_block_between(p, q);
-                        let long_drop = q.y > p.y + 120;
-                        let max_dx = if has_aid { 640 } else if has_climb_skip { 300 } else { 260 };
-                        let max_up = if has_aid { 480 } else if has_climb_skip { 340 } else { 165 };
-                        let max_opt = if has_aid || long_drop {
-                            1200.0
-                        } else if has_climb_skip {
-                            950.0
-                        } else {
-                            700.0
-                        };
-                        if dx_gap > max_dx || p.y - q.y > max_up {
-                            continue;
-                        }
-                        let mut min_opt = 9999.0f32;
-                        {
-                            let _ = self.ensure_opt_field(pj);
-                            let field = self.opt_fields[pj].as_ref().unwrap();
-                            for x in p.safe_x0..=p.safe_x1 {
-                                min_opt = min_opt.min(self.sample_opt4(field, f64::from(x), f64::from(p.sy_i)));
-                            }
-                        }
-                        if min_opt < max_opt {
-                            raw_cands.push((min_opt, pj));
-                        }
-                    }
-                    raw_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    if let SurrogatePhase::BuildGraph { cand_neighbors, cand_idx, expanded, .. } = &mut self.phase {
-                        expanded[pi] = true;
-                        *cand_neighbors = raw_cands;
-                        *cand_idx = 0;
-                    }
-                }
 
                 // 1. Check direct goal reachability from `pi` if close enough and not yet tried on this pass
                 let try_goal = match &mut self.phase {
@@ -3753,9 +4071,9 @@ impl FastSurrogatePlanner {
                     if let Some((_, seq, _, _)) = win {
                         Self::insert_edge(&mut self.adj, pi, self.goal_id, seq.len());
                         *best_frontier_heur = 0.0;
-                        if let SurrogatePhase::BuildGraph { found_any_goal_edge, cur_pi, .. } = &mut self.phase {
+                        if let SurrogatePhase::BuildGraph { found_any_goal_edge, plat_next_f_x10, .. } = &mut self.phase {
                             *found_any_goal_edge = true;
-                            *cur_pi = None;
+                            plat_next_f_x10[pi] = i32::MAX;
                         }
                         if self
                             .shortest_chain(&self.banned_edges, attempt_number, avoid_corridor_cells, prng)
@@ -3765,29 +4083,127 @@ impl FastSurrogatePlanner {
                         }
                         continue;
                     }
-                    continue;
                 }
 
-                // 2. Test next neighbor batch for `cur_pi` in parallel across CPU threads
-                let worker_count = surrogate_worker_count();
-                let batch: Vec<(f32, usize)> = match &mut self.phase {
-                    SurrogatePhase::BuildGraph { cand_neighbors, cand_idx, .. } => {
-                        if *cand_idx < cand_neighbors.len() {
-                            let end = (*cand_idx + worker_count).min(cand_neighbors.len());
-                            let slice = cand_neighbors[*cand_idx..end].to_vec();
-                            *cand_idx = end;
-                            slice
-                        } else {
-                            Vec::new()
+                // 2. Lazily build A*-sorted outgoing candidate list for `pi` using ONE opt_field(pi) BFS
+                let need_cands = match &self.phase {
+                    SurrogatePhase::BuildGraph { plat_cands, .. } => plat_cands[pi].is_none(),
+                    _ => false,
+                };
+                let g_pi = match &self.phase {
+                    SurrogatePhase::BuildGraph { g_plat, .. } => g_plat[pi],
+                    _ => 0,
+                };
+                if need_cands {
+                    let _ = self.ensure_opt_field(pi);
+                    let p = self.exact_plats[pi];
+                    let n_plats = self.exact_plats.len();
+                    let v_h = self.phys.max_speed.max(1.0) as f32;
+                    let start_can_reach_goal = self.min_dist1_goal[self.start_plat] < u16::MAX;
+                    let mut raw_cands: Vec<(f32, f32, usize)> = Vec::new();
+                    for pj in 0..n_plats {
+                        if pj == pi
+                            || self.banned_edges.contains(&(pi, pj))
+                            || self.adj[pi].iter().any(|&(to, _)| to == pj)
+                            || (start_can_reach_goal && self.min_dist1_goal[pj] == u16::MAX)
+                        {
+                            continue;
                         }
+                        let q = self.exact_plats[pj];
+                        let has_aid = self.has_platform_between(p, q) || self.has_refresher_between(p, q);
+                        let dx_gap = (q.safe_x0 - p.safe_x1).max(p.safe_x0 - q.safe_x1).max(0);
+                        let has_climb_skip = !has_aid
+                            && p.y - q.y > 130
+                            && p.y - q.y <= 340
+                            && dx_gap <= 280
+                            && self.has_stepping_block_between(p, q);
+                        let long_drop = q.y > p.y + 120;
+                        let max_dx = if has_aid { 640 } else if has_climb_skip { 300 } else { 260 };
+                        let max_up = if has_aid { 480 } else if has_climb_skip { 340 } else { 165 };
+                        let max_opt = if has_aid || long_drop {
+                            1200.0
+                        } else if has_climb_skip {
+                            950.0
+                        } else {
+                            700.0
+                        };
+                        if dx_gap > max_dx || p.y - q.y > max_up {
+                            continue;
+                        }
+                        let mut min_opt = 9999.0f32;
+                        if let Some(field) = self.opt_fields[pi].as_ref() {
+                            for x in q.safe_x0..=q.safe_x1 {
+                                min_opt = min_opt.min(self.sample_opt4(field, f64::from(x), f64::from(q.sy_i)));
+                            }
+                        }
+                        if min_opt < max_opt {
+                            let est_edge_f = min_opt / v_h;
+                            let f_edge_est = (g_pi as f32) + est_edge_f + 1.55 * self.macro_h_frames(pj);
+                            raw_cands.push((f_edge_est, min_opt, pj));
+                        }
+                    }
+                    raw_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+                    if let SurrogatePhase::BuildGraph { plat_cands, plat_cand_idx, .. } = &mut self.phase {
+                        plat_cands[pi] = Some(raw_cands);
+                        plat_cand_idx[pi] = 0;
+                    }
+                }
+
+                // 3. Pop A*-windowed parallel batch from `plat_cands[pi]`
+                let worker_count = surrogate_worker_count();
+                let v_max_f32 = self.phys.max_speed.max(self.phys.max_vspeed).max(1.0) as f32;
+                let batch: Vec<(f32, usize)> = match &mut self.phase {
+                    SurrogatePhase::BuildGraph { plat_cands, plat_cand_idx, g_plat, .. } => {
+                        let mut picked = Vec::with_capacity(worker_count);
+                        if let Some(cands) = plat_cands[pi].as_ref() {
+                            let mut idx = plat_cand_idx[pi];
+                            let mut first_f: Option<f32> = None;
+                            while idx < cands.len() && picked.len() < worker_count {
+                                let (f_est, min_opt, pj) = cands[idx];
+                                if self.adj[pi].iter().any(|&(to, _)| to == pj) {
+                                    idx += 1;
+                                    continue;
+                                }
+                                let min_edge_lb = (min_opt / v_max_f32).floor() as u32;
+                                if pass == 0 && g_plat[pj] <= g_pi.saturating_add(min_edge_lb) {
+                                    idx += 1;
+                                    continue;
+                                }
+                                if let Some(ff) = first_f {
+                                    if f_est > ff + 55.0 {
+                                        break;
+                                    }
+                                } else {
+                                    first_f = Some(f_est);
+                                }
+                                picked.push((min_opt, pj));
+                                idx += 1;
+                            }
+                            plat_cand_idx[pi] = idx;
+                        }
+                        picked
                     },
                     _ => Vec::new(),
                 };
 
-                if batch.is_empty() {
-                    if let SurrogatePhase::BuildGraph { cur_pi, .. } = &mut self.phase {
-                        *cur_pi = None;
+                // Re-enqueue `pi` if it still has remaining candidate edges
+                if let SurrogatePhase::BuildGraph { plat_cands, plat_cand_idx, plat_next_f_x10, frontier, .. } = &mut self.phase {
+                    let rem_opt = plat_cands[pi]
+                        .as_ref()
+                        .and_then(|c| c.get(plat_cand_idx[pi]).copied());
+                    if let Some((next_f, _, _)) = rem_opt {
+                        let next_f_x10 = (next_f * 10.0) as i32;
+                        plat_next_f_x10[pi] = next_f_x10;
+                        frontier.push(PlatQueueItem {
+                            neg_f_x10: -next_f_x10,
+                            pi,
+                        });
+                    } else {
+                        plat_next_f_x10[pi] = i32::MAX;
                     }
+                }
+
+                if batch.is_empty() {
                     continue;
                 }
 
@@ -3800,6 +4216,7 @@ impl FastSurrogatePlanner {
                 let starts = self.starts_for_ep(pi, if pass == 0 { 7 } else { 15 });
                 let init: Vec<(f64, f64, f64, bool, bool, bool)> =
                     starts.iter().map(|&sx| (sx, sy, 0.0, true, false, true)).collect();
+                let w_edge = if pass == 0 { 1.65 } else { 1.30 };
                 let batch_results: Vec<(usize, Option<(usize, Vec<u16>, f64, f64)>, usize)> = {
                     let map_ref = self.map_ref();
                     let jobs: Vec<_> = batch
@@ -3845,7 +4262,7 @@ impl FastSurrogatePlanner {
                         u8,
                         Option<&[f32]>,
                     )| {
-                        let (mut win, mut exp) = Self::run_gbfs_core(
+                        let (mut win, mut exp) = Self::run_weighted_astar_opt4(
                             &map_ref,
                             &init,
                             *pj,
@@ -3855,6 +4272,7 @@ impl FastSurrogatePlanner {
                             false,
                             None,
                             0,
+                            w_edge,
                         );
                         if win.is_none() && pass >= 1 {
                             let dx_gap = (q.safe_x0 - p.safe_x1).max(p.safe_x0 - q.safe_x1).max(0);
@@ -3862,7 +4280,7 @@ impl FastSurrogatePlanner {
                             let max_up2 = if *has_aid { 420 } else { 155 };
                             let max_opt2 = if *has_aid || q.y > p.y + 120 { 1100.0 } else { 650.0 };
                             if dx_gap <= max_dx2 && p.y - q.y <= max_up2 && *min_opt < max_opt2 {
-                                let (w2, e2) = Self::run_gbfs_core(
+                                let (w2, e2) = Self::run_weighted_astar_opt4(
                                     &map_ref,
                                     &init,
                                     *pj,
@@ -3872,6 +4290,7 @@ impl FastSurrogatePlanner {
                                     true,
                                     None,
                                     0,
+                                    1.35,
                                 );
                                 win = w2;
                                 exp += e2;
@@ -3895,13 +4314,22 @@ impl FastSurrogatePlanner {
 
                 let mut any_edge_added = false;
                 let mut improved_best_plat = false;
+                let mut relax_q: VecDeque<usize> = VecDeque::new();
                 for (pj, win, exp) in batch_results {
                     *rollouts_run += 1;
                     *simulated_frames += exp as u64;
                     if let Some((_, seq, _, _)) = win {
                         any_edge_added = true;
                         let q = self.exact_plats[pj];
-                        Self::insert_edge(&mut self.adj, pi, pj, seq.len());
+                        let edge_w = seq.len();
+                        Self::insert_edge(&mut self.adj, pi, pj, edge_w);
+                        let new_g = g_pi.saturating_add(edge_w as u32);
+                        if let SurrogatePhase::BuildGraph { g_plat, .. } = &mut self.phase {
+                            if new_g < g_plat[pj] {
+                                g_plat[pj] = new_g;
+                                relax_q.push_back(pj);
+                            }
+                        }
                         let d1_q = f32::from(self.min_dist1_goal[pj]);
                         if d1_q < *best_frontier_heur {
                             *best_frontier_heur = d1_q;
@@ -3922,13 +4350,62 @@ impl FastSurrogatePlanner {
                         {
                             best_landmark_dots.push(lm);
                         }
-                        if let SurrogatePhase::BuildGraph { frontier, frontier_seen, .. } = &mut self.phase {
-                            if !frontier_seen[pj] {
-                                frontier_seen[pj] = true;
-                                frontier.push(PlatQueueItem {
-                                    neg_dist: -i32::from(self.min_dist1_goal[pj].min(30_000)),
-                                    pi: pj,
-                                });
+                    }
+                }
+                if !relax_q.is_empty() {
+                    let v_h = self.phys.max_speed.max(1.0) as f32;
+                    let n_plats = self.exact_plats.len();
+                    let h_vals: Vec<f32> = (0..n_plats).map(|i| self.macro_h_frames(i)).collect();
+                    if let SurrogatePhase::BuildGraph {
+                        g_plat,
+                        plat_next_f_x10,
+                        plat_cands,
+                        plat_cand_idx,
+                        frontier,
+                        ..
+                    } = &mut self.phase
+                    {
+                        let mut updated = Vec::new();
+                        while let Some(u) = relax_q.pop_front() {
+                            updated.push(u);
+                            let du = g_plat[u];
+                            for &(v, w) in &self.adj[u] {
+                                if v < n_plats && !self.banned_edges.contains(&(u, v)) {
+                                    let nd = du.saturating_add(w as u32);
+                                    if nd < g_plat[v] {
+                                        g_plat[v] = nd;
+                                        relax_q.push_back(v);
+                                    }
+                                }
+                            }
+                        }
+                        updated.sort_unstable();
+                        updated.dedup();
+                        for u in updated {
+                            let new_gu = g_plat[u];
+                            let next_f_opt = if let Some(cands) = plat_cands[u].as_mut() {
+                                let cidx = plat_cand_idx[u];
+                                if cidx < cands.len() {
+                                    for item in &mut cands[cidx..] {
+                                        let pj = item.2;
+                                        item.0 = (new_gu as f32) + (item.1 / v_h) + 1.55 * h_vals[pj];
+                                    }
+                                    Some(cands[cidx].0)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some((new_gu as f32) + 1.55 * h_vals[u])
+                            };
+                            if let Some(nf) = next_f_opt {
+                                let nf_x10 = (nf * 10.0) as i32;
+                                if nf_x10 != plat_next_f_x10[u] {
+                                    plat_next_f_x10[u] = nf_x10;
+                                    frontier.push(PlatQueueItem {
+                                        neg_f_x10: -nf_x10,
+                                        pi: u,
+                                    });
+                                }
                             }
                         }
                     }
@@ -4071,6 +4548,8 @@ impl FastSurrogatePlanner {
                     goal_label,
                     reach_room,
                     path_hash: phash,
+                    notation_vertical: String::new(),
+                    notation_horizontal: String::new(),
                 });
                 return SurrogateTickResult::Solved;
             }
@@ -4236,7 +4715,7 @@ impl FastSurrogatePlanner {
                     } else {
                         140
                     };
-                    let (mut w, mut e) = self.fast_gbfs_init(
+                    let (mut w, mut e) = self.fast_weighted_astar_opt4(
                         &init_states,
                         v,
                         self.opt_fields[v].as_deref(),
@@ -4245,9 +4724,10 @@ impl FastSurrogatePlanner {
                         false,
                         av_opt,
                         init_used_ref,
+                        1.30,
                     );
                     if w.is_none() {
-                        let (w2, e2) = self.fast_gbfs_init(
+                        let (w2, e2) = self.fast_weighted_astar_opt4(
                             &init_states,
                             v,
                             None,
@@ -4256,6 +4736,7 @@ impl FastSurrogatePlanner {
                             true,
                             av_opt,
                             init_used_ref,
+                            1.35,
                         );
                         w = w2;
                         e += e2;

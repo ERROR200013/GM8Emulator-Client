@@ -1,5 +1,39 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum WaterKind {
+    Water1,
+    Water2,
+    Water3,
+    WaterReset,
+    CatharsisWater,
+    WaterDisappear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum VineSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum VineBehavior {
+    Normal,
+    Ice,
+    Rise,
+    Stick,
+    Flip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum EnvEffectKind {
+    Booster,
+    ElevatorUp,
+    ElevatorDown,
+    TripleAdd,
+    TripleRemove,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct GuidanceField {
     pub(super) cols: usize,
@@ -236,6 +270,11 @@ impl RoomAnalysis {
         let mut static_solids = Vec::new();
         let mut static_platforms = Vec::new();
         let mut static_refreshers = Vec::new();
+        let mut static_waters = Vec::new();
+        let mut static_vines = Vec::new();
+        let mut static_vine_behaviors = Vec::new();
+        let mut static_grav_arrows = Vec::new();
+        let mut static_env_effects = Vec::new();
         let mut moving_hazard_count = 0usize;
         let mut moving_solid_count = 0usize;
         let mut seen_non_hazard = HashMap::<i32, String>::new();
@@ -303,20 +342,88 @@ impl RoomAnalysis {
                 continue;
             }
 
-            if !inst.solid.get() && crate::game::recording::overlay::is_jump_refresher_name(&lname) {
+            let is_warp = is_warp_object_name(&lname) || is_up_activated_entry_name(&lname);
+            let mut recognized_static_env = false;
+            let parent_names: Vec<String> = if !is_moving && !inst.solid.get() && !is_warp && cat != HitboxCategory::Player {
+                game.assets
+                    .objects
+                    .get_asset(oid)
+                    .map(|o| {
+                        o.parents
+                            .borrow()
+                            .iter()
+                            .filter_map(|&pid| {
+                                game.assets
+                                    .objects
+                                    .get_asset(pid)
+                                    .map(|po| po.name.decode(game.encoding).to_ascii_lowercase())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let in_room_env = bbox_opt.is_some_and(|b| b[2] >= 0 && b[0] < room_w && b[3] >= 0 && b[1] < room_h);
+            let matches_refresher = !inst.solid.get()
+                && !is_warp
+                && ((lname == "o_bottle" && cat == HitboxCategory::Trigger && room_name.starts_with("rHell"))
+                    || crate::game::recording::overlay::is_jump_refresher_name(&lname)
+                    || parent_names
+                        .iter()
+                        .any(|p| crate::game::recording::overlay::is_jump_refresher_name(p)));
+            let matches_platform = !inst.solid.get()
+                && !is_warp
+                && (is_platform_object_name(&lname) || parent_names.iter().any(|p| is_platform_object_name(p)));
+
+            if matches_refresher {
                 if let Some(b) = bbox_opt {
                     if b[2] >= 0 && b[0] < room_w && b[3] >= 0 && b[1] < room_h && static_refreshers.len() < 64 {
                         static_refreshers.push(b);
                     }
                 }
-            } else if !inst.solid.get() && is_platform_object_name(&lname) {
+                recognized_static_env = true;
+            } else if matches_platform {
                 if is_moving {
                     moving_solid_count += 1;
                 } else if let Some(b) = bbox_opt {
                     static_platforms.push(b);
+                    recognized_static_env = true;
                 }
-            } else if cat == HitboxCategory::Solid || inst.solid.get() {
-                if is_moving {
+            } else if !is_moving && !inst.solid.get() && !is_warp && cat != HitboxCategory::Solid && in_room_env {
+                if let Some(b) = bbox_opt {
+                    let matches_water = classify_water_object_name(&lname)
+                        .or_else(|| parent_names.iter().find_map(|p| classify_water_object_name(p)));
+                    let matches_vine = classify_vine_object_name_full(&lname)
+                        .or_else(|| parent_names.iter().find_map(|p| classify_vine_object_name_full(p)));
+                    let matches_grav = classify_grav_arrow_object_name(&lname)
+                        .or_else(|| parent_names.iter().find_map(|p| classify_grav_arrow_object_name(p)));
+                    let matches_env = classify_env_effect_object_name(&lname)
+                        .or_else(|| parent_names.iter().find_map(|p| classify_env_effect_object_name(p)));
+                    if let Some(wk) = matches_water {
+                        static_waters.push((wk, b));
+                        recognized_static_env = true;
+                    } else if let Some((vs, vb)) = matches_vine {
+                        static_vines.push((vs, b));
+                        static_vine_behaviors.push(vb);
+                        recognized_static_env = true;
+                    } else if let Some(up) = matches_grav {
+                        static_grav_arrows.push((up, b));
+                        recognized_static_env = true;
+                    } else if let Some(ek) = matches_env {
+                        static_env_effects.push((ek, b));
+                        recognized_static_env = true;
+                    }
+                }
+            }
+
+            if !recognized_static_env && (cat == HitboxCategory::Solid || inst.solid.get()) {
+                // Sliding shutters on the outer walls can be modelled conservatively
+                // at their current position. Real replay verification still applies.
+                let boundary_shutter = lname == "ohubwoodendoor"
+                    && bbox_opt.is_some_and(|b| b[2] < 32 || b[0] >= room_w - 32);
+                if is_moving && !boundary_shutter {
                     moving_solid_count += 1;
                 } else if let Some(b) = bbox_opt {
                     static_solids.push(b);
@@ -327,8 +434,10 @@ impl RoomAnalysis {
                 seen_non_hazard.entry(oid).or_insert_with(|| obj_name.clone());
             }
 
-            let is_warp = is_warp_object_name(&lname);
-            let is_mech = !is_non_mechanic_object_name(&lname)
+            let is_mech = !recognized_static_env
+                && !is_warp
+                && !is_hub_non_transition_name(&lname)
+                && !is_non_mechanic_object_name(&lname)
                 && (cat == HitboxCategory::Trigger || is_mechanic_object_name(&lname));
             if let Some(b) = bbox_opt {
                 let in_room = b[2] >= 0 && b[0] < room_w && b[3] >= 0 && b[1] < room_h;
@@ -395,7 +504,8 @@ impl RoomAnalysis {
             .map(|slot| {
                 slot.as_ref().is_some_and(|obj| {
                     let name = obj.name.decode(game.encoding).to_ascii_lowercase();
-                    crate::game::recording::overlay::is_jump_refresher_name(&name)
+                    (name == "o_bottle" && room_name.starts_with("rHell"))
+                        || crate::game::recording::overlay::is_jump_refresher_name(&name)
                 })
             })
             .collect();
@@ -474,6 +584,11 @@ impl RoomAnalysis {
             static_solids,
             static_platforms,
             static_refreshers,
+            static_waters,
+            static_vines,
+            static_vine_behaviors,
+            static_grav_arrows,
+            static_env_effects,
             standable_ledges,
             grid_cols,
             grid_rows,
@@ -862,6 +977,7 @@ pub(super) struct FastStepInfo {
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) vspeed: f64,
+    pub(super) facing_right: bool,
     pub(super) bbox: Option<[i32; 4]>,
     pub(super) djump: Option<f64>,
 }
@@ -917,6 +1033,7 @@ pub(super) fn fast_step_check(
         x: p_inst.x.get().into_inner(),
         y: p_inst.y.get().into_inner(),
         vspeed: p_inst.vspeed.get().into_inner(),
+        facing_right: p_inst.image_xscale.get().into_inner() >= 0.0,
         bbox,
         djump,
     })
@@ -1029,6 +1146,7 @@ pub(super) fn check_goal_fast(
     let [pl, pt, pr, pb] = player_bbox?;
 
     match goal_mode {
+        ShortcutGoalMode::SpecificEntry { .. } => specific_entry_contact(game, analysis, goal_mode, [pl, pt, pr, pb], lang),
         ShortcutGoalMode::RoomEdge(dir) => {
             let hit = match dir {
                 EdgeDir::Right => pr >= analysis.room_w - 2,
@@ -1068,8 +1186,59 @@ pub(super) fn check_goal_fast(
     }
 }
 
+// These props have no entry action in Cultured 2's hub. Names like
+// "stage" and "door" also occur on decorations and do not prove a warp.
+fn is_hub_non_transition_name(lname: &str) -> bool {
+    matches!(lname, "ohubpainting" | "o_stagenumber" | "ohubpressup" | "ohubwoodendoor")
+}
+
+pub(super) fn is_up_activated_entry_name(lname: &str) -> bool {
+    lname.eq_ignore_ascii_case("ohubteleporter") || lname.eq_ignore_ascii_case("ohublockdoor")
+}
+
+impl DetectedObjectTarget {
+    pub(super) fn goal_mode(&self, room_id: i32) -> ShortcutGoalMode {
+        if is_up_activated_entry_name(&self.name) {
+            ShortcutGoalMode::SpecificEntry { room_id, object_index: self.object_index, bbox: self.bbox }
+        } else {
+            ShortcutGoalMode::SpecificObject(self.object_index)
+        }
+    }
+}
+
+fn bbox_overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+fn specific_entry_contact(game: &Game, analysis: &RoomAnalysis, mode: ShortcutGoalMode, player: [i32; 4], lang: Language) -> Option<String> {
+    let ShortcutGoalMode::SpecificEntry { room_id, object_index, bbox } = mode else { return None };
+    if game.room.id != room_id || !bbox_overlaps(player, bbox) {
+        return None;
+    }
+    let entry = analysis.warps_and_exits.iter().find(|w| {
+        w.object_index == object_index && w.bbox == bbox && is_up_activated_entry_name(&w.name)
+    })?;
+    Some(format!("{}: {}", tr(lang, "Entry", "Вход"), entry.name))
+}
+
+pub(super) fn goal_has_up_activated_entry(analysis: &RoomAnalysis, mode: ShortcutGoalMode, bbox: Option<[i32; 4]>) -> bool {
+    analysis.warps_and_exits.iter().any(|w| {
+        is_up_activated_entry_name(&w.name)
+            && (match mode {
+                ShortcutGoalMode::Auto => true,
+                ShortcutGoalMode::SpecificObject(oid) => oid == w.object_index,
+                ShortcutGoalMode::SpecificEntry { room_id, object_index, bbox } => {
+                    room_id == analysis.room_id && object_index == w.object_index && bbox == w.bbox
+                },
+                _ => false,
+            })
+            && bbox.map_or(true, |[l, t, r, b]| l <= w.bbox[2] && r >= w.bbox[0] && t <= w.bbox[3] && b >= w.bbox[1])
+    })
+}
+
 pub(super) fn is_warp_object_name(lname: &str) -> bool {
-    if lname.contains("spike")
+    if is_hub_non_transition_name(lname)
+        || lname.contains("spike")
         || lname.contains("killer")
         || lname.contains("blood")
         || lname.contains("death")
@@ -1088,13 +1257,12 @@ pub(super) fn is_warp_object_name(lname: &str) -> bool {
     {
         return false;
     }
-    const KEYS: [&str; 18] = [
+    const KEYS: [&str; 16] = [
         "warp",
         "portal",
         "teleport",
         "exit",
         "goal",
-        "door",
         "nextroom",
         "next_room",
         "roomchange",
@@ -1106,7 +1274,6 @@ pub(super) fn is_warp_object_name(lname: &str) -> bool {
         "clear",
         "finish",
         "flag",
-        "stage",
     ];
     KEYS.iter().any(|k| lname.contains(k))
 }
@@ -1128,10 +1295,240 @@ pub(super) fn contains_lock_not_block(lname: &str) -> bool {
     false
 }
 
+pub(super) fn classify_water_object_name(lname: &str) -> Option<WaterKind> {
+    if lname.contains("controller")
+        || lname.contains("spawner")
+        || lname.contains("killer")
+        || lname.contains("spike")
+        || lname.contains("save")
+        || lname.contains("bullet")
+        || lname.contains("particle")
+        || lname.contains("sound")
+        || lname.contains("audio")
+        || lname.contains("deco")
+    {
+        return None;
+    }
+    if !lname.contains("water") {
+        return None;
+    }
+    if lname.contains("disappear") || lname.contains("wateronce") || lname.contains("oneuse") {
+        Some(WaterKind::WaterDisappear)
+    } else if lname.contains("catharsis")
+        || lname.contains("cathwater")
+        || lname.contains("cath_water")
+        || lname.contains("watercath")
+        || lname.contains("water_cath")
+    {
+        Some(WaterKind::CatharsisWater)
+    } else if lname.contains("water3")
+        || lname.contains("water_3")
+        || lname.contains("waterinf")
+        || lname.contains("water_inf")
+    {
+        Some(WaterKind::Water3)
+    } else if lname.contains("water2")
+        || lname.contains("water_2")
+        || lname.contains("norefresh")
+        || lname.contains("no_refresh")
+    {
+        Some(WaterKind::Water2)
+    } else {
+        Some(WaterKind::Water1)
+    }
+}
+
+pub(super) fn classify_vine_object_name_full(lname: &str) -> Option<(VineSide, VineBehavior)> {
+    if lname.contains("controller")
+        || lname.contains("spawner")
+        || lname.contains("killer")
+        || lname.contains("spike")
+        || lname.contains("save")
+        || lname.contains("bullet")
+        || lname.contains("particle")
+        || lname.contains("sound")
+        || lname.contains("audio")
+        || lname.contains("deco")
+    {
+        return None;
+    }
+    let after = if let Some(pos) = lname.find("walljump") {
+        &lname[pos + "walljump".len()..]
+    } else if let Some(pos) = lname.find("wall_jump") {
+        &lname[pos + "wall_jump".len()..]
+    } else if let Some(pos) = lname.find("vine") {
+        &lname[pos + "vine".len()..]
+    } else {
+        return None;
+    };
+
+    let behavior = if lname.contains("rise") || lname.contains("upvine") || lname.contains("vineup") {
+        VineBehavior::Rise
+    } else if lname.contains("stick") || lname.contains("stop") || lname.contains("glue") {
+        VineBehavior::Stick
+    } else if lname.contains("ice") || lname.contains("slip") {
+        VineBehavior::Ice
+    } else if lname.contains("flip") || lname.contains("grav") {
+        VineBehavior::Flip
+    } else {
+        VineBehavior::Normal
+    };
+
+    let side = if lname.contains("left") && !lname.contains("right") {
+        Some(VineSide::Left)
+    } else if lname.contains("right") && !lname.contains("left") {
+        Some(VineSide::Right)
+    } else {
+        let mut cleaned = after.to_owned();
+        for pat in [
+            "rise", "stick", "stop", "glue", "slip", "flip", "grav", "ice", "mini", "block", "wall", "jump",
+        ] {
+            cleaned = cleaned.replace(pat, "_");
+        }
+        let mut token_left = false;
+        let mut token_right = false;
+        for tok in cleaned.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let t = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+            if t == "l" || t == "left" {
+                token_left = true;
+            } else if t == "r" || t == "right" {
+                token_right = true;
+            }
+        }
+        if token_left && !token_right {
+            Some(VineSide::Left)
+        } else if token_right && !token_left {
+            Some(VineSide::Right)
+        } else {
+            let trimmed = cleaned.trim_matches(|c: char| c == '_' || c == '-' || c.is_ascii_digit());
+            if trimmed.ends_with('l') && !trimmed.ends_with('r') {
+                Some(VineSide::Left)
+            } else if trimmed.ends_with('r') && !trimmed.ends_with('l') {
+                Some(VineSide::Right)
+            } else {
+                None
+            }
+        }
+    }?;
+
+    Some((side, behavior))
+}
+
+#[allow(dead_code)]
+pub(super) fn classify_vine_object_name(lname: &str) -> Option<VineSide> {
+    classify_vine_object_name_full(lname).map(|(side, _)| side)
+}
+
+pub(super) fn classify_grav_arrow_object_name(lname: &str) -> Option<bool> {
+    if lname.contains("controller")
+        || lname.contains("spawner")
+        || lname.contains("killer")
+        || lname.contains("spike")
+        || lname.contains("save")
+        || lname.contains("bullet")
+        || lname.contains("particle")
+        || lname.contains("sound")
+        || lname.contains("audio")
+        || lname.contains("deco")
+        || lname.contains("vine")
+        || lname.contains("water")
+    {
+        return None;
+    }
+    let is_grav = lname.contains("gravity")
+        || lname.contains("gravarrow")
+        || lname.contains("grav_arrow")
+        || lname.contains("gravblock")
+        || lname.contains("grav_block")
+        || lname.contains("gravup")
+        || lname.contains("gravdown")
+        || lname.contains("grav_up")
+        || lname.contains("grav_down")
+        || lname.contains("gravflip")
+        || lname.contains("grav_flip")
+        || lname.contains("flipup")
+        || lname.contains("flipdown")
+        || lname.contains("flip_up")
+        || lname.contains("flip_down");
+    if !is_grav {
+        return None;
+    }
+    if (lname.contains("up") || lname.contains("inv") || lname.contains("ceil")) && !lname.contains("down") {
+        Some(true)
+    } else if lname.contains("down") || lname.contains("normal") || lname.contains("dn") || lname.contains("floor") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn classify_env_effect_object_name(lname: &str) -> Option<EnvEffectKind> {
+    if lname.contains("controller")
+        || lname.contains("spawner")
+        || lname.contains("killer")
+        || lname.contains("spike")
+        || lname.contains("save")
+        || lname.contains("bullet")
+        || lname.contains("particle")
+        || lname.contains("sound")
+        || lname.contains("audio")
+        || lname.contains("deco")
+        || lname.contains("vine")
+        || lname.contains("water")
+    {
+        return None;
+    }
+    if lname.contains("booster")
+        || lname.contains("jumppad")
+        || lname.contains("jump_pad")
+        || lname.contains("bouncepad")
+        || lname.contains("bounce_pad")
+        || lname.contains("spring")
+    {
+        Some(EnvEffectKind::Booster)
+    } else if (lname.contains("elevator") || lname.contains("elev_") || lname.contains("updraft"))
+        && (lname.contains("up") || lname.contains("rise"))
+    {
+        Some(EnvEffectKind::ElevatorUp)
+    } else if (lname.contains("elevator") || lname.contains("elev_"))
+        && (lname.contains("down") || lname.contains("dn"))
+    {
+        Some(EnvEffectKind::ElevatorDown)
+    } else if (lname.contains("triple") && (lname.contains("rem") || lname.contains("del") || lname.contains("no")))
+        || lname.contains("removejump")
+        || lname.contains("remove_jump")
+        || lname.contains("nodjump")
+        || lname.contains("no_djump")
+    {
+        Some(EnvEffectKind::TripleRemove)
+    } else if (lname.contains("triple") && (lname.contains("add") || lname.contains("jump") || !lname.contains("rem")))
+        || lname.contains("addjump")
+        || lname.contains("add_jump")
+    {
+        Some(EnvEffectKind::TripleAdd)
+    } else {
+        None
+    }
+}
+
 pub(super) fn is_platform_object_name(lname: &str) -> bool {
     !lname.contains("spawner")
         && !lname.contains("controller")
-        && (lname.contains("platform") || lname.contains("plat_") || lname.ends_with("plat") || lname.contains("oneway"))
+        && !lname.contains("killer")
+        && !lname.contains("spike")
+        && !lname.contains("save")
+        && (lname.contains("platform")
+            || lname.contains("plat_")
+            || lname.ends_with("plat")
+            || lname.contains("o_plat")
+            || lname.contains("plat1")
+            || lname.contains("plat2")
+            || lname.contains("oneway")
+            || lname.contains("one_way")
+            || lname.contains("jumpthrough")
+            || lname.contains("jump_through")
+            || lname.contains("semisolid")
+            || lname.contains("semi_solid"))
 }
 
 pub(super) fn is_non_mechanic_object_name(lname: &str) -> bool {
@@ -1144,6 +1541,8 @@ pub(super) fn is_non_mechanic_object_name(lname: &str) -> bool {
         || lname.contains("loading")
         || lname.contains("transition")
         || lname.contains("camera")
+        || lname.contains("messagetrigger")
+        || lname.contains("message_trigger")
         || lname.contains("music")
         || lname.contains("bgm")
         || lname.contains("sound")
@@ -1447,6 +1846,12 @@ pub(super) fn build_guidance_field(analysis: &RoomAnalysis, goal_mode: ShortcutG
             push_bbox_seeds(bb, &mut goal_seeds, &mut cell_cost);
             fallback_targets.push((cx as f32, cy as f32));
         },
+        ShortcutGoalMode::SpecificEntry { room_id, bbox, .. } => {
+            if room_id == analysis.room_id {
+                push_bbox_seeds(bbox, &mut goal_seeds, &mut cell_cost);
+                fallback_targets.push(((bbox[0] + bbox[2]) as f32 * 0.5, (bbox[1] + bbox[3]) as f32 * 0.5));
+            }
+        },
         ShortcutGoalMode::SpecificObject(oid) => {
             for w in &analysis.warps_and_exits {
                 if w.object_index == oid {
@@ -1608,6 +2013,28 @@ pub(super) fn compute_climb_envelope(
         if best_budget[sidx] < climb_budget {
             best_budget[sidx] = climb_budget;
             queue.push_back(sidx);
+        }
+    }
+
+    // A pickup grants one airborne jump, not the full ground + air pair.
+    // Seed only navigable player origins that can actually touch the pickup.
+    // Timers and reuse are still resolved by the real simulation.
+    let [pl, pt, pr, pb] = analysis.player_bbox_rel;
+    for &[l, t, r, b] in &analysis.static_refreshers {
+        let x0 = l.saturating_sub(pr).div_euclid(GRID_CELL_PX).max(0);
+        let x1 = r.saturating_sub(pl).div_euclid(GRID_CELL_PX).min(cols as i32 - 1);
+        let y0 = t.saturating_sub(pb).div_euclid(GRID_CELL_PX).max(0);
+        let y1 = b.saturating_sub(pt).div_euclid(GRID_CELL_PX).min(rows as i32 - 1);
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let idx = cy as usize * cols + cx as usize;
+                if cell_cost[idx] > 0.0 && (use_cspace || (!is_solid[idx] && cell_cost[idx] < 400.0))
+                    && best_budget[idx] < climb_budget / 2
+                {
+                    best_budget[idx] = climb_budget / 2;
+                    queue.push_back(idx);
+                }
+            }
         }
     }
 
@@ -1887,6 +2314,9 @@ pub(super) fn check_goal_in_same_room(
     let [pl, pt, pr, pb] = player_bbox?;
 
     match goal_mode {
+        ShortcutGoalMode::SpecificEntry { .. } => {
+            return specific_entry_contact(game, analysis, goal_mode, [pl, pt, pr, pb], lang);
+        },
         ShortcutGoalMode::RoomEdge(dir) => {
             let hit = match dir {
                 EdgeDir::Right => pr >= analysis.room_w - 2,

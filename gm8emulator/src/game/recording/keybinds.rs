@@ -47,6 +47,14 @@ pub enum Binding {
     WindowTrickHold,
     WindowTrickReleaseAll,
     WindowTrickCancel,
+    CameraLeft,
+    CameraRight,
+    CameraUp,
+    CameraDown,
+    CameraZoomIn,
+    CameraZoomOut,
+    CameraFit,
+    CameraReset,
 }
 
 pub const WINDOW_TRICK_BINDINGS: &[Binding] = &[
@@ -96,6 +104,14 @@ impl Binding {
             Self::WindowTrickHold => tr(lang, "Window Trick: Hold (Window Drag)", "Window Trick: Зажать (удержание окна)"),
             Self::WindowTrickReleaseAll => tr(lang, "Window Trick: Release All Keys", "Window Trick: Отпустить все клавиши"),
             Self::WindowTrickCancel => tr(lang, "Window Trick: Cancel Armed Jump", "Window Trick: Отменить скачок"),
+            Self::CameraLeft => tr(lang, "Camera · Pan left", "Камера · Сдвиг влево"),
+            Self::CameraRight => tr(lang, "Camera · Pan right", "Камера · Сдвиг вправо"),
+            Self::CameraUp => tr(lang, "Camera · Pan up", "Камера · Сдвиг вверх"),
+            Self::CameraDown => tr(lang, "Camera · Pan down", "Камера · Сдвиг вниз"),
+            Self::CameraZoomIn => tr(lang, "Camera · Zoom in", "Камера · Приблизить"),
+            Self::CameraZoomOut => tr(lang, "Camera · Zoom out", "Камера · Отдалить"),
+            Self::CameraFit => tr(lang, "Camera · Fit room", "Камера · Показать комнату целиком"),
+            Self::CameraReset => tr(lang, "Camera · Follow game", "Камера · Вернуться к игре"),
         }
     }
 
@@ -134,6 +150,14 @@ impl Binding {
             Self::WindowTrickHold => Some(KeyCombination::from(&vec![imgui::Key::F6])),
             Self::WindowTrickReleaseAll => Some(KeyCombination::from(&vec![imgui::Key::ModAlt, imgui::Key::R])),
             Self::WindowTrickCancel => Some(KeyCombination::from(&vec![imgui::Key::ModAlt, imgui::Key::Backspace])),
+            Self::CameraLeft => Some(KeyCombination::from(&vec![imgui::Key::Keypad4])),
+            Self::CameraRight => Some(KeyCombination::from(&vec![imgui::Key::Keypad6])),
+            Self::CameraUp => Some(KeyCombination::from(&vec![imgui::Key::Keypad8])),
+            Self::CameraDown => Some(KeyCombination::from(&vec![imgui::Key::Keypad2])),
+            Self::CameraZoomIn => Some(KeyCombination::from(&vec![imgui::Key::PageUp])),
+            Self::CameraZoomOut => Some(KeyCombination::from(&vec![imgui::Key::PageDown])),
+            Self::CameraFit => Some(KeyCombination::from(&vec![imgui::Key::Home])),
+            Self::CameraReset => Some(KeyCombination::from(&vec![imgui::Key::End])),
         }
     }
 }
@@ -221,6 +245,14 @@ impl Keybindings {
         insert!(Binding::WindowTrickHold);
         insert!(Binding::WindowTrickReleaseAll);
         insert!(Binding::WindowTrickCancel);
+        insert!(Binding::CameraLeft);
+        insert!(Binding::CameraRight);
+        insert!(Binding::CameraUp);
+        insert!(Binding::CameraDown);
+        insert!(Binding::CameraZoomIn);
+        insert!(Binding::CameraZoomOut);
+        insert!(Binding::CameraFit);
+        insert!(Binding::CameraReset);
     }
 
     pub fn keybind_pressed(&self, bind: Binding, frame: &imgui::Ui) -> bool {
@@ -276,6 +308,14 @@ impl Keybindings {
             Binding::WindowTrickHold,
             Binding::WindowTrickReleaseAll,
             Binding::WindowTrickCancel,
+            Binding::CameraLeft,
+            Binding::CameraRight,
+            Binding::CameraUp,
+            Binding::CameraDown,
+            Binding::CameraZoomIn,
+            Binding::CameraZoomOut,
+            Binding::CameraFit,
+            Binding::CameraReset,
         ];
         RESERVED.iter().any(|bind| {
             if let Some(Some(kc)) = self.bindings.get(bind) {
@@ -783,6 +823,8 @@ mod tests {
         assert_eq!(loaded.binding_display(Binding::WindowTrickHold), "F6");
         assert_eq!(loaded.binding_display(Binding::WindowTrickReleaseAll), "Alt+R");
         assert_eq!(loaded.binding_display(Binding::WindowTrickCancel), "Alt+Backspace");
+        assert_eq!(loaded.binding_display(Binding::CameraFit), "Home");
+        assert_eq!(loaded.binding_display(Binding::CameraReset), "End");
 
         let mut custom = loaded;
         custom.update_binding(Binding::WindowTrickHold, None);
