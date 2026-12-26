@@ -16,17 +16,17 @@ use crate::{
     math::Real,
     render::{DynamicTextureSnapshot, RendererState, SavedTexture, Scaling},
     types::{Colour, ID},
-    util::Shared,
+    util::{packed_file, Shared},
 };
-use byteorder::{ReadBytesExt, WriteBytesExt, LE};
+use byteorder::{WriteBytesExt, LE};
 use indexmap::IndexMap;
 use lzzzz::lz4;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -435,6 +435,35 @@ impl SaveState {
         &self.replay
     }
 
+    /// Legacy files already contain these identifiers. Never use program_directory as
+    /// identity: users may legitimately move the game. Built-in script, object, and room
+    /// IDs/names are immutable in GM8 and distinguish fangames built from the same template
+    /// game ID; trailing runtime-added `__newobject{id}` / `__newroom{id}` slots are ignored.
+    pub fn validate_game(&self, game: &Game) -> Result<(), String> {
+        let scripts_ok = asset_names_match(&self.assets.scripts, &game.assets.scripts, |s| &s.name);
+        let objects_ok = asset_names_match(
+            builtin_asset_slice(&self.assets.objects, |o| &o.name, b"__newobject"),
+            builtin_asset_slice(&game.assets.objects, |o| &o.name, b"__newobject"),
+            |o| &o.name,
+        );
+        let rooms_ok = asset_names_match(
+            builtin_asset_slice(&self.assets.rooms, |r| &r.name, b"__newroom"),
+            builtin_asset_slice(&game.assets.rooms, |r| &r.name, b"__newroom"),
+            |r| &r.name,
+        );
+        if self.game_id != game.game_id || !scripts_ok || !objects_ok || !rooms_ok {
+            return Err(format!("Savestate belongs to a different game or game version (saved in {}). Select the original game executable or use a separate TAS project. No state was loaded.",
+                self.program_directory.decode(game.encoding)));
+        }
+        Ok(())
+    }
+
+    pub fn from_file_for_game(path: &PathBuf, buffer: &mut Buffer, game: &Game) -> Result<Self, ReadError> {
+        let state = Self::from_file(path, buffer)?;
+        state.validate_game(game).map_err(|s| ReadError::IOErr(io::Error::new(io::ErrorKind::InvalidData,s)))?;
+        Ok(state)
+    }
+
     pub fn room_id(&self) -> i32 {
         self.room.id
     }
@@ -445,44 +474,19 @@ impl SaveState {
 
     /// Loads a SaveState from a file. The format will always match the one used by `save_to_file()`.
     pub fn from_file(path: &PathBuf, buffer: &mut Buffer) -> Result<Self, ReadError> {
-        match File::open(path).map(|f| (f.metadata().map(|m| m.len() as usize + 1).unwrap_or(0), f)) {
-            Ok((init_size, mut file)) => {
-                buffer.lz4_buf.clear();
-                buffer.lz4_buf.reserve(init_size);
-                match file.read_to_end(&mut buffer.lz4_buf) {
-                    Ok(_) => {
-                        match (buffer.lz4_buf.as_slice().read_u64::<LE>().map(|x| x as usize), buffer.lz4_buf.get(8..))
-                        {
-                            (Ok(len), Some(block)) => {
-                                buffer.bin_buf.clear();
-                                buffer.bin_buf.reserve(len);
-                                unsafe { buffer.bin_buf.set_len(len) };
-                                match lz4::decompress(block, buffer.bin_buf.as_mut_slice()) {
-                                    Ok(len) => {
-                                        unsafe { buffer.bin_buf.set_len(len) };
-                                        let mut cursor = io::Cursor::new(buffer.bin_buf.as_slice());
-                                        let mut state: SaveState = bincode::deserialize_from(&mut cursor)
-                                            .map_err(ReadError::DeserializeErr)?;
-                                        let tail = &buffer.bin_buf[cursor.position() as usize..];
-                                        if let Some(ext_bytes) = tail.strip_prefix(SAVESTATE_EXT_MAGIC) {
-                                            let ext: SaveStateExt = bincode::deserialize(ext_bytes)
-                                                .map_err(ReadError::DeserializeErr)?;
-                                            state.ext = Some(ext);
-                                        }
-                                        Ok(state)
-                                    },
-                                    Err(err) => Err(ReadError::DecompressErr(err)),
-                                }
-                            },
-                            (Ok(_), None) => Err(ReadError::IOErr(io::Error::from(io::ErrorKind::UnexpectedEof))),
-                            (Err(err), _) => Err(ReadError::IOErr(err)),
-                        }
-                    },
-                    Err(err) => Err(ReadError::IOErr(err)),
-                }
-            },
-            Err(err) => Err(ReadError::IOErr(err)),
+        let file = File::open(path).map_err(ReadError::IOErr)?;
+        packed_file::read_block(file, &mut buffer.lz4_buf, &mut buffer.bin_buf, packed_file::SAVESTATE_LIMIT)
+            .map_err(|e| match e {
+                packed_file::ReadError::Io(e) => ReadError::IOErr(e),
+                packed_file::ReadError::Lz4(e) => ReadError::DecompressErr(e),
+            })?;
+        let mut cursor = io::Cursor::new(buffer.bin_buf.as_slice());
+        let mut state: SaveState = bincode::deserialize_from(&mut cursor).map_err(ReadError::DeserializeErr)?;
+        let tail = &buffer.bin_buf[cursor.position() as usize..];
+        if let Some(ext_bytes) = tail.strip_prefix(SAVESTATE_EXT_MAGIC) {
+            state.ext = Some(bincode::deserialize(ext_bytes).map_err(ReadError::DeserializeErr)?);
         }
+        Ok(state)
     }
 
     /// Saves a SaveState to a file. The SaveState object is formatted with Serde/bincode and compressed with lz4.
@@ -495,33 +499,51 @@ impl SaveState {
             buffer.bin_buf.extend_from_slice(SAVESTATE_EXT_MAGIC);
             bincode::serialize_into(&mut buffer.bin_buf, ext).map_err(WriteError::SerializeErr)?;
         }
+        packed_file::check_size(buffer.bin_buf.len() as u64, packed_file::SAVESTATE_LIMIT)
+            .map_err(WriteError::IOErr)?;
         lz4::compress_to_vec(buffer.bin_buf.as_slice(), buffer.lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT)
             .map_err(WriteError::CompressErr)?;
 
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-
-        let write_res = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .and_then(|mut f| {
-                f.write_u64::<LE>(buffer.bin_buf.len() as u64)?;
-                f.write_all(buffer.lz4_buf.as_slice())?;
-                f.flush()
-            });
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(WriteError::IOErr(e));
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(WriteError::IOErr(e));
-        }
-        Ok(())
+        super::recording::project_config_store::replace_with(path, |f| {
+            f.write_u64::<LE>(buffer.bin_buf.len() as u64)?;
+            f.write_all(buffer.lz4_buf.as_slice())?;
+            f.flush()
+        }).map_err(WriteError::IOErr)
     }
+}
+
+fn builtin_asset_slice<'a, T: Clone>(
+    list: &'a [Option<Shared<T>>],
+    name: fn(&T) -> &gml::String,
+    dynamic_prefix: &[u8],
+) -> &'a [Option<Shared<T>>] {
+    let mut end = list.len();
+    while end > 0 {
+        let idx = end - 1;
+        let is_dynamic = list[idx].as_deref().is_some_and(|item| {
+            let bytes: &[u8] = name(item).as_ref();
+            bytes
+                .strip_prefix(dynamic_prefix)
+                .is_some_and(|suffix| suffix == idx.to_string().as_bytes())
+        });
+        if is_dynamic {
+            end = idx;
+        } else {
+            break;
+        }
+    }
+    &list[..end]
+}
+
+fn asset_names_match<T: Clone>(
+    a: &[Option<Shared<T>>],
+    b: &[Option<Shared<T>>],
+    name: fn(&T) -> &gml::String,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.as_deref().map(name) == y.as_deref().map(name))
 }
 
 pub struct Buffer {
@@ -771,14 +793,11 @@ impl SimSnapshot {
                 let _ = game.binary_files.remove(i as i32);
             }
         }
-        let sim_surfaces = self.surfaces.occupied_ids();
-        game.surfaces.retain_ids_with(&sim_surfaces, |id, surf| {
-            if game.surface_target == Some(id) {
-                game.renderer.reset_target();
-                game.surface_target = None;
-            }
-            game.renderer.delete_sprite(surf.atlas_ref);
-        });
+        // Restoring the renderer above already retired the abandoned branch's
+        // dynamic textures. The old surface handles can refer to an AtlasRef
+        // now owned by a different resource in the checkpoint. Do not delete
+        // or reset a target through those stale handles; the saved surface
+        // table and target replace them below.
 
         game.externals.restore_state_if_changed(&self.externals);
         game.surface_fix = self.surface_fix;
@@ -1419,6 +1438,117 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "requires an external checkpoint and a compatible or incompatible local game, with OpenGL"]
+    fn disk_checkpoint_game_binding() {
+        use super::{Buffer, SaveState};
+        use crate::game::{Game, PlayType};
+        let exe = PathBuf::from(std::env::var_os("OPENGMK_TEST_GAME_EXE").unwrap());
+        let checkpoint = PathBuf::from(std::env::var_os("OPENGMK_TEST_CHECKPOINT").unwrap());
+        let expected = std::env::var("OPENGMK_TEST_COMPATIBLE").unwrap() == "1";
+        let root = std::env::temp_dir().join(format!("opengmk-game-binding-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let copy = root.join("relocated-fixture.exe");
+        std::fs::copy(exe, &copy).unwrap();
+        let mut bytes = std::fs::read(&copy).unwrap();
+        let assets = gm8exe::reader::from_exe(&mut bytes, None::<fn(&str)>, false, true).unwrap();
+        let g = Game::launch(assets, copy, vec![], Some(root), encoding_rs::SHIFT_JIS,
+                             false, 0, None, PlayType::Record).unwrap();
+        let id = g.game_id;
+        let result = SaveState::from_file_for_game(&checkpoint, &mut Buffer::new(), &g);
+        assert_eq!(result.is_ok(), expected);
+        if !expected { assert!(format!("{:?}", result.err().unwrap()).contains("different game")); }
+        assert_eq!(g.game_id,id);
+    }
+
+    #[test]
+    #[ignore = "requires a local GM8 fixture (OPENGMK_TEST_GAME_EXE) and OpenGL"]
+    fn restore_keeps_checkpoint_atlas_slot_when_branch_used_it_as_surface() {
+        use super::{Buffer, SaveState, SimSnapshot};
+        use crate::game::{Game, PlayType, replay::Replay};
+        use crate::gml::Value;
+        let game_exe = std::path::PathBuf::from(std::env::var_os("OPENGMK_TEST_GAME_EXE").expect("OPENGMK_TEST_GAME_EXE"));
+        let original_cwd = std::env::current_dir().unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("opengmk-texture-restore-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root_dir).unwrap();
+        // Game::launch changes cwd; keep the game and its writes isolated.
+        let game_copy = root_dir.join("fixture.exe");
+        std::fs::copy(game_exe, &game_copy).unwrap();
+        let mut bytes = std::fs::read(&game_copy).unwrap();
+        let assets = gm8exe::reader::from_exe(&mut bytes, None::<fn(&str)>, false, true).unwrap();
+        let mut game = Game::launch(assets, game_copy, vec![], Some(root_dir.clone()), encoding_rs::SHIFT_JIS,
+            false, 0, None, PlayType::Record).unwrap();
+        // Reserve the recorder's font and grid slots, as the real editor does.
+        for _ in 0..2 {
+            game.renderer.upload_sprite(vec![255; 4].into_boxed_slice(), 1, 1, 0, 0).unwrap();
+        }
+        let base_state = game.renderer.state();
+        let root = SimSnapshot::capture(&mut game, base_state);
+        let red = [255, 0, 0, 255].repeat(16).into_boxed_slice();
+        let saved_ref = game.renderer.upload_sprite(red.clone(), 4, 4, 0, 0).unwrap();
+        assert_eq!(game.renderer.dump_sprite(saved_ref), red);
+        let saved_state = game.renderer.state();
+        let saved = SimSnapshot::capture(&mut game, saved_state.clone());
+        let disk = SaveState::from(&game, Replay::new(0, 424242), saved_state, true);
+        let path = root_dir.join("fixture.bin");
+        disk.save_to_file(&path, &mut Buffer::new()).unwrap();
+
+        // The alternate branch has a surface, not a sprite, at the same AtlasRef.
+        // In particular, it is still the active target when we rewind.
+        let alternate = |game: &mut Game| {
+            root.restore(game);
+            let id = game.surface_create(&[Value::from(4i32), Value::from(4i32)]).unwrap().as_real().unwrap().to_i32();
+            assert_eq!(game.surfaces.get(id).unwrap().atlas_ref.0, saved_ref.0);
+            game.surface_set_target(&[Value::from(id)]).unwrap();
+            game.renderer.clear_view(crate::types::Colour::new(0.0, 0.0, 1.0), 1.0);
+            game.renderer.flush_queue();
+            assert_ne!(game.renderer.dump_sprite(saved_ref), red);
+            id
+        };
+
+        let transient_id = alternate(&mut game);
+        let (_, renderer_state) = SaveState::from_file(&path, &mut Buffer::new()).unwrap().load_into(&mut game);
+        game.renderer.set_state(&renderer_state);
+        assert_eq!(game.renderer.dump_sprite(saved_ref), red, "disk load must recover the saved sprite");
+        assert!(game.surfaces.get(transient_id).is_none());
+        assert!(game.surface_target.is_none());
+
+        let transient_id = alternate(&mut game);
+        saved.restore(&mut game);
+        assert!(game.surface_target.is_none());
+        assert!(game.surfaces.get(transient_id).is_none());
+        assert_eq!(game.renderer.dump_sprite(saved_ref), red, "rewind must not delete the saved atlas slot while discarding its old surface");
+
+        // When the saved checkpoint has its own active target, the discarded live
+        // branch's old target must not redirect draws back to the main framebuffer.
+        root.restore(&mut game);
+        let make_surface = |game: &mut Game| {
+            game.surface_create(&[Value::from(4i32), Value::from(4i32)]).unwrap().as_real().unwrap().to_i32()
+        };
+        let saved_target = make_surface(&mut game);
+        let saved_target_ref = game.surfaces.get(saved_target).unwrap().atlas_ref;
+        game.surface_set_target(&[Value::from(saved_target)]).unwrap();
+        game.renderer.clear_view(crate::types::Colour::new(0.0, 0.0, 1.0), 1.0);
+        let state = game.renderer.state();
+        let target_checkpoint = SimSnapshot::capture(&mut game, state);
+        let other_target = make_surface(&mut game);
+        game.surface_set_target(&[Value::from(other_target)]).unwrap();
+        target_checkpoint.restore(&mut game);
+        assert_eq!(game.surface_target, Some(saved_target));
+        assert!(game.surfaces.get(other_target).is_none());
+        game.renderer.clear_view(crate::types::Colour::new(0.0, 1.0, 0.0), 1.0);
+        assert_eq!(game.renderer.dump_sprite(saved_target_ref).as_ref(), [0, 255, 0, 255].repeat(16).as_slice());
+
+        drop(game);
+        std::env::set_current_dir(original_cwd).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root_dir.join("fixture.exe")).unwrap();
+        // Some games have extra included files, left in the dedicated temp folder.
+        let _ = std::fs::remove_dir(&root_dir);
+
+    }
+
+    #[test]
     fn savestate_ext_bincode_roundtrip_and_legacy_tail_parse() {
         let mut mpgrids = crate::handleman::HandleList::new();
         let gid = mpgrids.add(crate::game::pathfinding::MpGrid::new(0, 0, 4, 4, 32, 32)).unwrap();
@@ -1603,5 +1733,56 @@ mod tests {
         assert_eq!(out.window_caption, "LZ4 Test");
         assert!(out.mpgrids.get(gid as ID).is_some());
         assert!(out.grids.get(grid_id as ID).is_some());
+    }
+
+    #[test]
+    fn validate_asset_identity_distinguishes_template_fangames_and_ignores_dynamic_tail() {
+        use super::{asset_names_match, builtin_asset_slice};
+        use crate::{gml, util::Shared};
+
+        let make = |names: &[Option<&str>]| -> Vec<Option<Shared<gml::String>>> {
+            names.iter().map(|n| n.map(|s| Shared::new(gml::String::from(s)))).collect()
+        };
+
+        // 1. Trailing dynamic __newroom{idx} / __newobject{idx} slots are stripped.
+        let base_rooms = make(&[Some("rInit"), Some("rStage1")]);
+        let with_dyn_rooms = make(&[Some("rInit"), Some("rStage1"), Some("__newroom2"), Some("__newroom3")]);
+        assert!(asset_names_match(
+            builtin_asset_slice(&base_rooms, |s| s, b"__newroom"),
+            builtin_asset_slice(&with_dyn_rooms, |s| s, b"__newroom"),
+            |s| s,
+        ));
+        let base_objs = make(&[Some("objPlayer"), None, Some("objBlock")]);
+        let with_dyn_objs = make(&[Some("objPlayer"), None, Some("objBlock"), Some("__newobject3")]);
+        assert!(asset_names_match(
+            builtin_asset_slice(&base_objs, |s| s, b"__newobject"),
+            builtin_asset_slice(&with_dyn_objs, |s| s, b"__newobject"),
+            |s| s,
+        ));
+
+        // 2. Different built-in room/object names or counts are rejected even if scripts match.
+        let scripts = make(&[Some("scrInit"), Some("scrPlayerJump")]);
+        assert!(asset_names_match(&scripts, &scripts, |s| s));
+        let other_rooms = make(&[Some("rInit"), Some("rOtherGame")]);
+        assert!(!asset_names_match(
+            builtin_asset_slice(&base_rooms, |s| s, b"__newroom"),
+            builtin_asset_slice(&other_rooms, |s| s, b"__newroom"),
+            |s| s,
+        ));
+        let fewer_objs = make(&[Some("objPlayer"), None]);
+        assert!(!asset_names_match(
+            builtin_asset_slice(&base_objs, |s| s, b"__newobject"),
+            builtin_asset_slice(&fewer_objs, |s| s, b"__newobject"),
+            |s| s,
+        ));
+
+        // 3. A built-in asset whose name starts with __newroom but does not match its index is kept.
+        let custom_named = make(&[Some("rInit"), Some("rStage1"), Some("__newroom99")]);
+        assert_eq!(builtin_asset_slice(&custom_named, |s| s, b"__newroom").len(), 3);
+        assert!(!asset_names_match(
+            builtin_asset_slice(&base_rooms, |s| s, b"__newroom"),
+            builtin_asset_slice(&custom_named, |s| s, b"__newroom"),
+            |s| s,
+        ));
     }
 }

@@ -3,7 +3,7 @@ use serde::{
     ser::{self, SerializeSeq},
     Deserialize, Serialize,
 };
-use std::{any::type_name, fmt, marker::PhantomData, mem, ops, ptr};
+use std::{any::type_name, fmt, marker::PhantomData, ops};
 
 /// Represents an object, instance, tile or special values.
 ///
@@ -78,31 +78,14 @@ impl<'de, T: de::Deserialize<'de>, const N: usize> de::Deserialize<'de> for Arra
             where
                 A: SeqAccess<'de2>,
             {
-                let mut inst = mem::MaybeUninit::<Self::Value>::uninit();
-                let mut i = 0;
-                loop {
-                    match seq.next_element() {
-                        Ok(Some(el)) if i < N => unsafe { ptr::write(&mut (&mut *inst.as_mut_ptr()).0[i], el) },
-                        Ok(None) if i >= N => break,
-                        Ok(Some(_)) | Ok(None) => unsafe {
-                            for el in &mut (&mut *inst.as_mut_ptr()).0[..i] {
-                                ptr::drop_in_place(el);
-                            }
-                            return Err(de::Error::invalid_length(
-                                i,
-                                &format!("a [{}; {}]", type_name::<T>(), N).as_str(),
-                            ))
-                        },
-                        Err(err) => unsafe {
-                            for el in &mut (&mut *inst.as_mut_ptr()).0[..i] {
-                                ptr::drop_in_place(el);
-                            }
-                            return Err(err)
-                        },
+                let mut items = Vec::with_capacity(N);
+                while let Some(item) = seq.next_element::<T>()? {
+                    if items.len() == N {
+                        return Err(de::Error::invalid_length(N + 1, &self));
                     }
-                    i += 1;
+                    items.push(item);
                 }
-                Ok(unsafe { inst.assume_init() })
+                items.try_into().map(ArraySerde).map_err(|v: Vec<T>| de::Error::invalid_length(v.len(), &self))
             }
         }
 
@@ -215,6 +198,15 @@ pub type _Version = u32;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_array_checks_serialized_length() {
+        for len in [1, 2, 3] {
+            let bytes = bincode::serialize(&vec![true; len]).unwrap();
+            let result = bincode::deserialize::<ArraySerde<bool, 2>>(&bytes);
+            assert_eq!(result.ok(), (len == 2).then_some(ArraySerde([true; 2])));
+        }
+    }
 
     #[test]
     fn colour_test() {

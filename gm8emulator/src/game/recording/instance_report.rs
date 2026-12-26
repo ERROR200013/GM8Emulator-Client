@@ -167,7 +167,7 @@ impl Window for InstanceReportWindow {
 
         if info.config.watched_ids.len() != previous_len {
             info.update_instance_reports();
-            info.config.save();
+            if let Some(error) = info.config.save() { *info.err_string = Some(error); }
         }
         self.report_count = info.config.watched_ids.len();
     }

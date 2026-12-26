@@ -165,6 +165,10 @@ impl EmulatorContext<'_> {
         self.keybindings.keybind_pressed(binding, self.frame)
     }
 
+    pub fn save_project_config(&mut self) {
+        if let Some(error) = self.config.save() { *self.err_string = Some(error); }
+    }
+
     pub fn savestate_exists(&mut self, slot: usize) -> bool {
         slot < self.save_paths.len() && self.save_paths[slot].exists()
     }
@@ -198,14 +202,12 @@ impl EmulatorContext<'_> {
         if !path.exists() {
             return None;
         }
-        SaveState::from_file(path, self.save_buffer).ok()
+        SaveState::from_file_for_game(path, self.save_buffer, self.game).ok()
     }
 
     pub fn savestate_load(&mut self, slot: usize) -> bool {
-        *self.run_until_frame = None;
         if slot == self.config.quicksave_slot {
-            self.savestate_load_from_state(self.savestate.clone());
-            true
+            self.savestate_load_from_state(self.savestate.clone())
         } else {
             self.savestate_load_from_slot(slot)
         }
@@ -215,7 +217,7 @@ impl EmulatorContext<'_> {
         if let Some(state) = self.savestate_from_slot(slot) {
             *self.savestate = state;
             self.config.quicksave_slot = slot;
-            self.config.save();
+            self.save_project_config();
             true
         } else {
             false
@@ -249,7 +251,13 @@ impl EmulatorContext<'_> {
             }
 
             match SaveState::from_file(&path, self.save_buffer) {
-                Ok(state) => Some(state),
+                Ok(state) => match state.validate_game(self.game) {
+                    Ok(()) => Some(state),
+                    Err(message) => {
+                        *self.err_string = Some(message);
+                        None
+                    },
+                },
                 Err(err) => {
                     let filename = path.to_string_lossy();
                     *self.err_string = Some(match err {
@@ -271,14 +279,23 @@ impl EmulatorContext<'_> {
 
     fn savestate_load_from_slot(&mut self, slot: usize) -> bool {
         if let Some(state) = self.savestate_from_slot(slot) {
-            self.savestate_load_from_state(state);
-            true
+            self.savestate_load_from_state(state)
         } else {
             false
         }
     }
 
-    fn savestate_load_from_state(&mut self, state: SaveState) {
+    fn savestate_load_from_state(&mut self, state: SaveState) -> bool {
+        if let Err(message) = state.validate_game(self.game) {
+            *self.err_string = Some(message);
+            return false;
+        }
+        // A rejected load must leave the live session, input and replay history untouched.
+        if self.config.is_read_only && !self.replay.contains_part(state.replay()) {
+            *self.err_string = Some("Savestate is not part of recording.\nPlease load a savestate that's part of the current recording or try again in Read/Write mode.".into());
+            return false;
+        }
+        *self.run_until_frame = None;
         let state_backup = state.clone();
         *self.clean_state = state.clean_state;
         let (new_replay, new_renderer_state) = state.load_into(self.game);
@@ -304,51 +321,43 @@ impl EmulatorContext<'_> {
 
         self.config.current_frame = new_replay.frame_count();
 
-        let mut valid_replay = true;
-        if self.config.is_read_only {
-            if !self.replay.contains_part(&new_replay) {
-                *self.err_string = Some("Savestate is not part of recording.\nPlease load a savestate that's part of the current recording or try again in Read/Write mode.".into());
-                *self.game_running = false;
-                valid_replay = false;
-            }
-        } else {
+        if !self.config.is_read_only {
             *self.replay = new_replay;
             self.record_history.truncate_after(self.config.current_frame);
         }
-        if valid_replay {
-            let p_hash = self.replay.prefix_hash(self.config.current_frame);
-            let snap = Rc::new(SimSnapshot::capture(self.game, self.renderer_state.clone()));
-            self.record_history
-                .seed_full(self.config.current_frame, p_hash, state_backup, snap);
-            if !self.config.is_read_only {
-                self.record_trajectory.truncate(self.config.current_frame + 1);
-            }
-            if self.record_trajectory.len() <= self.config.current_frame {
-                self.record_trajectory.resize(self.config.current_frame + 1, None);
-            }
-            if let Some((room_id, x, y)) = crate::game::recording::overlay::find_primary_player_position_cfg(
-                self.game,
-                self.object_classifier,
-                self.record_settings.player_object_override,
-                &self.record_settings.object_overrides,
-                self.record_settings.revision,
-                2,
-            ) {
-                self.record_trajectory[self.config.current_frame] = Some(TrajectoryPoint {
-                    room_id,
-                    x,
-                    y,
-                    is_action_frame: false,
-                });
-            }
-            *self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
+        let p_hash = self.replay.prefix_hash(self.config.current_frame);
+        let snap = Rc::new(SimSnapshot::capture(self.game, self.renderer_state.clone()));
+        self.record_history
+            .seed_full(self.config.current_frame, p_hash, state_backup, snap);
+        if !self.config.is_read_only {
+            self.record_trajectory.truncate(self.config.current_frame + 1);
         }
+        if self.record_trajectory.len() <= self.config.current_frame {
+            self.record_trajectory.resize(self.config.current_frame + 1, None);
+        }
+        if let Some((room_id, x, y)) = crate::game::recording::overlay::find_primary_player_position_cfg(
+            self.game,
+            self.object_classifier,
+            self.record_settings.player_object_override,
+            &self.record_settings.object_overrides,
+            self.record_settings.revision,
+            2,
+        ) {
+            self.record_trajectory[self.config.current_frame] = Some(TrajectoryPoint {
+                room_id,
+                x,
+                y,
+                is_action_frame: false,
+            });
+        }
+        *self.record_trajectory_version = self.record_trajectory_version.wrapping_add(1);
         *self.stepped_this_frame = true;
         self.tas_assist.invalidate_preview();
         self.config.rerecords += 1;
-        self.config.save();
+        self.save_project_config();
 
         self.update_instance_reports();
+        true
     }
 
     pub fn clear_context_menu(&mut self) {

@@ -57,6 +57,32 @@ struct ReplayGameViewData {
     h: u32,
 }
 
+#[derive(Default)]
+pub(super) struct ReplaySeeds {
+    seen: Vec<Option<i32>>,
+    reported: bool,
+}
+
+impl ReplaySeeds {
+    fn observe(&mut self, frame: usize, seed: i32) -> Option<String> {
+        if self.reported { return None; }
+        if frame >= self.seen.len() { self.seen.resize(frame + 1, None); }
+        let expected = *self.seen[frame].get_or_insert(seed);
+        if expected == seed { return None; }
+        self.reported = true;
+        Some(format!("RNG desync at frame {frame}: previous seed {expected}, current seed {seed}"))
+    }
+}
+
+#[test]
+fn rng_reports_first_divergence_only() {
+    let mut trace = ReplaySeeds::default();
+    assert!(trace.observe(3, 11).is_none());
+    assert!(trace.observe(3, 11).is_none());
+    assert!(trace.observe(3, 12).unwrap().contains("frame 3"));
+    assert!(trace.observe(3, 13).is_none());
+}
+
 pub struct ReplayPlayerState {
     pub pre_init_state: SaveState,
     pub base_savestate: SaveState,
@@ -81,6 +107,7 @@ pub struct ReplayPlayerState {
     keyframes: Vec<(usize, ReplayCheckpoint)>,
     near_checkpoints: VecDeque<(usize, ReplayCheckpoint)>,
     pub trajectory: Vec<Option<TrajectoryPoint>>,
+    pub(super) seeds: ReplaySeeds,
     pub trajectory_version: u64,
     scan_state: Option<ScanProgress>,
     pub err_string: Option<String>,
@@ -155,6 +182,7 @@ pub fn step_replay_frame_in_batch(
     };
     game.replay_consume_events = false;
     game.renderer.set_suppress_draws(prev_sup);
+    let missed_rng = game.unused_rng_event();
     game.stored_events.clear();
 
     if let GameClock::SpoofedNanos(t) = &mut game.clock {
@@ -166,7 +194,7 @@ pub fn step_replay_frame_in_batch(
     }
     game.frame_counter += 1;
 
-    res.err().map(|e| format!("Replay error: {}", e))
+    res.err().map(|e| format!("Replay error: {e} (seed {})", game.rand.seed())).or(missed_rng)
 }
 
 pub fn end_replay_batch(
@@ -256,6 +284,7 @@ impl ReplayPlayerState {
             keyframes: Vec::new(),
             near_checkpoints: VecDeque::new(),
             trajectory: Vec::new(),
+            seeds: ReplaySeeds::default(),
             trajectory_version: 1,
             scan_state: None,
             err_string: None,
@@ -294,6 +323,12 @@ impl ReplayPlayerState {
         settings: &ReplaySettings,
         auto_play: bool,
     ) {
+        for state in bin_savestate.iter().chain(start_save_state.iter()) {
+            if let Err(message) = state.validate_game(game) {
+                self.err_string = Some(message);
+                return;
+            }
+        }
         self.playing = false;
         self.pending_seek = None;
         self.playback_accumulator = 0.0;
@@ -302,6 +337,7 @@ impl ReplayPlayerState {
         self.near_checkpoints.clear();
         self.base_sim_snapshot = None;
         self.base_vfs_files = Shared::new(HashMap::new());
+        self.seeds = ReplaySeeds::default();
         self.active_replay = replay;
         self.source_name = source_name;
         self.has_loaded_replay = true;
@@ -429,7 +465,7 @@ impl ReplayPlayerState {
         let path_buf = path.to_path_buf();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let (replay, bin_state) = if ext.eq_ignore_ascii_case("bin") {
-            let state = SaveState::from_file(&path_buf, &mut savestate::Buffer::new())
+            let state = SaveState::from_file_for_game(&path_buf, &mut savestate::Buffer::new(), game)
                 .map_err(|e| format!("Failed to load {:?}: {:?}", path, e))?;
             let rep = state.clone().into_replay();
             (rep, Some(state))
@@ -525,6 +561,9 @@ impl ReplayPlayerState {
     ) -> bool {
         if frame_idx >= self.trajectory.len() {
             return false;
+        }
+        if let Some(message) = self.seeds.observe(frame_idx, game.rand.seed()) {
+            self.err_string.get_or_insert(message);
         }
         if let Some((room_id, x, y)) = find_primary_player_position(game, classifier, settings) {
             let is_action_frame = frame_idx > 0 && self.is_action_frame(frame_idx - 1);
@@ -721,45 +760,10 @@ impl ReplayPlayerState {
             return;
         }
 
-        let mut best_f = if self.current_frame <= target { self.current_frame } else { 0 };
-        for (f, _) in self.keyframes.iter().chain(self.near_checkpoints.iter()) {
-            if *f <= target && *f > best_f {
-                best_f = *f;
-            }
-        }
-
-        if target.saturating_sub(best_f) <= 400 {
-            self.pending_seek = None;
-            self.seek_to_frame(
-                target,
-                game,
-                renderer_state,
-                ui_renderer_state,
-                ui_width,
-                ui_height,
-                classifier,
-                settings,
-            );
-            return;
-        }
-
-        if best_f != self.current_frame {
-            self.seek_to_frame(
-                best_f,
-                game,
-                renderer_state,
-                ui_renderer_state,
-                ui_width,
-                ui_height,
-                classifier,
-                settings,
-            );
-        }
-        if self.current_frame < target {
-            self.pending_seek = Some(target);
-        } else {
-            self.pending_seek = None;
-        }
+        // Restoring an intermediate target synchronously can replay the previous long gap twice.
+        self.pending_seek = Some(target);
+        self.step_pending_seek(target, Duration::from_millis(8), game, renderer_state,
+            ui_renderer_state, ui_width, ui_height, classifier, settings);
     }
 
     fn step_pending_seek(
@@ -776,7 +780,7 @@ impl ReplayPlayerState {
     ) {
         let total = self.active_replay.frame_count();
         let target = target.min(total);
-        if self.current_frame >= target {
+        if self.current_frame == target {
             self.pending_seek = None;
             return;
         }
@@ -856,7 +860,7 @@ impl ReplayPlayerState {
                     game.renderer.set_state(ui_renderer_state);
                     game_state_active = false;
                 }
-                self.err_string = Some(err);
+                self.err_string = Some(format!("Frame {}: {err}", f));
                 self.playing = false;
                 self.pending_seek = None;
                 break;
@@ -1002,7 +1006,7 @@ impl ReplayPlayerState {
                     game.renderer.set_state(ui_renderer_state);
                     game_state_active = false;
                 }
-                self.err_string = Some(err);
+                self.err_string = Some(format!("Frame {}: {err}", f));
                 self.playing = false;
                 break;
             }
@@ -1099,7 +1103,7 @@ impl ReplayPlayerState {
             ui_height,
             true,
         ) {
-            self.err_string = Some(err);
+            self.err_string = Some(format!("Frame {}: {err}", self.current_frame));
             self.playing = false;
             game.audio.set_output_enabled(false);
             return;
@@ -1197,7 +1201,7 @@ impl ReplayPlayerState {
             if let Some(err) = step_err {
                 end_replay_batch(game, renderer_state, ui_renderer_state, ui_width, ui_height);
                 batch_open = false;
-                self.err_string = Some(err);
+                self.err_string = Some(format!("Frame {}: {err}", self.current_frame));
                 self.playing = false;
                 break;
             }
@@ -1303,7 +1307,7 @@ impl ReplayPlayerState {
                 step_replay_frame_in_batch(game, frame_data, true)
             };
             if let Some(err) = step_err {
-                self.err_string = Some(err);
+                self.err_string = Some(format!("Frame {}: {err}", scan.next_frame));
                 scan.next_frame = total;
                 break;
             }

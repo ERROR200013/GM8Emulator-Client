@@ -10,6 +10,7 @@ mod macro_window;
 mod menu_bar;
 pub mod overlay;
 mod popup_dialog;
+pub(super) mod project_config_store;
 pub mod record_settings;
 pub mod replay_player;
 pub mod replay_settings;
@@ -90,6 +91,80 @@ pub fn create_tas_safety_backup(
     Ok(candidate)
 }
 
+// Replay::to_file writes a sibling temporary file and renames it only after
+// successful serialization. A failed exit must leave the live replay available.
+fn save_exit_backup(replay: &Replay, path: &PathBuf) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    replay.to_file(path).map_err(|e| format!("{}: {:?}", path.display(), e))
+}
+
+// Keep the damaged bytes even after the next autosave.
+fn restore_project_file(path: &Path, source: &Path) -> std::io::Result<String> {
+    let dir = path.parent().unwrap().join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let original = dir.join(format!("{}.{}.corrupt", path.file_name().unwrap().to_string_lossy(), stamp));
+    let mut copy = File::create_new(&original)?;
+    std::io::copy(&mut File::open(path)?, &mut copy)?;
+    copy.sync_all()?;
+    project_config_store::replace_with(path, |out| {
+        std::io::copy(&mut File::open(source)?, out)?;
+        Ok(())
+    })?;
+    Ok(format!("Restored {} from {}. Original saved in {}", path.display(), source.display(), original.display()))
+}
+
+fn project_backup(path: &PathBuf, prefix: Option<&Replay>, notice: &mut Option<String>) -> Result<Replay, replay::ReadError> {
+    let error = match Replay::from_file(path) {
+        Ok(rep) => return Ok(rep),
+        Err(replay::ReadError::IOErr(e)) if !matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) =>
+            return Err(replay::ReadError::IOErr(e)),
+        Err(e @ replay::ReadError::UnknownVersion(_)) => return Err(e),
+        Err(e) => e,
+    };
+    let root = path.parent().unwrap();
+    let mut candidates = vec![root.join("save.gmtas")];
+    if let Ok(files) = std::fs::read_dir(root.join("backups")) {
+        candidates.extend(files.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .map(|f| f.path()).filter(|p| p.extension().is_some_and(|ext| ext == "gmtas")));
+    }
+    candidates.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    for candidate in candidates {
+        let Ok(rep) = Replay::from_file(&candidate) else { continue };
+        if rep.frame_count() == 0 || prefix.is_some_and(|r| !rep.contains_part(r)) { continue; }
+        *notice = Some(restore_project_file(path, &candidate).map_err(replay::ReadError::IOErr)?);
+        return Ok(rep);
+    }
+    Err(error)
+}
+
+fn project_quicksave(
+    paths: &[PathBuf], slot: usize, buffer: &mut savestate::Buffer, game: &Game, notice: &mut Option<String>,
+) -> Result<SaveState, savestate::ReadError> {
+    let path = &paths[slot];
+    let error = match SaveState::from_file(path, buffer) {
+        Ok(state) => {
+            state.validate_game(game).map_err(|s| savestate::ReadError::IOErr(std::io::Error::new(std::io::ErrorKind::InvalidData, s)))?;
+            return Ok(state);
+        },
+        Err(savestate::ReadError::IOErr(e)) if !matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) =>
+            return Err(savestate::ReadError::IOErr(e)),
+        Err(e) => e,
+    };
+    let Ok(rep) = Replay::from_file(&path.with_file_name("backup.gmtas")) else { return Err(error) };
+    let mut candidates: Vec<_> = paths.iter().filter(|p| *p != path && p.is_file()).collect();
+    candidates.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    for candidate in candidates {
+        let Ok(state) = SaveState::from_file_for_game(candidate, buffer, game) else { continue };
+        if !rep.contains_part(state.replay()) { continue; }
+        *notice = Some(restore_project_file(path, candidate).map_err(savestate::ReadError::IOErr)?);
+        return Ok(state);
+    }
+    Err(error)
+}
+
 pub use replay_player::WorkspaceTab;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +205,13 @@ struct PendingRecordSeek {
 
 // How long the grid takes to switch between colors, in miliseconds.
 const GRID_CHANGE_TIME: u32 = 500;
+
+struct PendingShortcut {
+    steps: Vec<u16>,
+    room: i32,
+    frame: usize,
+    edit_rev: u64,
+}
 
 struct UIState<'g> {
     /// The Game struct, constructed outside this file, to be controlled by the TAS UI
@@ -268,6 +350,7 @@ struct UIState<'g> {
     client_settings_ui: ClientSettingsUiState,
     theme_dirty: bool,
     confirm_continue_tas_open: bool,
+    pending_shortcut: Option<PendingShortcut>,
     record_settings: RecordSettings,
     record_settings_window: RecordSettingsWindow,
     record_history: RecordFrameHistory,
@@ -694,6 +777,19 @@ pub struct ProjectConfig {
     set_mouse_using_textbox: bool,
 }
 
+const SAVE_SLOT_COUNT: usize = 16;
+
+fn checked_quicksave_slot(slot: usize) -> usize {
+    if slot < SAVE_SLOT_COUNT { slot } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn config_accepts_only_existing_quicksave_slots() {
+    assert_eq!(checked_quicksave_slot(SAVE_SLOT_COUNT - 1), SAVE_SLOT_COUNT - 1);
+    assert_eq!(checked_quicksave_slot(SAVE_SLOT_COUNT), 0);
+}
+
 impl ProjectConfig {
     fn from_file_or_default(config_path: &PathBuf) -> Self {
         let default_config = Self {
@@ -716,31 +812,52 @@ impl ProjectConfig {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let mut config = if config_path.exists() {
-            match File::open(&config_path).ok().and_then(|f| bincode::deserialize_from(f).ok()) {
-                Some(config) => config,
-                None => {
-                    println!("Warning: Couldn't parse project.cfg. Using default configuration.");
-                    default_config
-                },
+        let backup = config_path.with_extension("cfg.bak");
+        let read = |path: &Path| File::open(path).ok().and_then(|f| bincode::deserialize_from::<_, Self>(f).ok());
+        let mut config = if let Some(config) = read(config_path) {
+            config
+        } else if let Some(config) = read(&backup) {
+            if config_path.exists() {
+                match restore_project_file(config_path, &backup) {
+                    Ok(message) => eprintln!("{message}"),
+                    Err(error) => eprintln!("Could not restore project.cfg on disk: {error}"),
+                }
             }
+            config
         } else {
-            if let Ok(f) = File::create(&config_path) {
-                let _ = bincode::serialize_into(f, &default_config);
+            if !config_path.exists() {
+                if let Some(error) = default_config.save() { eprintln!("{error}"); }
+            } else {
+                eprintln!("Cannot parse project.cfg or its backup. Using defaults.");
             }
             default_config
         };
+        // Old projects could persist a built-in window, which would panic during startup.
+        config.open_windows.retain(|kind| !matches!(kind, WindowKind::Control | WindowKind::Game
+            | WindowKind::InstanceReports | WindowKind::Input | WindowKind::Savestates));
         // update path in case the project was moved
         config.config_path = config_path.clone();
+        let slot = checked_quicksave_slot(config.quicksave_slot);
+        if slot != config.quicksave_slot {
+            eprintln!("Warning: Invalid quicksave slot {} in project.cfg; using slot 1.", config.quicksave_slot);
+            config.quicksave_slot = slot;
+        }
         config
     }
 
     /// Saves the configuration file. If that failed it will return a description of the error, otherwise None
     pub fn save(&self) -> Option<String> {
-        File::create(&self.config_path)
-            .map(|f| bincode::serialize_into(f, &self))
-            .err()
-            .map(|e| format!("Config file was not saved to disk because of an error: {}", e))
+        use std::io::Write;
+        let bytes = match bincode::serialize(self) {
+            Ok(bytes) => bytes,
+            Err(error) => return Some(format!("Could not serialize project.cfg: {error}")),
+        };
+        if let Err(error) = project_config_store::replace_with(&self.config_path, |f| f.write_all(&bytes)) {
+            return Some(format!("Could not save project.cfg: {error}"));
+        }
+        let backup = self.config_path.with_extension("cfg.bak");
+        project_config_store::replace_with(&backup, |f| f.write_all(&bytes)).err()
+            .map(|error| format!("Could not save project.cfg backup: {error}"))
     }
 }
 
@@ -783,6 +900,15 @@ impl Game {
 
         let mut save_buffer = savestate::Buffer::new();
         let mut startup_successful = true;
+        // An explicitly opened .bin is already parsed by the launcher. Reject it
+        // before the record workspace can create/truncate any project checkpoint.
+        if let Some(state) = initial_replay.as_ref().and_then(|(_, _, state, _)| state.as_ref()) {
+            if let Err(message) = state.validate_game(self) {
+                win_dialogs::show_error_box("OpenGMK", &message);
+                return SessionExit::ReturnToLauncher;
+            }
+        }
+
 
         let config_path = {
             let mut p = project_path.clone();
@@ -902,7 +1028,7 @@ impl Game {
             true,
         );
 
-        let save_paths = (0..16)
+        let save_paths = (0..SAVE_SLOT_COUNT)
             .map(|i| {
                 let mut path = project_path.clone();
                 path.push(&format!("save{}.bin", i + 1));
@@ -923,7 +1049,7 @@ impl Game {
                 backup_path.push("backup.gmtas");
 
                 if backup_path.exists() {
-                    match Replay::from_file(&backup_path) {
+                    match project_backup(&backup_path, if pause { None } else { Some(&replay) }, &mut err_string) {
                         Ok(backup_replay) => {
                             if pause {
                                 self.rand.set_seed(backup_replay.start_seed);
@@ -955,7 +1081,16 @@ impl Game {
         }
 
         let start_save_loaded = if initial_tab == WorkspaceTab::Replay {
-            start_save_path.and_then(|p| SaveState::from_file(p, &mut save_buffer).ok())
+            match start_save_path {
+                Some(path) => match SaveState::from_file_for_game(path, &mut save_buffer, self) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        win_dialogs::show_error_box("OpenGMK", &format!("Cannot load {}: {:?}", path.display(), err));
+                        return SessionExit::ReturnToLauncher;
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
@@ -967,7 +1102,7 @@ impl Game {
             record_initialized = false;
             renderer_state = ui_renderer_state.clone();
             savestate = pre_init_state.clone();
-        } else if !save_paths[config.quicksave_slot].exists() || (pause && start_save_path.is_none()) {
+        } else if start_save_path.is_none() && (!save_paths[config.quicksave_slot].exists() || pause) {
             if pause_loaded_backup {
                 self.stored_events.extend(replay.startup_events.iter().cloned());
                 self.replay_consume_events = true;
@@ -1010,7 +1145,7 @@ impl Game {
             config.current_frame = 0;
 
             if pause && save_paths[config.quicksave_slot].exists() {
-                match SaveState::from_file(&save_paths[config.quicksave_slot], &mut save_buffer) {
+                match project_quicksave(&save_paths, config.quicksave_slot, &mut save_buffer, self, &mut err_string) {
                     Ok(save) => savestate = save,
                     Err(e) => {
                         // Just to initialize renderer_state and keep the compiler happy, this won't be used...
@@ -1041,8 +1176,14 @@ impl Game {
                 }
             }
         } else {
-            let save_path = start_save_path.unwrap_or(&save_paths[config.quicksave_slot]);
-            match SaveState::from_file(&save_path, &mut save_buffer) {
+            let state = match start_save_path {
+                Some(path) => SaveState::from_file_for_game(path, &mut save_buffer, self),
+                None => project_quicksave(&save_paths, config.quicksave_slot, &mut save_buffer, self, &mut err_string),
+            };
+            if state.is_ok() && err_string.is_some() && start_save_path.is_none() {
+                config.is_read_only = true;
+            }
+            match state {
                 Ok(state) => {
                     let (rep, ren) = state.clone().load_into(self);
                     config.current_frame = rep.frame_count();
@@ -1052,7 +1193,7 @@ impl Game {
                         backup_path.push("backup.gmtas");
 
                         if backup_path.exists() {
-                            match Replay::from_file(&backup_path) {
+                            match project_backup(&backup_path, Some(&rep), &mut err_string) {
                                 Ok(backup_replay) => {
                                     if backup_replay.contains_part(&rep) {
                                         replay = backup_replay;
@@ -1171,7 +1312,7 @@ impl Game {
             }
         }
 
-        if let Some((rep, name, bin_st, _)) = initial_replay {
+        if let Some((rep, name, bin_st, _)) = initial_replay.filter(|_| startup_successful) {
             if initial_tab == WorkspaceTab::Replay {
                 replay = rep.clone();
                 replay_player.load_replay_data(
@@ -1270,6 +1411,7 @@ impl Game {
                         }
                     }
                 } else {
+                    replay_player.seeds = Default::default();
                     replay_player.active_replay = rep;
                     replay_player.source_name = name;
                 }
@@ -1379,6 +1521,7 @@ impl Game {
             client_settings_ui: ClientSettingsUiState::new(),
             theme_dirty: false,
             confirm_continue_tas_open: false,
+            pending_shortcut: None,
             record_settings,
             record_settings_window,
             record_history,
@@ -1538,6 +1681,7 @@ impl UIState<'_> {
 
     fn run(mut self, context: &mut imgui::Context) -> SessionExit {
         self.sync_discord_rpc(true);
+        let mut exit_save_error: Option<String> = None;
         'gui: loop {
             let time_start = Instant::now();
             self.stepped_this_frame = false;
@@ -1564,8 +1708,9 @@ impl UIState<'_> {
             self.clear_context_menu = false;
 
             // poll window events
-            if !self.poll_window_events(io) {
-                break 'gui;
+            let os_close = !self.poll_window_events(io);
+            if os_close && exit_save_error.is_none() {
+                self.exit_action = Some(SessionExit::Quit);
             }
 
             let is_busy_now = |state: &Self| {
@@ -1594,7 +1739,7 @@ impl UIState<'_> {
             } else {
                 self.client_settings.ui_frame_pacing(self.window_focused, self.window_minimized, busy, 66)
             };
-            if pause_render {
+            if pause_render && !os_close && exit_save_error.is_none() {
                 crate::gml::datetime::sleep_relaxed(min_sleep);
                 context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
                 continue 'gui;
@@ -1607,25 +1752,81 @@ impl UIState<'_> {
             let mut frame = context.new_frame();
             self.win_frame_height = frame.frame_height();
 
-            // ImGui windows
-            if !self.update_windows(&mut frame, &fps_text) {
-                break 'gui;
-            }
-
-            // Show error/info message if there is one
-            if self.active_tab == WorkspaceTab::Record {
-                if let Some(err) = &self.err_string {
-                    if !frame.popup_notification(err) {
-                        if self.startup_successful {
-                            self.err_string = None;
-                        } else {
-                            break 'gui;
+            // Defer all exit paths until the replay has been saved or explicitly discarded.
+            // Suspend normal editor updates while the user is deciding how to recover.
+            let mut allow_exit = false;
+            let lang = self.client_settings.language;
+            let exit_popup = tr(lang, "Unable to save recording###exit_backup", "Не удалось сохранить запись###exit_backup");
+            if exit_save_error.is_none() {
+                let mut wants_exit = os_close || !self.update_windows(&mut frame, &fps_text);
+                if !wants_exit && self.active_tab == WorkspaceTab::Record {
+                    if let Some(err) = &self.err_string {
+                        if !frame.popup_notification(err) {
+                            if self.startup_successful {
+                                self.err_string = None;
+                            } else {
+                                wants_exit = true;
+                            }
                         }
                     }
                 }
+                if wants_exit {
+                    if self.persist_record_project && self.record_initialized && self.startup_successful {
+                        match save_exit_backup(&self.replay, &self.project_path.join("backup.gmtas")) {
+                            Ok(()) => allow_exit = true,
+                            Err(e) => {
+                                exit_save_error = Some(e);
+                                frame.open_popup(exit_popup);
+                            },
+                        }
+                    } else {
+                        allow_exit = true;
+                    }
+                }
+            }
+            if let Some(error) = exit_save_error.as_mut() {
+                let mut keep_editing = false;
+                frame.modal_popup_config(exit_popup).always_auto_resize(true).build(|| {
+                    frame.text_wrapped(&*error);
+                    let mut target = None;
+                    if frame.button(tr(lang, "Retry", "Повторить")) {
+                        target = Some(self.project_path.join("backup.gmtas"));
+                    }
+                    #[cfg(windows)]
+                    {
+                        frame.same_line();
+                        if frame.button(tr(lang, "Save as...", "Сохранить как...")) {
+                            target = win_dialogs::save_gmtas_file(Some(&self.project_path), "recovered.gmtas");
+                        }
+                    }
+                    if let Some(path) = target {
+                        match save_exit_backup(&self.replay, &path) {
+                            Ok(()) => allow_exit = true,
+                            Err(e) => *error = e,
+                        }
+                    }
+                    frame.same_line();
+                    if frame.button(tr(lang, "Keep editing", "Продолжить работу")) {
+                        keep_editing = true;
+                    }
+                    frame.same_line();
+                    if frame.button(tr(lang, "Exit without saving", "Выйти без сохранения")) {
+                        allow_exit = true;
+                    }
+                    if keep_editing || allow_exit {
+                        frame.close_current_popup();
+                    }
+                });
+                if keep_editing {
+                    exit_save_error = None;
+                    self.exit_action = None;
+                }
             }
 
-            // Done
+            if allow_exit {
+                context.render(); // Finish the ImGui frame without drawing a closing window.
+                break 'gui;
+            }
             self.update_grid_colour();
             self.render_ui_frame(context);
 
@@ -1647,7 +1848,7 @@ impl UIState<'_> {
             context.io_mut().delta_time = time_start.elapsed().as_secs_f32().clamp(1e-6, 0.1);
         }
 
-        self.save_config();
+        if self.startup_successful { self.save_config(); }
 
         if let Some(e) = self.err_string {
             println!("Warning: recording.rs exited with an error present: {}", e);
@@ -1903,6 +2104,7 @@ impl UIState<'_> {
         self.replay_player.is_project_tas = true;
         self.config.current_frame = self.replay_player.current_frame;
         self.replay.truncate_frames(self.config.current_frame);
+        self.replay_player.seeds = Default::default();
         self.replay_player.active_replay = self.replay.clone();
         self.config.is_read_only = false;
         self.run_until_frame = None;
@@ -1938,7 +2140,9 @@ impl UIState<'_> {
         self.record_trajectory_scan_failed_hash = None;
         self.pending_seek = None;
         self.replay_edit_rev = self.replay_edit_rev.wrapping_add(1);
-        let _ = self.replay.to_file(&self.project_path.join("backup.gmtas"));
+        if let Err(e) = self.replay.to_file(&self.project_path.join("backup.gmtas")) {
+            self.err_string = Some(format!("Failed to save backup.gmtas: {:?}", e));
+        }
 
         self.game.renderer.resize_framebuffer(
             u32::from(self.config.ui_width.max(1)),
@@ -1951,9 +2155,16 @@ impl UIState<'_> {
         save_rep.truncate_frames(self.config.current_frame);
         let st = SaveState::from(self.game, save_rep, self.game_renderer_state.clone(), true);
         if let Some(slot_path) = self.save_paths.get(self.config.quicksave_slot) {
-            if st.save_to_file(slot_path, &mut self.lz4_buffer).is_ok() {
-                self.savestate_meta
-                    .record_saved_state(self.config.quicksave_slot, &st, self.game);
+            match st.save_to_file(slot_path, &mut self.lz4_buffer) {
+                Ok(()) => {
+                    self.savestate_meta
+                        .record_saved_state(self.config.quicksave_slot, &st, self.game);
+                },
+                Err(e) => {
+                    if self.err_string.is_none() {
+                        self.err_string = Some(format!("Failed to save quicksave slot: {:?}", e));
+                    }
+                },
             }
         }
         self.record_history.clear();
@@ -1969,7 +2180,11 @@ impl UIState<'_> {
             .iter()
             .map(|id| (*id, InstanceReport::new(&*self.game, *id)))
             .collect();
-        let _ = self.config.save();
+        if let Some(error) = self.config.save() {
+            if self.err_string.is_none() {
+                self.err_string = Some(error);
+            }
+        }
         self.active_tab = WorkspaceTab::Record;
     }
 
@@ -2311,7 +2526,10 @@ impl UIState<'_> {
         let draw_data = context.render();
         let fb_w = i32::from(self.config.ui_width.max(1));
         let fb_h = i32::from(self.config.ui_height.max(1));
-        for draw_list in draw_data.draw_lists() {
+        // A newly opened, still-measuring modal can be the only visible window.
+        // imgui 0.12's draw_lists() expects a non-null command-list pointer.
+        let lists = (draw_data.draw_lists_count() != 0).then(|| draw_data.draw_lists());
+        for draw_list in lists.into_iter().flatten() {
             let vertex_buffer = draw_list.vtx_buffer();
             let index_buffer = draw_list.idx_buffer();
             for cmd in draw_list.commands() {
@@ -2734,15 +2952,29 @@ impl UIState<'_> {
                     &mut self.record_settings,
                     &self.client_settings,
                     self.tas_assist.shortcut_playback_progress(),
+                    self.replay_edit_rev,
                 );
-                if let shortcut_finder::ShortcutUiAction::UsePath { steps, start_room } = sc_action {
+                if let shortcut_finder::ShortcutUiAction::UsePath { steps, start_room, scan_revision } = sc_action {
                     self.run_until_frame = None;
                     self.pending_seek = None;
-                    if self.config.is_read_only {
-                        self.config.is_read_only = false;
-                        self.config.save();
+                    if scan_revision != self.replay_edit_rev {
+                        self.shortcut_finder.discard_stale_scan(self.replay_edit_rev);
+                        self.err_string = Some(
+                            tr(self.client_settings.language, "TAS changed. Re-scan the path.", "TAS изменился. Повторите поиск.").into(),
+                        );
+                    } else if self.config.current_frame < self.replay.frame_count() {
+                        self.tas_assist.cancel_active_stepping();
+                        self.pending_shortcut = Some(PendingShortcut {
+                            steps,
+                            room: start_room,
+                            frame: self.config.current_frame,
+                            edit_rev: scan_revision,
+                        });
+                        self.confirm_continue_tas_open = true;
+                    } else {
+                        // Normal frame advance leaves read-only mode at the end of the TAS.
+                        self.tas_assist.start_play_shortcut(steps, start_room);
                     }
-                    self.tas_assist.start_play_shortcut(steps, start_room);
                 }
             }
 
@@ -2767,6 +2999,7 @@ impl UIState<'_> {
             }
 
             if !self.stepped_this_frame {
+                self.shortcut_finder.discard_stale_scan(self.replay_edit_rev);
                 if self.shortcut_finder.is_scanning() && self.game_running && self.err_string.is_none() {
                     let scan_budget_us = self.shortcut_finder.scan_budget_us(self.client_settings.low_end_mode);
                     self.shortcut_finder.tick_search(
@@ -2891,7 +3124,7 @@ impl UIState<'_> {
         true
     }
 
-    fn create_continue_tas_backups(&mut self, reason_tag: &str) {
+    fn create_continue_tas_backups(&mut self, reason_tag: &str) -> Result<(), String> {
         let lang = self.client_settings.language;
         let backup_root = if self.persist_record_project {
             self.project_path.clone()
@@ -2899,46 +3132,21 @@ impl UIState<'_> {
             self.replay_player.source_dir.clone().unwrap_or_else(|| self.project_path.clone())
         };
         let mut notes = Vec::new();
-        if self.replay_player.has_loaded_replay {
-            match create_tas_safety_backup(
-                &backup_root,
-                &self.replay_player.active_replay,
-                self.replay_player.current_frame,
-                reason_tag,
-            ) {
-                Ok(p) => {
-                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        notes.push(format!("backups/{}", fname));
-                    }
-                },
-                Err(e) => {
-                    self.replay_player.err_string = Some(format!(
-                        "{}: {}",
-                        tr(lang, "Failed to create TAS backup", "Не удалось создать бэкап TAS"),
-                        e
-                    ));
-                },
+        let mut backup = |root: &Path, replay: &Replay, cut: usize, tag: &str| -> Result<(), String> {
+            let path = create_tas_safety_backup(root, replay, cut, tag)?;
+            if let Some(name) = path.file_name() {
+                notes.push(format!("backups/{}", name.to_string_lossy()));
             }
+            Ok(())
+        };
+        if self.replay_player.has_loaded_replay {
+            backup(&backup_root, &self.replay_player.active_replay, self.replay_player.current_frame, reason_tag)?;
         }
         if self.record_initialized
             && self.replay.frame_count() > 0
             && (!self.replay_player.has_loaded_replay || self.replay != self.replay_player.active_replay)
         {
-            let tag = format!("{}_project", reason_tag);
-            match create_tas_safety_backup(&self.project_path, &self.replay, self.config.current_frame, &tag) {
-                Ok(p) => {
-                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        notes.push(format!("backups/{}", fname));
-                    }
-                },
-                Err(e) => {
-                    self.err_string = Some(format!(
-                        "{}: {}",
-                        tr(lang, "Failed to create project TAS backup", "Не удалось создать бэкап проекта TAS"),
-                        e
-                    ));
-                },
-            }
+            backup(&self.project_path, &self.replay, self.config.current_frame, &format!("{}_project", reason_tag))?;
         }
         if !notes.is_empty() {
             self.replay_player.last_backup_notice = Some(format!(
@@ -2947,13 +3155,19 @@ impl UIState<'_> {
                 notes.join(", ")
             ));
         }
+        Ok(())
     }
 
     fn draw_confirm_continue_modal(&mut self, frame: &imgui::Ui) {
         let lang = self.client_settings.language;
+        let shortcut = self.pending_shortcut.is_some();
         let popup_title = format!(
             "{}###confirm_continue_tas_modal",
-            tr(lang, "Continue TAS from this frame?", "Продолжить TAS с этого кадра?")
+            if shortcut {
+                tr(lang, "Apply shortcut?", "Применить маршрут?")
+            } else {
+                tr(lang, "Continue TAS from this frame?", "Продолжить TAS с этого кадра?")
+            }
         );
         if self.confirm_continue_tas_open {
             frame.open_popup(&popup_title);
@@ -2965,15 +3179,18 @@ impl UIState<'_> {
             .always_auto_resize(true)
             .build(|| {
                 let _ = frame.invisible_button("##cont_tas_width_spacer", [500.0, 1.0]);
-                let msg = tr(
-                    lang,
-                    "Are you sure you want to continue from this frame? If you confirm, all previously recorded frames after this point will be permanently erased, but before that we will create a backup of your current recording so that in case of loss you can continue from where you left off. If you decline, your recordings will be saved and remain untouched and you will lose nothing, though just in case we will still create a backup against unexpected recording loss.",
-                    "Вы действительно хотите продолжить с данного места? В случае согласия все записанные ранее фреймы после этого кадра будут безвозвратно стёрты, но перед этим мы создадим бэкап вашей текущей записи, чтобы в случае потери вы могли продолжить с того места, где остановились. В случае отказа записи сохранятся и останутся нетронутыми, и вы ничего не потеряете, но на всякий случай мы создадим бэкап на случай непредвиденной потери записи.",
-                );
-                frame.text_wrapped(msg);
+                let (cur_f, tot_f) = if let Some(p) = &self.pending_shortcut {
+                    frame.text_wrapped(tr(lang,
+                        "Applying this path will replace all remaining frames and enable recording. A full backup will be saved first.",
+                        "Применение маршрута заменит все последующие кадры и включит запись. Сначала будет создана полная резервная копия."));
+                    (p.frame, self.replay.frame_count())
+                } else {
+                    frame.text_wrapped(tr(lang,
+                        "Continuing will remove all remaining frames. A backup will be saved even if you cancel.",
+                        "Продолжение удалит все последующие кадры. Резервная копия будет создана даже при отмене."));
+                    (self.replay_player.current_frame, self.replay_player.active_replay.frame_count())
+                };
                 frame.spacing();
-                let cur_f = self.replay_player.current_frame;
-                let tot_f = self.replay_player.active_replay.frame_count();
                 frame.text_disabled(&format!(
                     "{}: {} / {}",
                     tr(lang, "Selected frame", "Выбранный кадр"),
@@ -2992,8 +3209,26 @@ impl UIState<'_> {
                     ),
                     [242.0, 28.0],
                 ) {
-                    self.create_continue_tas_backups("before_continue");
-                    self.continue_tas_from_replay();
+                    if let Some(p) = self.pending_shortcut.take() {
+                        if (p.frame, p.room, p.edit_rev) != (self.config.current_frame, self.game.room.id, self.replay_edit_rev) {
+                            self.err_string = Some(tr(lang, "TAS changed. Re-scan the path.", "TAS изменился. Повторите поиск.").into());
+                        } else if let Err(e) = create_tas_safety_backup(&self.project_path, &self.replay, p.frame, "before_shortcut") {
+                            self.err_string = Some(e);
+                        } else {
+                            let was_read_only = self.config.is_read_only;
+                            self.config.is_read_only = false;
+                            if let Some(error) = self.config.save() {
+                                self.config.is_read_only = was_read_only;
+                                self.err_string = Some(error);
+                            } else {
+                                self.tas_assist.start_play_shortcut(p.steps, p.room);
+                            }
+                        }
+                    } else if let Err(e) = self.create_continue_tas_backups("before_continue") {
+                        self.replay_player.err_string = Some(e);
+                    } else {
+                        self.continue_tas_from_replay();
+                    }
                     frame.close_current_popup();
                 }
                 confirm_tok.end();
@@ -3002,12 +3237,17 @@ impl UIState<'_> {
                 if frame.button_with_size(
                     format!(
                         "{}###btn_cancel_cont_tas",
-                        tr(lang, "Cancel (Keep & Backup)", "Отмена (сохранить бэкап)")
+                        if shortcut { tr(lang, "Cancel", "Отмена") }
+                        else { tr(lang, "Cancel (Keep & Backup)", "Отмена (сохранить бэкап)") }
                     ),
                     [242.0, 28.0],
                 ) || frame.is_key_pressed(imgui::Key::Escape)
                 {
-                    self.create_continue_tas_backups("on_cancel");
+                    if self.pending_shortcut.take().is_none() {
+                        if let Err(e) = self.create_continue_tas_backups("on_cancel") {
+                            self.replay_player.err_string = Some(e);
+                        }
+                    }
                     frame.close_current_popup();
                 }
             });
@@ -3022,17 +3262,11 @@ impl UIState<'_> {
         }
         let _ = std::fs::create_dir_all(&self.project_path);
         self.config.open_windows = self.windows.iter().filter_map(|(win, _)| win.stored_kind()).collect();
-        self.err_string = self.config.save();
-
-        let _ = File::create(&self.keybind_path).map(|f| bincode::serialize_into(f, &self.keybindings));
-
-        if self.record_initialized {
-            let mut backup_path = self.project_path.clone();
-            backup_path.push("backup.gmtas");
-            if let Err(err) = self.replay.to_file(&backup_path) {
-                eprintln!("Warning: backup.gmtas could not be saved: {:?}", err);
-            }
+        if let Some(error) = self.config.save() {
+            self.err_string = Some(error);
         }
+
+        self.keybindings.save_to_file(&self.keybind_path);
     }
 
     fn refresh_instance_reports(&mut self) {
@@ -3830,6 +4064,79 @@ mod tests {
     static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn damaged_config_keeps_selected_slot_and_filters_builtin_windows() {
+        let root = std::env::temp_dir().join(format!("opengmk-config-recovery-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let path = root.join("project.cfg");
+        let mut config = ProjectConfig::from_file_or_default(&path);
+        config.quicksave_slot = 3;
+        config.open_windows.push(WindowKind::Control);
+        assert!(config.save().is_none());
+        std::fs::write(&path, b"bad").unwrap();
+        let recovered = ProjectConfig::from_file_or_default(&path);
+        assert_eq!(recovered.quicksave_slot, 3);
+        assert!(recovered.open_windows.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(path.with_extension("cfg.bak")).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_project_restores_only_matching_recording_and_keeps_original() {
+        let root = std::env::temp_dir().join(format!("opengmk-recovery-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("backup.gmtas");
+        let mut rep = Replay::new(1, 2);
+        rep.new_frame();
+        let mut notice = None;
+        std::fs::write(&path, b"bad").unwrap();
+        let other = root.join("save.gmtas");
+        rep.to_file(&other).unwrap();
+        assert!(project_backup(&path, Some(&Replay::new(1, 3)), &mut notice).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad");
+        let prefix = rep.clone();
+        rep.new_frame();
+        let valid = create_tas_safety_backup(&root, &rep, 1, "restore").unwrap();
+        std::fs::remove_file(other).unwrap();
+        assert_eq!(project_backup(&path, Some(&prefix), &mut notice).unwrap(), rep);
+        assert_eq!(Replay::from_file(&path).unwrap(), rep);
+        assert!(notice.is_some());
+        std::fs::remove_file(valid).unwrap();
+        let original = std::fs::read_dir(root.join("backups")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(&original).unwrap(), b"bad");
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root.join("backups")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn exit_backup_error_preserves_replay_for_save_as_or_retry() {
+        let root = std::env::temp_dir().join(format!("opengmk_exit_backup_{}_{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let backup = root.join("backup.gmtas");
+        let mut replay = Replay::new(0, 0);
+        save_exit_backup(&replay, &backup).unwrap();
+        replay.new_frame();
+        // A directory cannot be replaced with a file.
+        assert!(save_exit_backup(&replay, &root).is_err());
+        assert_eq!(Replay::from_file(&backup).unwrap().frame_count(), 0);
+        let alternative = root.join("recovered.gmtas");
+        save_exit_backup(&replay, &alternative).unwrap();
+        assert_eq!(Replay::from_file(&alternative).unwrap(), replay);
+        let concurrent = root.join("backup.gmtas.tmp");
+        std::fs::write(&concurrent, b"other writer").unwrap();
+        save_exit_backup(&replay, &backup).unwrap();
+        assert_eq!(Replay::from_file(&backup).unwrap(), replay);
+        assert_eq!(std::fs::read(&concurrent).unwrap(), b"other writer");
+        std::fs::remove_file(concurrent).unwrap();
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_file(alternative).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn special_input_functions_apply_and_badge() {
         let mut ks = KeyState::Neutral;
         ks.apply_special(SpecialInputFunc::PressRelease);
@@ -3925,6 +4232,9 @@ mod tests {
         assert_eq!(b_confirm.parent().unwrap().file_name().unwrap(), "backups");
         let parsed_confirm = Replay::from_file(&b_confirm).unwrap();
         assert_eq!(parsed_confirm.frame_count(), 3);
+        // A regular file cannot hold the backups directory.
+        assert!(create_tas_safety_backup(&b_confirm, &rep, 1, "before_shortcut").is_err());
+        assert_eq!(Replay::from_file(&b_confirm).unwrap().frame_count(), 3);
 
         let b_cancel = create_tas_safety_backup(&dir, &rep, 1, "on_cancel").unwrap();
         assert!(b_cancel.exists());

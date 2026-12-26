@@ -291,7 +291,7 @@ impl GameWindow {
                 if !info.config.watched_ids.contains(&id) {
                     info.config.watched_ids.push(*id);
                     info.instance_reports.push((*id, InstanceReport::new(info.game, *id)));
-                    info.config.save();
+                    if let Some(error) = info.config.save() { *info.err_string = Some(error); }
                 }
                 self.context_menu_options = None;
                 break;

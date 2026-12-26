@@ -141,7 +141,7 @@ impl Value {
     /// GML-like comparison, fails if self and other are different types.
     pub fn almost_equals(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Real(a), Self::Real(b)) => *a == *b,
+            (Self::Real(a), Self::Real(b)) => (*a - *b).abs() < Real::CMP_EPSILON,
             (Self::Str(a), Self::Str(b)) => a.as_ref() == b.as_ref(),
             _ => false,
         }
@@ -571,6 +571,17 @@ impl From<dll::Value> for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_matches_gml_equality_at_precision_boundary() {
+        let zero = Value::Real(Real::from(0.0));
+        for delta in [0.0, 0.1 + 0.2 - 0.3, 1e-13, -1e-13, 1.0] {
+            let other = Value::Real(Real::from(delta));
+            let eq = zero.clone().gml_eq(other.clone()).unwrap();
+            assert_eq!(zero.almost_equals(&other), eq == Value::Real(Real::from(1.0)));
+        }
+        assert!(!zero.almost_equals(&Value::Str("0".to_string().into())));
+    }
 
     #[test]
     fn op_add() {

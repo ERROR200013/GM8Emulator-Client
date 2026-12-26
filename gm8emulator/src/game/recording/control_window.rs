@@ -318,7 +318,7 @@ impl Window for ControlWindow {
                         info.game.audio.set_output_enabled(false);
                         if info.config.current_frame >= info.replay.frame_count() && info.config.is_read_only {
                             info.config.is_read_only = false;
-                            info.config.save();
+                            if let Some(error) = info.config.save() { *info.err_string = Some(error); }
                         }
                     }
                 }
@@ -420,7 +420,7 @@ impl Window for ControlWindow {
                 || info.keybind_pressed(Binding::ToggleKeyboard)
             {
                 info.config.full_keyboard = !info.config.full_keyboard;
-                info.config.save();
+                if let Some(error) = info.config.save() { *info.err_string = Some(error); }
             }
 
             let input_label = match info.config.input_mode {
@@ -444,7 +444,7 @@ impl Window for ControlWindow {
                 || info.keybind_pressed(Binding::ToggleReadOnly)
             {
                 info.config.is_read_only = !info.config.is_read_only;
-                info.config.save();
+                if let Some(error) = info.config.save() { *info.err_string = Some(error); }
             }
 
             let mouse_set_label = match info.config.set_mouse_using_textbox {
@@ -453,7 +453,7 @@ impl Window for ControlWindow {
             };
             if info.frame.button_with_size(&mouse_set_label, [content_width, 20.0]) {
                 info.config.set_mouse_using_textbox = !info.config.set_mouse_using_textbox;
-                info.config.save();
+                if let Some(error) = info.config.save() { *info.err_string = Some(error); }
             }
 
             let assist_col = info.frame.push_style_color(
@@ -535,13 +535,13 @@ impl Window for ControlWindow {
         } else if info.frame.menu_item(tr(lang, "Lock current seed", "Зафиксировать текущий сид")) {
             Some(FrameRng::Override(info.game.rand.seed()))
         } else if info.frame.menu_item(tr(lang, "+1 RNG call", "+1 сдвиг RNG")) {
-            Some(FrameRng::Increment(current_increment + 1))
+            Some(FrameRng::Increment(current_increment.saturating_add(1)))
         } else if info.frame.menu_item(tr(lang, "+5 RNG calls", "+5 сдвигов RNG")) {
-            Some(FrameRng::Increment(current_increment + 5))
+            Some(FrameRng::Increment(current_increment.saturating_add(5)))
         } else if info.frame.menu_item(tr(lang, "+10 RNG calls", "+10 сдвигов RNG")) {
-            Some(FrameRng::Increment(current_increment + 10))
+            Some(FrameRng::Increment(current_increment.saturating_add(10)))
         } else if info.frame.menu_item(tr(lang, "+50 RNG calls", "+50 сдвигов RNG")) {
-            Some(FrameRng::Increment(current_increment + 50))
+            Some(FrameRng::Increment(current_increment.saturating_add(50)))
         } else if info.frame.menu_item(tr(lang, "Pick RNG", "Выбрать RNG")) {
             info.request_modal(&mut self.rng_select);
             return false;
@@ -598,9 +598,7 @@ impl ControlWindow {
                 FrameRng::Increment(amount) => {
                     if self.seed_base.0 != info.game.rand.seed() || self.seed_base.1 != amount {
                         let mut rng = info.game.rand.clone();
-                        for _ in 0..amount {
-                            rng.cycle();
-                        }
+                        rng.advance(amount);
                         self.seed_base = (info.game.rand.seed(), amount, rng.seed());
                     }
                     format!("{}: +{} ({})", tr(lang, "Seed", "Сид"), self.seed_base.1, self.seed_base.2)
@@ -639,7 +637,7 @@ impl ControlWindow {
                 // Playback reached the end in Read-Only mode: automatically switch to Read/Write
                 // so continuing TAS creation records events and new inputs without panicking.
                 info.config.is_read_only = false;
-                info.config.save();
+                if let Some(error) = info.config.save() { *info.err_string = Some(error); }
             }
 
             if info.config.current_frame > info.replay.frame_count() {
@@ -653,7 +651,7 @@ impl ControlWindow {
                 info.record_trajectory.truncate(info.config.current_frame + 1);
                 *info.record_trajectory_version = info.record_trajectory_version.wrapping_add(1);
                 info.config.rerecords += 1;
-                info.config.save();
+                if let Some(error) = info.config.save() { *info.err_string = Some(error); }
             }
 
             let new_frame = info.replay.new_frame();
@@ -873,9 +871,7 @@ fn resolve_frame_rng_for_record(
         FrameRng::Override(seed) => Some(FrameRng::Override(seed)),
         FrameRng::Increment(amount) if amount > 0 => {
             let mut rng = current_rand.clone();
-            for _ in 0..amount {
-                rng.cycle();
-            }
+            rng.advance(amount);
             Some(FrameRng::Override(rng.seed()))
         },
         FrameRng::Increment(_) => None,

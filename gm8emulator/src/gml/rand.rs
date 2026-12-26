@@ -60,6 +60,19 @@ impl Random {
         self.0 = self.0.wrapping_mul(MULTIPLIER).wrapping_add(INCREMENT);
     }
 
+    /// Apply repeated GM8 cycles by doubling the step size on each iteration.
+    pub fn advance(&mut self, mut count: i32) {
+        let (mut mul, mut add) = (MULTIPLIER, INCREMENT);
+        while count > 0 {
+            if count & 1 != 0 {
+                self.0 = self.0.wrapping_mul(mul).wrapping_add(add);
+            }
+            add = add.wrapping_mul(mul.wrapping_add(1));
+            mul = mul.wrapping_mul(mul);
+            count >>= 1;
+        }
+    }
+
     /// Equivalent to GML random(n).
     ///
     /// Returns a random float between 0 and n (exclusive).
@@ -86,8 +99,25 @@ impl Random {
 
 // Makes a pseudorandom integer. Only used for seeding, such as in randomize().
 fn rand_int() -> i32 {
-    // TODO: Use uninit_array() and array_assume_init() when stabilized (will require v1.78.X+ tho)
-    let mut bytes = std::mem::MaybeUninit::<[u8; 4]>::uninit();
-    let _ = unsafe { getrandom::getrandom(&mut *bytes.as_mut_ptr()) };
-    i32::from_le_bytes(unsafe { bytes.assume_init() })
+    let mut bytes = [0; 4];
+    if let Err(error) = getrandom::getrandom(&mut bytes) {
+        eprintln!("Could not generate game seed ({error}), using seed 0");
+        return 0;
+    }
+    i32::from_le_bytes(bytes)
+}
+
+#[test]
+fn advance_matches_individual_cycles() {
+    for seed in [i32::MIN, 0, 12345, i32::MAX] {
+        for count in [-1, 0, 1, 2, 63, 65537] {
+            let mut expected = Random::with_seed(seed);
+            let mut actual = expected.clone();
+            for _ in 0..count {
+                expected.cycle();
+            }
+            actual.advance(count);
+            assert_eq!(actual.seed(), expected.seed());
+        }
+    }
 }

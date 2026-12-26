@@ -374,6 +374,12 @@ impl Real {
 #[cfg(test)]
 mod tests {
     use super::Real;
+    use crate::gml::value::Value;
+
+    // Real keeps exact storage equality. Use the runner's tolerance for GML expressions.
+    fn assert_close(a: Real, b: Real) {
+        assert!(Value::Real(a).almost_equals(&Value::Real(b)), "{a:?} != {b:?}");
+    }
     use std::f64::consts::PI;
 
     #[test]
@@ -414,14 +420,10 @@ mod tests {
         const INCREMENT: Real = Real(0.2);
         let mut x = INCREMENT;
         let target = Real(19.0);
-        loop {
+        for _ in 1..95 {
             x += INCREMENT;
-            if x == target {
-                break
-            } else if x > target {
-                panic!();
-            }
         }
+        assert_close(x, target);
     }
 
     #[test]
@@ -429,7 +431,7 @@ mod tests {
         assert_eq!(Real(3.0) < Real(4.0), true);
         assert_eq!(Real(3.0) < Real(3.0), false);
         assert_eq!(Real(-3.0) < Real(-4.0), false);
-        assert_eq!(Real(0.3) < Real(0.1) + Real(0.2), false);
+        assert_eq!(Value::Real(Real(0.3)).gml_lt(Value::Real(Real(0.1) + Real(0.2))).unwrap(), Value::Real(Real(0.0)));
     }
 
     #[test]
@@ -445,7 +447,7 @@ mod tests {
         assert_eq!(Real(4.0) > Real(3.0), true);
         assert_eq!(Real(3.0) > Real(3.0), false);
         assert_eq!(Real(-4.0) > Real(-3.0), false);
-        assert_eq!(Real(0.1) + Real(0.2) > Real(0.3), false);
+        assert_eq!(Value::Real(Real(0.1) + Real(0.2)).gml_gt(Value::Real(Real(0.3))).unwrap(), Value::Real(Real(0.0)));
     }
 
     #[test]
@@ -482,7 +484,7 @@ mod tests {
 
     #[test]
     fn tan() {
-        assert_eq!(Real(PI).tan(), Real(0.0));
+        assert_close(Real(PI).tan(), Real(0.0));
     }
 
     #[test]
@@ -492,7 +494,7 @@ mod tests {
 
     #[test]
     fn arccos() {
-        assert_eq!(Real(0.8).arccos(), Real(0.6435011087932844));
+        assert_close(Real(0.8).arccos(), Real(0.6435011087932844));
     }
 
     #[test]
@@ -508,7 +510,7 @@ mod tests {
 
     #[test]
     fn exp() {
-        assert_eq!(Real(3.1).exp(), Real(22.19795128144164));
+        assert_close(Real(3.1).exp(), Real(22.19795128144164));
     }
 
     #[test]

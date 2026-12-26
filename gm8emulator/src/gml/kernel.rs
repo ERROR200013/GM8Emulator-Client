@@ -3946,7 +3946,7 @@ impl Game {
                 self.rand.set_seed(seed);
                 return Ok(Default::default());
             } else {
-                return Err(gml::Error::ReplayError("randomize".into()));
+                return Err(gml::Error::ReplayError(format!("RNG desync: unexpected randomize call, current seed {}", self.rand.seed())));
             }
         }
         match self.play_type {

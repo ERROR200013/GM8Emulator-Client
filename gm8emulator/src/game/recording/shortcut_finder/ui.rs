@@ -34,7 +34,9 @@ impl ShortcutFinderState {
         record_settings: &mut RecordSettings,
         client_settings: &ClientSettings,
         shortcut_playback_progress: Option<(usize, usize)>,
+        replay_edit_rev: u64,
     ) -> ShortcutUiAction {
+        self.discard_stale_scan(replay_edit_rev);
         if !record_settings.shortcut_finder_open {
             return ShortcutUiAction::None;
         }
@@ -169,6 +171,9 @@ impl ShortcutFinderState {
                     ShortcutGoalMode::CustomPoint(gx, gy) => {
                         format!("{} ({}, {})", tr(lang, "Point", "Точка"), gx, gy)
                     },
+            ShortcutGoalMode::ShotBarrier { .. } => "Destructible barrier".into(),
+                    ShortcutGoalMode::SwitchContact { channel, .. } => format!("Switch {channel}"),
+                    ShortcutGoalMode::WarpDestination { from, to, .. } => format!("{} -> {}", from, to),
                     ShortcutGoalMode::SpecificEntry { bbox, .. } => {
                         format!("{} ({}, {})", tr(lang, "Entry: Up", "Вход: Вверх"), (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
                     },
@@ -219,6 +224,7 @@ impl ShortcutFinderState {
                                     tr(lang, "Warp", "Варп")
                                 };
                                 let lbl = format!("[{}] {} (#{}, {:.0}, {:.0})", label, w.name, w.object_index, w.center.0, w.center.1);
+                                let lbl = if let Some(to) = w.destination_room { format!("{} -> {}", lbl, to) } else { lbl };
                                 let mode = w.goal_mode(an.room_id);
                                 if frame.selectable_config(&lbl).selected(self.config.goal_mode == mode).build() {
                                     self.config.goal_mode = mode;
@@ -270,6 +276,22 @@ impl ShortcutFinderState {
                         "Left-click anywhere in the Game window to set the target point (or snap to a warp/object). Right-click/Esc cancels.",
                         "ЛКМ в окне игры задаёт точку цели (или прилипает к варпу/объекту). ПКМ/Esc — отмена.",
                     ));
+                }
+
+                // Keep intentionally chosen points. A point above a spike and a room
+                // exit are distinct goals even if the room contains only one warp.
+                if !self.is_scanning() && matches!(self.config.goal_mode, ShortcutGoalMode::CustomPoint(..)) {
+                    if let Some(an) = &self.last_analysis {
+                        if an.room_id == game.room.id {
+                            if let [warp] = an.warps_and_exits.as_slice() {
+                                frame.text(tr(lang, "Target: point, not the warp.", "Цель: точка, не варп."));
+                                frame.same_line();
+                                if frame.small_button(format!("{}##sf_target_warp", tr(lang, "Target warp", "Выбрать варп"))) {
+                                    self.config.goal_mode = warp.goal_mode(an.room_id);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Waypoints bar
@@ -694,7 +716,8 @@ impl ShortcutFinderState {
                         }
 
                         let state_matches =
-                            config.current_frame == sol.anchor_frame && game.room.id == sol.anchor_room;
+                            self.scan_revision == Some(replay_edit_rev)
+                            && config.current_frame == sol.anchor_frame && game.room.id == sol.anchor_room;
                         if !state_matches {
                             frame.text_colored(
                                 [1.0, 0.45, 0.35, 1.0],
@@ -751,6 +774,7 @@ impl ShortcutFinderState {
                             action = ShortcutUiAction::UsePath {
                                 steps: sol.input_steps.clone(),
                                 start_room: sol.anchor_room,
+                                scan_revision: replay_edit_rev,
                             };
                         }
                         use_col.end();
@@ -839,6 +863,7 @@ impl ShortcutFinderState {
                         action = act;
                     }
                 } else if let Some(rescan) = trigger_scan {
+                    self.scan_revision = Some(replay_edit_rev);
                     self.start_scan(
                         game,
                         game_renderer_state,

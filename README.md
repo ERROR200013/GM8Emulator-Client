@@ -121,6 +121,12 @@ To run the unit test suites:
 cargo +stable test --release -p gm8emulator --bin gm8emulator -- game::
 ```
 
+The standard suite skips the two FFmpeg integration tests. To test MP4/MKV export and Ogg audio decoding, put FFmpeg on your `PATH` (with libx264, AAC, FLAC and libvorbis encoders), then run:
+
+```powershell
+cargo +stable test --release -p gm8emulator --bin gm8emulator -- ::ffmpeg_ --ignored
+```
+
 ---
 
 ## Quick Usage Guide

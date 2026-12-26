@@ -1541,7 +1541,7 @@ pub(super) fn smooth_steps_real_engine(
         for (fi, &mask) in cand.iter().enumerate() {
             let (frame, next_held) = build_frame_from_mask(held, mask, vks, initial_mouse_pos);
             held = next_held;
-            if !step_sim_frame(game, &frame) {
+            if !step_goal_frame(game, &frame, classifier, record_settings, analysis, goal_mode, lang) {
                 return None;
             }
             classifier.ensure_classified_with(
@@ -1659,7 +1659,7 @@ pub(super) fn eval_shave_cand(
         }
         let (frame, next_held) = build_frame_from_mask(held, mask, vks, initial_mouse_pos);
         held = next_held;
-        if !step_sim_frame(game, &frame) {
+        if !step_goal_frame(game, &frame, classifier, record_settings, analysis, goal_mode, lang) {
             return None;
         }
         classifier.ensure_classified_with(

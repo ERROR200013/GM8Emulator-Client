@@ -7,6 +7,20 @@ use crate::{
     types::ID,
 };
 
+// A per-thread, test-only trace for comparing surrogate collisions with
+// the actual replay. Completely absent from the shipped executable.
+#[cfg(test)]
+thread_local! {
+    static COLLISION_TRACE: std::cell::RefCell<Option<Vec<(i32,i32,f64,f64,f64,f64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn trace_next_collision_frame() { COLLISION_TRACE.with(|c| *c.borrow_mut() = Some(Vec::new())); }
+#[cfg(test)]
+pub(crate) fn finish_collision_trace() -> Vec<(i32,i32,f64,f64,f64,f64)> {
+    COLLISION_TRACE.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
 impl Game {
     /// Runs an event for all objects which hold the given event.
     /// If no "other" instance is provided, "self" will be used as "other". This is what GM8 tends to do.
@@ -636,6 +650,16 @@ impl Game {
                             // If either instance is solid, move both back to their previous positions
                             let inst1 = self.room.instance_list.get(instance);
                             let inst2 = self.room.instance_list.get(target);
+                            #[cfg(test)]
+                            COLLISION_TRACE.with(|c| {
+                                if let Some(trace) = c.borrow_mut().as_mut() {
+                                    if trace.len()<96 {
+                                        trace.push((inst1.object_index.get(),inst2.object_index.get(),
+                                            inst1.x.get().into_inner(),inst1.y.get().into_inner(),
+                                            inst2.x.get().into_inner(),inst2.y.get().into_inner()));
+                                    }
+                                }
+                            });
                             if inst1.solid.get() || inst2.solid.get() {
                                 for inst in [inst1, inst2] {
                                     inst.x.set(inst.xprevious.get());

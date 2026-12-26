@@ -1334,6 +1334,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FFmpeg with libvorbis; run the optional FFmpeg integration tests"]
     fn ffmpeg_ogg_decode_fallback_and_videodump_av_sync() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("opengmk_ogg_{}", nanos));

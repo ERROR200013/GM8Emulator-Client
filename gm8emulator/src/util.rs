@@ -1,3 +1,5 @@
+pub(crate) mod packed_file;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     ops::{Deref, DerefMut},

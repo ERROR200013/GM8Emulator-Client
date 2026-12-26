@@ -946,7 +946,15 @@ impl SurrogatePhysics {
                     vjump_mult = 1.0;
                 }
                 let (has_djump, jump2_v) = if sv3 < sv2 - 1.5 {
-                    (true, sv3 - gravity)
+                    // A pool may write the double-jump velocity again *after*
+                    // displacement. In that case the displacement, not the
+                    // end-of-frame velocity, already includes gravity.
+                    let dy = (frames[3].1 - frames[2].1) * sign;
+                    let wet = analysis.static_waters.iter().any(|&(_, [l,t,r,b])| {
+                        let (x,y) = (gm8_round(frames[3].0), gm8_round(frames[3].1));
+                        x + rel[2] >= l && x + rel[0] <= r && y + rel[3] >= t && y + rel[1] <= b
+                    });
+                    (true, if wet && (dy - sv3 - gravity).abs() < 1e-5 { dy - gravity } else { sv3 - gravity })
                 } else {
                     (false, 0.0)
                 };
@@ -1450,7 +1458,7 @@ impl FastSurrogatePlanner {
                 }
                 moving
             },
-            ShortcutGoalMode::SpecificEntry { .. } => return None,
+            ShortcutGoalMode::ShotBarrier{..} | ShortcutGoalMode::SwitchContact { .. } | ShortcutGoalMode::SpecificEntry { .. } | ShortcutGoalMode::WarpDestination { .. } => return None,
             ShortcutGoalMode::RoomEdge(_) | ShortcutGoalMode::CustomPoint(_, _) => false,
         };
         if analysis.moving_hazard_count > 0
@@ -1486,7 +1494,7 @@ impl FastSurrogatePlanner {
                         default_goal_label = format!("{}: {}", tr(lang, "Warp", "Варп"), w.name);
                     }
                 },
-                ShortcutGoalMode::SpecificEntry { .. } => return None,
+                ShortcutGoalMode::ShotBarrier{..} | ShortcutGoalMode::SwitchContact { .. } | ShortcutGoalMode::SpecificEntry { .. } | ShortcutGoalMode::WarpDestination { .. } => return None,
                 ShortcutGoalMode::SpecificObject(target_oid) => {
                     let mut it = game.room.instance_list.iter_by_drawing();
                     while let Some(h) = it.next(&game.room.instance_list) {

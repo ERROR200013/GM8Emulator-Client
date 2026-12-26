@@ -179,13 +179,14 @@ impl VideoCaptureConfig {
         std::fs::create_dir_all(&parent_dir)
             .map_err(|e| format!("Failed to create video output folder '{}': {}", parent_dir.display(), e))?;
 
-        let pid = std::process::id();
-        let temp_video_path = parent_dir.join(format!(".opengmk_vtmp_{}.{}", pid, format.extension()));
+        // A failed export's streams are recoverable even after another capture starts.
+        let capture_id = video_temp_id()?;
+        let temp_video_path = parent_dir.join(format!(".opengmk_vtmp_{}.{}", capture_id, format.extension()));
         let audio_ext = match format {
             VideoFormat::Mp4 => "m4a",
             VideoFormat::Mkv => "flac",
         };
-        let temp_audio_path = parent_dir.join(format!(".opengmk_atmp_{}.{}", pid, audio_ext));
+        let temp_audio_path = parent_dir.join(format!(".opengmk_atmp_{}.{}", capture_id, audio_ext));
 
         Ok(Self {
             ffmpeg_bin,
@@ -500,10 +501,46 @@ impl ActiveVideoRecorder {
     }
 }
 
-pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> {
-    if let Some(parent) = cfg.output_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn video_temp_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("Failed to create a temporary video name: {}", e))?;
+    Ok(hex::encode(bytes))
+}
+
+fn publish_video_mux(
+    cfg: &VideoCaptureConfig,
+    mux: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let parent = cfg.output_path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {}", parent.display(), e))?;
+    // Use the real container extension so FFmpeg can still infer the muxer.
+    let staged = parent.join(format!(".opengmk_mux_{}.{}", video_temp_id()?, cfg.format.extension()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)
+        .map_err(|e| format!("Cannot create {}: {}", staged.display(), e))?;
+    let result = mux(&staged).and_then(|()| {
+        if std::fs::metadata(&staged).map_err(|e| e.to_string())?.len() == 0 {
+            return Err("FFmpeg produced an empty output file".to_owned());
+        }
+        // Same-directory rename replaces the destination only after a complete mux.
+        std::fs::rename(&staged, &cfg.output_path)
+            .map_err(|e| format!("Cannot replace {}: {}", cfg.output_path.display(), e))
+    });
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("{}; capture streams retained at {} and {}", e,
+            cfg.temp_video_path.display(), cfg.temp_audio_path.display()));
     }
+    let _ = std::fs::remove_file(&cfg.temp_video_path);
+    let _ = std::fs::remove_file(&cfg.temp_audio_path);
+    Ok(cfg.output_path.clone())
+}
+
+pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> {
+    publish_video_mux(cfg, |path| mux_to_path(cfg, path))
+}
+
+fn mux_to_path(cfg: &VideoCaptureConfig, path: &std::path::Path) -> Result<(), String> {
     let mut cmd = Command::new(&cfg.ffmpeg_bin);
     cmd.arg("-y")
         .arg("-i")
@@ -515,7 +552,7 @@ pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> 
     if cfg.format == VideoFormat::Mp4 {
         cmd.arg("-movflags").arg("+faststart");
     }
-    cmd.arg(&cfg.output_path)
+    cmd.arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -525,16 +562,12 @@ pub fn run_video_audio_mux(cfg: &VideoCaptureConfig) -> Result<PathBuf, String> 
         cmd.creation_flags(0x0800_0000);
     }
 
-    let output = cmd.output();
-    let _ = std::fs::remove_file(&cfg.temp_video_path);
-    let _ = std::fs::remove_file(&cfg.temp_audio_path);
-
-    let out = output.map_err(|e| format!("Failed to launch FFmpeg muxer: {}", e))?;
+    let out = cmd.output().map_err(|e| format!("Failed to launch FFmpeg muxer: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("FFmpeg mux failed ({}): {}", out.status, stderr.trim()));
     }
-    Ok(cfg.output_path.clone())
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3107,6 +3140,15 @@ impl Game {
         }
     }
 
+    fn unused_rng_event(&self) -> Option<String> {
+        self.stored_events.iter().find_map(|ev| match ev {
+            replay::Event::Randomize(seed) => Some(format!(
+                "RNG desync: unused randomize event with seed {seed}, current seed {}", self.rand.seed()
+            )),
+            _ => None,
+        })
+    }
+
     pub fn set_input_from_frame(&mut self, frame: &crate::game::replay::Frame) {
         for ev in frame.events.iter() {
             self.stored_events.push_back(ev.clone());
@@ -3115,7 +3157,7 @@ impl Game {
         if let Some(seed) = &frame.new_seed {
             match seed {
                 FrameRng::Override(new_seed) => self.rand.set_seed(*new_seed),
-                FrameRng::Increment(count) => for _ in 0..*count { self.rand.cycle(); },
+                FrameRng::Increment(count) => self.rand.advance(*count),
             }
         }
 
@@ -3165,7 +3207,7 @@ impl Game {
         let mut clean_state = true;
         if start_save_path.is_some() {
             let mut save_buffer = savestate::Buffer::new();
-            match SaveState::from_file(start_save_path.unwrap(), &mut save_buffer) {
+            match SaveState::from_file_for_game(start_save_path.unwrap(), &mut save_buffer, &self) {
                 Ok(state) => {
                     let (rep, ren) = state.clone().load_into(&mut self);
                     if !replay.contains_part(&rep) {
@@ -3434,6 +3476,12 @@ impl Game {
                     self.load_gm_save(path)?
                 },
                 None => (),
+            }
+
+            if !finished_replay {
+                if let Some(error) = self.unused_rng_event() {
+                    break Err(format!("Frame {frame_count}: {error}").into());
+                }
             }
 
             // exit if X pressed
@@ -4138,6 +4186,38 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn mux_publish_keeps_recoverable_files_until_success() {
+        let root = std::env::temp_dir().join(format!("opengmk_mux_test_{}", super::video_temp_id().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let cfg = VideoCaptureConfig {
+            ffmpeg_bin: root.join("missing-ffmpeg"), output_path: root.join("out.mp4"),
+            temp_video_path: root.join("video.mp4"), temp_audio_path: root.join("audio.m4a"),
+            format: VideoFormat::Mp4, stop_at_frame: None, auto_close_when_done: false,
+        };
+        std::fs::write(&cfg.output_path, b"old video").unwrap();
+        std::fs::write(&cfg.temp_video_path, b"video stream").unwrap();
+        std::fs::write(&cfg.temp_audio_path, b"audio stream").unwrap();
+        assert!(run_video_audio_mux(&cfg).is_err()); // failed to launch
+        assert!(super::publish_video_mux(&cfg, |path| {
+            assert_ne!(path, cfg.output_path);
+            std::fs::write(path, b"partial mux").unwrap();
+            Err("mux failed".into())
+        }).is_err());
+        assert!(super::publish_video_mux(&cfg, |_| Ok(())).is_err()); // empty output
+        assert_eq!(std::fs::read(&cfg.output_path).unwrap(), b"old video");
+        assert_eq!(std::fs::read(&cfg.temp_video_path).unwrap(), b"video stream");
+        assert_eq!(std::fs::read(&cfg.temp_audio_path).unwrap(), b"audio stream");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+        assert_eq!(super::publish_video_mux(&cfg, |path| {
+            std::fs::write(path, b"complete mux").map_err(|e| e.to_string())
+        }).unwrap(), cfg.output_path);
+        assert_eq!(std::fs::read(&cfg.output_path).unwrap(), b"complete mux");
+        assert!(!cfg.temp_video_path.exists() && !cfg.temp_audio_path.exists());
+        std::fs::remove_file(&cfg.output_path).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
     fn video_encoder_args_use_sharp_integer_scaling_and_high_quality() {
         let dummy_cfg = |fmt: VideoFormat, ext: &str| VideoCaptureConfig {
             ffmpeg_bin: PathBuf::from("ffmpeg"),
@@ -4222,7 +4302,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FFmpeg with libx264, AAC and FLAC; run the optional FFmpeg integration tests"]
     fn ffmpeg_end_to_end_encodes_and_muxes_both_mp4_and_mkv() {
+        // Match the recorder: closing a temporary console can interrupt an encoder on Windows.
+        let encoder = |cfg: &VideoCaptureConfig| {
+            let mut cmd = Command::new(&cfg.ffmpeg_bin);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd
+        };
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("opengmk_fftest_{}", nanos));
         std::fs::create_dir_all(&root).unwrap();
@@ -4243,7 +4334,7 @@ mod tests {
                     VideoEncoderBackend::Libx264
                 };
 
-                let mut vcmd = Command::new(&cfg.ffmpeg_bin);
+                let mut vcmd = encoder(&cfg);
                 vcmd.args(build_video_encoder_args_with_backend(&cfg, w, h, backend))
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -4259,7 +4350,7 @@ mod tests {
                 drop(vchild.stdin.take());
                 assert!(vchild.wait().unwrap().success());
 
-                let mut acmd = Command::new(&cfg.ffmpeg_bin);
+                let mut acmd = encoder(&cfg);
                 acmd.args([
                     "-y",
                     "-f",

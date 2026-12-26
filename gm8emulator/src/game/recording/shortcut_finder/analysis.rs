@@ -188,6 +188,19 @@ impl GuidanceField {
 
 
 impl RoomAnalysis {
+    // The full-room controller forces the dot mask until the player touches the switch.
+    pub(super) fn neon_dot_controls(&self) -> Option<(i32, &DetectedObjectTarget)> {
+        if self.player_bbox_rel != [0, 0, 1, 1] || self.mechanics.len() != 2 {
+            return None;
+        }
+        let controller = self.mechanics.iter().find(|m| {
+            m.name.eq_ignore_ascii_case("o_change") && m.bbox[0] <= 0 && m.bbox[1] <= 0
+                && m.bbox[2] >= self.room_w - 1 && m.bbox[3] >= self.room_h - 1
+        })?;
+        let switch = self.mechanics.iter().find(|m| m.name.eq_ignore_ascii_case("o_neonSwitcher"))?;
+        Some((controller.object_index, switch))
+    }
+
     pub fn analyze(
         game: &mut Game,
         game_renderer_state: &RendererState,
@@ -292,6 +305,11 @@ impl RoomAnalysis {
                 .map(|o| o.name.decode(game.encoding).into_owned())
                 .unwrap_or_else(|| format!("obj_{}", oid));
             let lname = obj_name.to_ascii_lowercase();
+            // A programmed one-way platform may spend its first 30+ ticks
+            // at rest. Do not rasterize that first position as permanent.
+            if lname=="movingcourseplatform" || lname=="turningplatform" {
+                baseline_moving_ids.insert(iid);
+            }
 
             if !captured_player_bbox && (Some(oid) == primary_player_id || cat == HitboxCategory::Player) {
                 let pmask = resolve_player_mask_sprite(game, inst, classifier, record_settings.player_mask_override);
@@ -325,7 +343,8 @@ impl RoomAnalysis {
                 || inst.hspeed.get().into_inner().abs() > 1e-4
                 || inst.vspeed.get().into_inner().abs() > 1e-4;
 
-            if cat == HitboxCategory::Hazard {
+            let known_platform = is_platform_object_or_child(game, oid);
+            if cat == HitboxCategory::Hazard && !known_platform {
                 if is_moving {
                     moving_hazard_count += 1;
                 } else if let Some(b) = bbox_opt {
@@ -375,7 +394,7 @@ impl RoomAnalysis {
                         .any(|p| crate::game::recording::overlay::is_jump_refresher_name(p)));
             let matches_platform = !inst.solid.get()
                 && !is_warp
-                && (is_platform_object_name(&lname) || parent_names.iter().any(|p| is_platform_object_name(p)));
+                && known_platform;
 
             if matches_refresher {
                 if let Some(b) = bbox_opt {
@@ -393,8 +412,7 @@ impl RoomAnalysis {
                 }
             } else if !is_moving && !inst.solid.get() && !is_warp && cat != HitboxCategory::Solid && in_room_env {
                 if let Some(b) = bbox_opt {
-                    let matches_water = classify_water_object_name(&lname)
-                        .or_else(|| parent_names.iter().find_map(|p| classify_water_object_name(p)));
+                    let matches_water = water_kind(&lname, &parent_names);
                     let matches_vine = classify_vine_object_name_full(&lname)
                         .or_else(|| parent_names.iter().find_map(|p| classify_vine_object_name_full(p)));
                     let matches_grav = classify_grav_arrow_object_name(&lname)
@@ -444,7 +462,20 @@ impl RoomAnalysis {
                 let near_room = b[2] >= -16 && b[0] <= room_w + 16 && b[3] >= -16 && b[1] <= room_h + 16;
                 let fullscreen_overlay = (b[2] - b[0]) >= (room_w * 3) / 4 && (b[3] - b[1]) >= (room_h * 3) / 4;
                 if in_room || (is_warp && near_room) {
+                    // The neon warp destroys the player before room_goto. Its roomTo
+                    // is authoritative only outside the game's randomizer mode.
+                    let fixed_neon = lname == "o_neonwarp" && game.compiler.find_field_id(b"NARNG_mode")
+                        .and_then(|id| game.globals.fields.get(&id)?.get(0))
+                        .is_some_and(|mode| !mode.is_truthy());
+                    let destination_room = if is_warp && (matches!(lname.as_str(), "warpinvisible" | "owarp") || fixed_neon) {
+                        game.compiler.find_field_id(b"roomTo").and_then(|id| {
+                            let fields = inst.fields.borrow();
+                            let room = fields.get(&id)?.get(0)?.as_real()?.to_i32();
+                            (room != game.room.id && game.assets.rooms.get_asset(room).is_some()).then_some(room)
+                        })
+                    } else { None };
                     let target = DetectedObjectTarget {
+                        destination_room,
                         object_index: oid,
                         name: obj_name,
                         bbox: b,
@@ -490,12 +521,8 @@ impl RoomAnalysis {
             .assets
             .objects
             .iter()
-            .map(|slot| {
-                slot.as_ref().is_some_and(|obj| {
-                    let name = obj.name.decode(game.encoding).to_ascii_lowercase();
-                    is_platform_object_name(&name)
-                })
-            })
+            .enumerate()
+            .map(|(id, slot)| slot.is_some() && is_platform_object_or_child(game, id as i32))
             .collect();
         let refresher_obj_flags: Vec<bool> = game
             .assets
@@ -974,6 +1001,7 @@ pub fn has_local_hazard(analysis: &RoomAnalysis, x: f64, y: f64) -> bool {
 }
 
 pub(super) struct FastStepInfo {
+    pub(super) hspeed: f64,
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) vspeed: f64,
@@ -1030,6 +1058,7 @@ pub(super) fn fast_step_check(
         }
     }
     Some(FastStepInfo {
+        hspeed: p_inst.hspeed.get().into_inner(),
         x: p_inst.x.get().into_inner(),
         y: p_inst.y.get().into_inner(),
         vspeed: p_inst.vspeed.get().into_inner(),
@@ -1146,6 +1175,9 @@ pub(super) fn check_goal_fast(
     let [pl, pt, pr, pb] = player_bbox?;
 
     match goal_mode {
+        ShortcutGoalMode::ShotBarrier{room_id,oid,iid,..} => (room_id==game.room.id && !combat_brute::barrier_present(game,oid,iid)).then(||"Barrier cleared".into()),
+        ShortcutGoalMode::SwitchContact{room_id,channel,..} => (room_id==game.room.id && native_switch_on(game,channel)==Some(true)).then(||format!("Switch {channel}")),
+        ShortcutGoalMode::WarpDestination { .. } => None, // only the native room change counts
         ShortcutGoalMode::SpecificEntry { .. } => specific_entry_contact(game, analysis, goal_mode, [pl, pt, pr, pb], lang),
         ShortcutGoalMode::RoomEdge(dir) => {
             let hit = match dir {
@@ -1194,11 +1226,24 @@ fn is_hub_non_transition_name(lname: &str) -> bool {
 
 pub(super) fn is_up_activated_entry_name(lname: &str) -> bool {
     lname.eq_ignore_ascii_case("ohubteleporter") || lname.eq_ignore_ascii_case("ohublockdoor")
+        || lname.eq_ignore_ascii_case("warpdoor")
 }
 
 impl DetectedObjectTarget {
+    pub(super) fn bind_passive_goal(&self, room_id: i32, requested: ShortcutGoalMode) -> ShortcutGoalMode {
+        if self.name.eq_ignore_ascii_case("oWarp") && self.destination_room.is_some()
+            && (requested == ShortcutGoalMode::Auto || requested == ShortcutGoalMode::SpecificObject(self.object_index))
+        {
+            self.goal_mode(room_id)
+        } else {
+            requested
+        }
+    }
+
     pub(super) fn goal_mode(&self, room_id: i32) -> ShortcutGoalMode {
-        if is_up_activated_entry_name(&self.name) {
+        if let Some(to) = self.destination_room {
+            ShortcutGoalMode::WarpDestination { from: room_id, to, object_index: self.object_index }
+        } else if is_up_activated_entry_name(&self.name) {
             ShortcutGoalMode::SpecificEntry { room_id, object_index: self.object_index, bbox: self.bbox }
         } else {
             ShortcutGoalMode::SpecificObject(self.object_index)
@@ -1208,6 +1253,82 @@ impl DetectedObjectTarget {
 
 fn bbox_overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+/// A delayed trap can be stationary today and start moving on its next native
+/// alarm. Only treat a triggered, finite instance timer as a settleable cascade.
+pub(super) fn pending_native_traps(game:&Game, selected:Option<i32>)->bool{
+    let Some(key)=game.compiler.find_field_id(b"trg")else{return false;};
+    let mut it=game.room.instance_list.iter_by_drawing();
+    while let Some(h)=it.next(&game.room.instance_list){
+        let i=game.room.instance_list.get(h);
+        let alarm=i.alarms.borrow().iter().any(|(k,n)|(*k==0 || *k==1) && (1..=160).contains(n));
+        let fields=i.fields.borrow();
+        let Some(c)=fields.get(&key).and_then(|f|f.get(0)).and_then(|v|v.as_real()).map(|r|r.to_i32())else{continue;};
+        if selected.is_some_and(|s|s!=c) || native_switch_on(game,c)!=Some(true){continue;}
+        let Some(o)=game.assets.objects.get_asset(i.object_index.get())else{continue;};
+        let name=o.name.decode(game.encoding).to_ascii_lowercase();
+        // StretchSpike changes its mask and velocity in Step, without an
+        // alarm. The native phase advances after both axes have settled.
+        if name.starts_with("stretchspike") && (i.hspeed.get().into_inner().abs()>1e-4 ||
+            i.vspeed.get().into_inner().abs()>1e-4 ||
+            game.compiler.find_field_id(b"a").and_then(|id|fields.get(&id)?.get(0)?.as_real().map(|n|n.to_i32())).unwrap_or(0)==0) {
+            return true;
+        }
+        if alarm && (name.starts_with("trapspike") || name=="colgimmick"){return true;}
+    }
+    false
+}
+
+pub(super) fn native_switch_on(game:&Game, channel:i32) -> Option<bool> {
+    let fid=game.compiler.find_field_id(b"trigger")?;
+    Some(game.globals.fields.get(&fid)?.get(u32::try_from(channel).ok()?)?.as_real()?.to_i32()!=0)
+}
+pub(super) fn native_switch_stages(game:&Game) -> Vec<ShortcutGoalMode> {
+    let Some(trg)=game.compiler.find_field_id(b"trg") else {return Vec::new()};
+    if game.compiler.find_field_id(b"trigger").is_none(){return Vec::new();}
+    let mut switches=Vec::new();
+    let mut traps=std::collections::BTreeSet::new();
+    let mut it=game.room.instance_list.iter_by_drawing();
+    while let Some(h)=it.next(&game.room.instance_list) {
+        let i=game.room.instance_list.get(h);
+        let Some(o)=game.assets.objects.get_asset(i.object_index.get()) else {continue};
+        let name=o.name.decode(game.encoding).to_ascii_lowercase();
+        let button=matches!(name.as_str(),"switch"|"triggercollision"|"triggercollisionneedkey");
+        // Triggered solid platforms can have multiple legs, each controlled by
+        // a different native channel; registering just "trg" forgets leg 2+.
+        if name=="colgimmick" {
+            let fields=i.fields.borrow();
+            for key in [b"trg".as_slice(),b"trg2"]{
+                if let Some(id)=game.compiler.find_field_id(key).and_then(|id|fields.get(&id)?.get(0)?.as_real().map(|n|n.to_i32())){
+                    traps.insert(id);
+                }
+            }
+            continue;
+        }
+        if name=="movetrapblock" {
+            let f=i.fields.borrow();
+            for k in 1..=9 {
+                let key=if k==1 {Some(trg)} else {game.compiler.find_field_id(format!("trg{k}").as_bytes())};
+                if let Some(c)=key.and_then(|id|f.get(&id)).and_then(|v|v.get(0)).and_then(|v|v.as_real().map(|n|n.to_i32())) {
+                    if c>0 {traps.insert(c);}
+                }
+            }
+            continue;
+        }
+        if !button && !name.starts_with("trapspike") && !name.starts_with("trapicespike")
+            && !name.starts_with("stretchspike") && !name.starts_with("spikemove"){continue;}
+        let Some(channel)=i.fields.borrow().get(&trg).and_then(|f| f.get(0)).and_then(|v|v.as_real().map(|n|n.to_i32())) else {continue;};
+        if !button {traps.insert(channel); continue;}
+        if native_switch_on(game,channel)!=Some(false){continue;}
+        let mask=if i.mask_index.get()>=0{i.mask_index.get()}else{i.sprite_index.get()};
+        if let Some(bb)=compute_gm8_bbox_i32(i,game.assets.sprites.get_asset(mask).map(|s|s.as_ref())) {
+            switches.push((channel,bb));
+        }
+    }
+    switches.sort_unstable(); switches.dedup_by_key(|s|s.0);
+    switches.into_iter().filter(|(c,_)|traps.contains(c)).map(|(channel,bbox)|
+        ShortcutGoalMode::SwitchContact{room_id:game.room.id,channel,bbox}).collect()
 }
 
 fn specific_entry_contact(game: &Game, analysis: &RoomAnalysis, mode: ShortcutGoalMode, player: [i32; 4], lang: Language) -> Option<String> {
@@ -1237,6 +1358,7 @@ pub(super) fn goal_has_up_activated_entry(analysis: &RoomAnalysis, mode: Shortcu
 }
 
 pub(super) fn is_warp_object_name(lname: &str) -> bool {
+    if lname == "warping" { return false; }
     if is_hub_non_transition_name(lname)
         || lname.contains("spike")
         || lname.contains("killer")
@@ -1293,6 +1415,15 @@ pub(super) fn contains_lock_not_block(lname: &str) -> bool {
         }
     }
     false
+}
+
+// A themed water sprite can inherit a more specific jump rule from its parent.
+pub(super) fn water_kind(name: &str, parents: &[String]) -> Option<WaterKind> {
+    let own = classify_water_object_name(name);
+    if own == Some(WaterKind::Water1) && parents.iter().any(|p| p == "objwater2") {
+        return Some(WaterKind::Water2);
+    }
+    own.or_else(|| parents.iter().find_map(|p| classify_water_object_name(p)))
 }
 
 pub(super) fn classify_water_object_name(lname: &str) -> Option<WaterKind> {
@@ -1511,6 +1642,22 @@ pub(super) fn classify_env_effect_object_name(lname: &str) -> Option<EnvEffectKi
     }
 }
 
+pub(super) fn is_platform_object_or_child(game: &Game, oid: i32) -> bool {
+    let Some(obj) = game.assets.objects.get_asset(oid) else { return false };
+    let name = obj.name.decode(game.encoding).to_ascii_lowercase();
+    if is_platform_object_name(&name) || obj.parents.borrow().iter().any(|&parent| {
+        parent != oid && game.assets.objects.get_asset(parent).is_some_and(|o|
+            is_platform_object_name(&o.name.decode(game.encoding).to_ascii_lowercase()))
+    }) {
+        return true;
+    }
+    // Aisaka's object727 is a native one-way platform. Its generated object name
+    // and parent are not consistently identified by name in all room baselines.
+    oid == 727 && name == "object727" && obj.parent_index == 10 && obj.sprite_index == 468
+        && game.game_exe_path.file_stem().and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("I wanna be the Aisaka"))
+}
+
 pub(super) fn is_platform_object_name(lname: &str) -> bool {
     !lname.contains("spawner")
         && !lname.contains("controller")
@@ -1532,6 +1679,7 @@ pub(super) fn is_platform_object_name(lname: &str) -> bool {
 }
 
 pub(super) fn is_non_mechanic_object_name(lname: &str) -> bool {
+    if lname == "switcheffect" {return true;}
     lname.contains("save")
         || lname.contains("player")
         || lname.contains("spike")
@@ -1846,7 +1994,17 @@ pub(super) fn build_guidance_field(analysis: &RoomAnalysis, goal_mode: ShortcutG
             push_bbox_seeds(bb, &mut goal_seeds, &mut cell_cost);
             fallback_targets.push((cx as f32, cy as f32));
         },
-        ShortcutGoalMode::SpecificEntry { room_id, bbox, .. } => {
+        ShortcutGoalMode::WarpDestination { from, to, object_index } => {
+            if from == analysis.room_id {
+                for w in &analysis.warps_and_exits {
+                    if w.object_index == object_index && w.destination_room == Some(to) {
+                        push_bbox_seeds(w.bbox, &mut goal_seeds, &mut cell_cost);
+                        fallback_targets.push(w.center);
+                    }
+                }
+            }
+        },
+        ShortcutGoalMode::ShotBarrier { room_id, bbox, .. } | ShortcutGoalMode::SwitchContact { room_id, bbox, .. } | ShortcutGoalMode::SpecificEntry { room_id, bbox, .. } => {
             if room_id == analysis.room_id {
                 push_bbox_seeds(bbox, &mut goal_seeds, &mut cell_cost);
                 fallback_targets.push(((bbox[0] + bbox[2]) as f32 * 0.5, (bbox[1] + bbox[3]) as f32 * 0.5));
@@ -2214,7 +2372,31 @@ pub(super) fn run_gravity_aware_dijkstra_impl(
     dist
 }
 
+/// Check the outgoing room while the real collision masks still exist.
+/// After load_room only the destination id is available.
+pub(super) fn step_goal_frame(
+    game: &mut Game,
+    frame: &Frame,
+    classifier: &ObjectClassifier,
+    settings: &RecordSettings,
+    analysis: &RoomAnalysis,
+    goal: ShortcutGoalMode,
+    lang: Language,
+) -> bool {
+    step_with_transition(game, frame, |g, to| {
+        if matches!(goal, ShortcutGoalMode::SpecificObject(_) | ShortcutGoalMode::RoomEdge(_)) {
+            g.room.id != to && check_goal_in_same_room(g, classifier, settings.player_mask_override, analysis, goal, lang).is_some()
+        } else {
+            goal.accepts_transition(g.room.id, to)
+        }
+    })
+}
+
 pub(super) fn step_sim_frame(game: &mut Game, frame: &Frame) -> bool {
+    step_with_transition(game, frame, |_, _| true)
+}
+
+fn step_with_transition(game: &mut Game, frame: &Frame, accept: impl FnOnce(&Game, i32) -> bool) -> bool {
     game.input.mouse_step();
     game.set_input_from_frame(frame);
     game.replay_consume_events = false;
@@ -2222,6 +2404,11 @@ pub(super) fn step_sim_frame(game: &mut Game, frame: &Frame) -> bool {
     let mut fatal_restart = false;
     let res = match game.frame() {
         Ok(()) => match game.scene_change {
+            Some(SceneChange::Room(id)) if !accept(game, id) => {
+                game.scene_change = None;
+                fatal_restart = true;
+                Ok(())
+            },
             Some(SceneChange::Room(id)) => game.load_room(id),
             Some(SceneChange::Restart) | Some(SceneChange::End) => {
                 fatal_restart = true;
@@ -2314,6 +2501,9 @@ pub(super) fn check_goal_in_same_room(
     let [pl, pt, pr, pb] = player_bbox?;
 
     match goal_mode {
+        ShortcutGoalMode::ShotBarrier{room_id,oid,iid,..} => return (room_id==game.room.id && !combat_brute::barrier_present(game,oid,iid)).then(||"Barrier cleared".into()),
+        ShortcutGoalMode::SwitchContact{room_id,channel,..} => return (room_id==game.room.id && native_switch_on(game,channel)==Some(true)).then(||format!("Switch {channel}")),
+        ShortcutGoalMode::WarpDestination { .. } => return None,
         ShortcutGoalMode::SpecificEntry { .. } => {
             return specific_entry_contact(game, analysis, goal_mode, [pl, pt, pr, pb], lang);
         },

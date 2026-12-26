@@ -692,7 +692,7 @@ impl InputEditWindow {
         *info.record_trajectory_version = info.record_trajectory_version.wrapping_add(1);
 
         info.config.rerecords += 1;
-        info.config.save();
+        if let Some(error) = info.config.save() { *info.err_string = Some(error); }
 
         if let Some(target_override) = target_frame_override {
             info.record_history.truncate_after(min_edited_frame);

@@ -836,6 +836,10 @@ impl ObjectClassifier {
             }
 
             let parent_is_hazard = obj.parents.borrow().iter().any(|&p| {
+                // OpenGMK's identity set includes the object itself. Checking
+                // self here made any projectile named "bullet" its own supposed
+                // hazardous parent, even without any player collision events.
+                if p==idx as i32{return false;}
                 usize::try_from(p)
                     .ok()
                     .and_then(|u| names.get(u))
@@ -1240,7 +1244,13 @@ pub fn is_hazard_name(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("bulletblock")
+    // The triggered moving block is a GML solid platform, not a killing
+    // "trap". Its collision carries the player; freezing it as a static
+    // death region removes all possible landings after its alarm stops.
+    // These self-expiring background particles have no player collisions.
+    // Keep actual star shots, falling stars and enemy stars classified.
+    if matches!(lower.as_str(),"decostarll"|"decostarl"|"decostarm"|"decostars"|"decostarss"){return false;}
+    if lower == "movetrapblock" || lower == "bulletguarder" || lower.contains("bulletblock")
         || lower.contains("bullet_block")
         || lower.contains("bulletblocker")
         || lower.contains("shotblock")
@@ -1256,7 +1266,8 @@ pub fn is_hazard_name(name: &str) -> bool {
         "pellet", "fang", "claw", "lightning", "thunder", "shock", "poison", "acid", "bullet", "orb", "star", "shot",
         "skull", "apple", "fruit", "ghost", "bat", "skeleton", "turret", "cannon", "trap",
     ];
-    HAZARDS.iter().any(|kw| lower.contains(kw))
+    // "warpStart" is an entrance, not a star projectile. Preserve other hazard terms.
+    HAZARDS.iter().any(|kw| if *kw == "star" { lower.match_indices("star").any(|(i, _)| !lower[i+4..].starts_with('t')) } else { lower.contains(kw) })
 }
 
 fn is_player_projectile_name(name: &str) -> bool {
@@ -1307,7 +1318,7 @@ pub fn is_trigger_name(name: &str) -> bool {
 
 fn is_solid_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("bulletblock")
+    if lower == "bulletguarder" || lower.contains("bulletblock")
         || lower.contains("bullet_block")
         || lower.contains("bulletblocker")
         || lower.contains("shotblock")
@@ -3193,6 +3204,17 @@ mod tests {
     use crate::math::Real;
 
     #[test]
+    fn start_markers_are_not_star_hazards() {
+        for name in ["warpStart", "playerStart", "oRestartMarker", "bulletguarder"] {
+            assert!(!is_hazard_name(name));
+        }
+        for name in ["DecoStarLL","DecoStarL","DecoStarM","DecoStarS","DecoStarSS"] {assert!(!is_hazard_name(name));}
+        for name in ["star", "oFallingStar", "StarProjectile", "spikeStart"] {
+            assert!(is_hazard_name(name));
+        }
+    }
+
+    #[test]
     fn collider_mesh_extracts_merged_rects_and_edges() {
         let mut data = vec![false; 16];
         // 2x2 solid block at (1,1)..(3,3) inside 4x4 collider
@@ -3284,6 +3306,9 @@ mod tests {
         assert!(is_hazard_name("playerKiller"));
         assert!(is_hazard_name("cherry"));
         assert!(is_hazard_name("bossBullet"));
+        assert!(!is_hazard_name("Movetrapblock"));
+        assert!(is_solid_name("Movetrapblock"));
+        assert!(is_hazard_name("TrapSpikeUp"));
         assert!(is_player_projectile_name("playerBullet"));
     }
 

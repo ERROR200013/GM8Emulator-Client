@@ -363,8 +363,13 @@ impl Keybindings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(f) = File::create(path) {
-            let _ = bincode::serialize_into(f, self);
+        if let Err(e) = super::project_config_store::replace_with(path, |f| {
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(f);
+            bincode::serialize_into(&mut out, self).map_err(std::io::Error::other)?;
+            out.flush()
+        }) {
+            eprintln!("Warning: keybindings file was not saved to disk because of an error: {}", e);
         }
     }
 

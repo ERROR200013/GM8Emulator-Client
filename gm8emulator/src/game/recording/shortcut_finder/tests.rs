@@ -163,6 +163,7 @@ use super::*;
             warps_and_exits: vec![DetectedObjectTarget {
                 object_index: 10,
                 name: "objWarp".to_owned(),
+                destination_room: None,
                 bbox: [8, 8, 32, 32],
                 center: (20.0, 20.0),
             }],
@@ -273,6 +274,7 @@ use super::*;
             warps_and_exits: vec![DetectedObjectTarget {
                 object_index: 10,
                 name: "objWarp".to_owned(),
+                destination_room: None,
                 bbox: [136, 48, 152, 64],
                 center: (144.0, 56.0),
             }],
@@ -359,6 +361,23 @@ use super::*;
     }
 
     #[test]
+    fn known_passive_warp_requires_its_destination_but_never_overrides_an_explicit_point() {
+        let w = DetectedObjectTarget {
+            destination_room: Some(23), object_index: 7, name: "oWarp".into(),
+            bbox: [32, 32, 63, 63], center: (47.5, 47.5),
+        };
+        let explicit = ShortcutGoalMode::CustomPoint(5, 10);
+        assert_eq!(w.bind_passive_goal(22, explicit), explicit);
+        assert_eq!(w.bind_passive_goal(22, ShortcutGoalMode::SpecificObject(5)), ShortcutGoalMode::SpecificObject(5));
+        for mode in [ShortcutGoalMode::Auto, ShortcutGoalMode::SpecificObject(7)] {
+            let goal = w.bind_passive_goal(22, mode);
+            assert!(goal.accepts_transition(22, 23));
+            assert!(!goal.accepts_transition(22, 24));
+            assert!(!goal.accepts_transition(22, 22));
+        }
+    }
+
+    #[test]
     fn cultured_hub_entrances_are_not_decorative_props() {
         assert!(is_up_activated_entry_name("oHubTeleporter"));
         assert!(is_warp_object_name("ohubteleporter"));
@@ -366,10 +385,28 @@ use super::*;
             assert!(!is_warp_object_name(prop), "{prop} must not be a warp");
         }
         assert!(is_warp_object_name("oroomswitch"));
-        let first = DetectedObjectTarget { object_index: 1590, name: "oHubTeleporter".to_owned(), bbox: [2720, 300, 2784, 350], center: (2752.0, 325.0) };
+        let first = DetectedObjectTarget { destination_room: None, object_index: 1590, name: "oHubTeleporter".to_owned(), bbox: [2720, 300, 2784, 350], center: (2752.0, 325.0) };
         let second = DetectedObjectTarget { bbox: [5952, 300, 6016, 350], center: (5984.0, 325.0), ..first.clone() };
         assert_ne!(first.goal_mode(275), second.goal_mode(275));
         assert_ne!(first.goal_mode(275), first.goal_mode(276));
+    }
+
+    #[test]
+    fn passive_warp_group_requires_matching_native_destination() {
+        let w = DetectedObjectTarget { object_index: 347, destination_room: Some(226),
+            name: "warpInvisible".to_owned(), bbox: [1600, 480, 1631, 511], center: (1615.0, 495.0) };
+        let other_tile = DetectedObjectTarget { bbox: [1600, 544, 1631, 575], ..w.clone() };
+        let back = DetectedObjectTarget { destination_room: Some(224), ..w.clone() };
+        let mode = w.goal_mode(225);
+        assert_eq!(mode, other_tile.goal_mode(225));
+        assert_ne!(mode, back.goal_mode(225));
+        assert!(mode.accepts_transition(225, 226));
+        assert!(!mode.accepts_transition(225, 224));
+        assert!(!mode.accepts_transition(225, 225));
+        assert!(!mode.accepts_transition(224, 226));
+        assert!(ShortcutGoalMode::Auto.accepts_transition(225, 226));
+        assert!(!ShortcutGoalMode::SpecificObject(347).accepts_transition(225, 226));
+        assert!(!ShortcutGoalMode::RoomEdge(EdgeDir::Right).accepts_transition(225, 226));
     }
 
     #[test]
@@ -398,7 +435,7 @@ use super::*;
         assert!(!brute_room_size_supported(8192, 4096));
         assert!(!brute_room_size_supported(8193, 1));
         assert!(!brute_room_size_supported(0, 608));
-        let s = BruteState { x: 0, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let s = BruteState { ice_motion: 0, x: 0, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
         let keys: HashSet<_> = [-1, 0, 4095, 4096, 6399, 8191]
             .iter().copied()
             .map(|x| BruteState { x, ..s }.state_key(10, false, true))
@@ -5163,7 +5200,7 @@ use super::*;
         }
     }
 
-    fn test_brute_phys() -> BrutePhysicsParams {
+    pub(super) fn test_brute_phys() -> BrutePhysicsParams {
         BrutePhysicsParams {
             walk_speed: 3.0,
             gravity: 0.4,
@@ -5204,8 +5241,8 @@ use super::*;
         let phys = test_brute_phys();
         let mut vis = VisitedStateSet::new(&map, &phys, 10);
 
-        let s0 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 0, used_ref: 0 };
-        let s1 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let s0 = BruteState { ice_motion: 0, x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 0, used_ref: 0 };
+        let s1 = BruteState { ice_motion: 0, x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
         let k0 = s0.state_key(10, false, true);
         let k1 = s1.state_key(10, false, true);
 
@@ -5254,7 +5291,7 @@ use super::*;
         assert!(d_norm < u16::MAX && d_norm > 0);
         assert!(d_inv < u16::MAX && d_inv > 0);
 
-        let start = BruteState { x: 20, y: 103.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let start = BruteState { ice_motion: 0, x: 20, y: 103.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let next = step_brute_player(&start, BIN_RIGHT | BIN_JUMP, &map, &phys, None).unwrap();
         let d_next = h.at(&map, next.x, next.y, false);
         assert!(usize::from(d_next) + 1 >= usize::from(h.at(&map, start.x, start.y, false)));
@@ -5267,7 +5304,7 @@ use super::*;
         let p_map = BruteCollisionMap::from_layers_for_test(
             96, 96, [-5, -12, 5, 8], &[[0, 80, 95, 95]], &[], &[[24, 48, 55, 63]], &[], &[], &[], &[], &[[80, 10, 90, 20]], false, false,
         );
-        let above_p = BruteState { x: 36, y: 37.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let above_p = BruteState { ice_motion: 0, x: 36, y: 37.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let landed = step_brute_player(&above_p, BIN_NEUTRAL, &p_map, &phys, None).unwrap();
         assert_eq!(gm8_round(landed.y), 39, "player must snap onto platform stand_y=48-1-8=39");
         assert!((landed.flags & FL_ON_PLATFORM) != 0 && landed.jumps_left == 1);
@@ -5277,10 +5314,10 @@ use super::*;
             &[(WaterKind::Water2, [16, 16, 47, 79]), (WaterKind::Water3, [64, 16, 95, 79])],
             &[], &[], &[], &[[110, 10, 120, 20]], false, false,
         );
-        let in_w2 = BruteState { x: 32, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let in_w2 = BruteState { ice_motion: 0, x: 32, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let out_w2 = step_brute_player(&in_w2, BIN_JUMP, &w_map, &phys, None).unwrap();
         assert!(out_w2.vspeed < -5.0 && out_w2.jumps_left == 0);
-        let in_w3 = BruteState { x: 80, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let in_w3 = BruteState { ice_motion: 0, x: 80, y: 40.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let out_w3 = step_brute_player(&in_w3, BIN_JUMP, &w_map, &phys, None).unwrap();
         assert!(out_w3.vspeed < -5.0 && out_w3.jumps_left == 1);
 
@@ -5288,7 +5325,7 @@ use super::*;
             128, 128, [-5, -12, 5, 8], &[], &[], &[], &[],
             &[(VineSide::Left, [16, 32, 31, 63])], &[], &[], &[[100, 32, 112, 64]], false, false,
         );
-        let on_vine = BruteState { x: 34, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let on_vine = BruteState { ice_motion: 0, x: 34, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let launched = step_brute_player(&on_vine, BIN_RIGHT, &v_map, &phys, None).unwrap();
         assert_eq!(launched.x, 34 + 15, "vine jump off VineLeft must move +15 horizontally");
         assert!(launched.vspeed < -8.0, "vine jump must set vspeed=-9+gravity, got {}", launched.vspeed);
@@ -5297,13 +5334,13 @@ use super::*;
             128, 128, [-5, -12, 5, 8], &[], &[], &[], &[], &[],
             &[(true, [16, 40, 47, 71])], &[[64, 40, 79, 55]], &[[100, 10, 112, 20]], false, false,
         );
-        let hit_arrow = BruteState { x: 32, y: 56.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let hit_arrow = BruteState { ice_motion: 0, x: 32, y: 56.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let flipped = step_brute_player(&hit_arrow, BIN_RIGHT, &gr_map, &phys, None).unwrap();
         assert!((flipped.flags & FL_INV_GRAV) != 0);
         let next_flipped = step_brute_player(&flipped, BIN_RIGHT, &gr_map, &phys, None).unwrap();
         assert!((next_flipped.flags & FL_PARENT_INV_GRAV) != 0 && next_flipped.vspeed < 0.0);
 
-        let touch_ref = BruteState { x: 70, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let touch_ref = BruteState { ice_motion: 0, x: 70, y: 48.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let got_ref = step_brute_player(&touch_ref, BIN_RIGHT, &gr_map, &phys, None).unwrap();
         assert_eq!(got_ref.jumps_left, 1);
         assert_eq!(got_ref.used_ref, 1);
@@ -5312,8 +5349,8 @@ use super::*;
     #[test]
     fn brute_inputs_to_gm8_masks_cactus_tap_and_dual_shift() {
         let phys = test_brute_phys();
-        let st_rise = BruteState { x: 50, y: 80.0, vspeed: -4.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
-        let st_fall = BruteState { x: 50, y: 80.0, vspeed: 1.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let st_rise = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: -4.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let st_fall = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: 1.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
 
         let inputs = vec![
             BIN_RIGHT | BIN_JUMP,
@@ -5354,6 +5391,7 @@ use super::*;
         );
         let phys = test_brute_phys();
         let root = BruteState {
+            ice_motion: 0,
             x: 32,
             y: 215.0,
             vspeed: 0.0,
@@ -5377,6 +5415,7 @@ use super::*;
 
         // 2. 54-bit state_key handles large rooms (x=3000 vs x=952), eps=25, and jumps_left
         let k_x3000 = BruteState {
+            ice_motion: 0,
             x: 3000,
             y: 3000.04,
             vspeed: -4.2,
@@ -5386,6 +5425,7 @@ use super::*;
         }
         .state_key(25, false, true);
         let k_x952 = BruteState {
+            ice_motion: 0,
             x: 952,
             y: 3000.04,
             vspeed: -4.2,
@@ -5395,6 +5435,7 @@ use super::*;
         }
         .state_key(25, false, true);
         let k_y08 = BruteState {
+            ice_motion: 0,
             x: 3000,
             y: 3000.08,
             vspeed: -4.2,
@@ -5404,6 +5445,7 @@ use super::*;
         }
         .state_key(25, false, true);
         let k_jl0 = BruteState {
+            ice_motion: 0,
             x: 3000,
             y: 3000.04,
             vspeed: -4.2,
@@ -5413,6 +5455,7 @@ use super::*;
         }
         .state_key(25, false, true);
         let k_jl255 = BruteState {
+            ice_motion: 0,
             x: 3000,
             y: 3000.04,
             vspeed: -4.2,
@@ -5445,11 +5488,12 @@ use super::*;
         );
         let phys = test_brute_phys();
         let mut vis = VisitedStateSet::new(&map, &phys, 10);
-        let s0 = BruteState { x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let s0 = BruteState { ice_motion: 0, x: 20, y: 47.4, vspeed: -3.2, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
         let sk0 = s0.state_key(10, false, true);
         assert!(vis.add(&s0, sk0));
         assert!(!vis.add(&s0, sk0));
         let alloc_bytes = vis.bitmap_bytes;
+        assert!(alloc_bytes < 64 * 64 * 10 / 8, "one visit must not allocate a full velocity plane");
         assert!(alloc_bytes > 0);
         vis.clear();
         assert_eq!(vis.count, 0);
@@ -5476,9 +5520,9 @@ use super::*;
         assert_eq!(seg2, vec![BIN_LEFT]);
 
         // 5. Silent release margin protects near-zero rising vspeed (0.0, -0.01) while allowing >= 0.05 (0.2)
-        let st_zero = BruteState { x: 50, y: 80.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
-        let st_eps_rise = BruteState { x: 50, y: 80.0, vspeed: -0.01, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
-        let st_fall = BruteState { x: 50, y: 80.0, vspeed: 0.2, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_zero = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_eps_rise = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: -0.01, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_fall = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: 0.2, flags: FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let seq = vec![BIN_RIGHT | BIN_JUMP, BIN_RIGHT, BIN_RIGHT, BIN_RIGHT];
         let masks = brute_inputs_to_gm8_masks(&seq, &[st_fall, st_zero, st_eps_rise, st_fall], 0, &phys);
         assert_eq!(masks[0], MASK_RIGHT | MASK_JUMP);
@@ -5527,6 +5571,7 @@ use super::*;
             "mid-shaft (30,210) cannot fly up to goal"
         );
         let fall0_90 = BruteState {
+            ice_motion: 0,
             x: 30,
             y: 90.0,
             vspeed: 1.0,
@@ -5569,6 +5614,7 @@ use super::*;
         );
 
         let start = BruteState {
+            ice_motion: 0,
             x: 30,
             y: 381.0,
             vspeed: 0.0,
@@ -5611,6 +5657,7 @@ use super::*;
         assert!(h_start < u16::MAX, "start on overhang ledge must be finite (tier={})", h.tier_label);
 
         let root_state = BruteState {
+            ice_motion: 0,
             x: 40,
             y: 91.0,
             vspeed: 0.0,
@@ -5688,7 +5735,7 @@ use super::*;
         assert!(!BruteCollisionMap::has_vine_l(map.vine_bits(40, 40.0, false), false));
 
         // 1. Soft walk-off (BIN_RIGHT | BIN_RELEASE): walks +3 without -9/+15 launch
-        let st_norm = BruteState { x: 37, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_norm = BruteState { ice_motion: 0, x: 37, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let soft = step_brute_player(&st_norm, BIN_RIGHT | BIN_RELEASE, &map, &phys, None).unwrap();
         assert_eq!(soft.x, 40);
         assert!((soft.vspeed - 2.4).abs() < 1e-6, "expected slide 2.0+0.4, got {}", soft.vspeed);
@@ -5698,7 +5745,7 @@ use super::*;
         assert_eq!(hard.x, 37 + 15);
         assert!((hard.vspeed - (-8.6)).abs() < 1e-6);
 
-        let st_fall = BruteState { x: 37, y: 38.0, vspeed: 0.5, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_fall = BruteState { ice_motion: 0, x: 37, y: 38.0, vspeed: 0.5, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let masks_launch = brute_inputs_to_gm8_masks_with_map(
             &[BIN_JUMP, BIN_NEUTRAL, BIN_RIGHT],
             &[st_fall, st_fall, st_norm],
@@ -5710,15 +5757,15 @@ use super::*;
         assert_ne!(masks_launch[2] & MASK_JUMP, 0, "Shift must be held on vine launch frame");
 
         // 3. Stick vine -> vspeed 0+0.4, Rise vine -> vspeed -2+0.4, Flip vine -> sets FL_INV_GRAV on launch
-        let st_stick = BruteState { x: 37, y: 90.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_stick = BruteState { ice_motion: 0, x: 37, y: 90.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let stuck = step_brute_player(&st_stick, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((stuck.vspeed - 0.4).abs() < 1e-6);
 
-        let st_rise = BruteState { x: 74, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_rise = BruteState { ice_motion: 0, x: 74, y: 40.0, vspeed: 5.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let risen = step_brute_player(&st_rise, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((risen.vspeed - (-1.6)).abs() < 1e-6);
 
-        let st_flip = BruteState { x: 37, y: 135.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let st_flip = BruteState { ice_motion: 0, x: 37, y: 135.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let flipped = step_brute_player(&st_flip, BIN_RIGHT, &map, &phys, None).unwrap();
         assert!((flipped.flags & FL_INV_GRAV) != 0, "Flip vine launch must flip gravity");
     }
@@ -5767,7 +5814,7 @@ use super::*;
         );
 
         // Admissibility check on a vine launch step from (33, 99) -> (48, 90.4)
-        let vine_st = BruteState { x: 33, y: 99.0, vspeed: 2.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
+        let vine_st = BruteState { ice_motion: 0, x: 33, y: 99.0, vspeed: 2.0, flags: FL_CAN_DJUMP | FL_FACING_RIGHT, jumps_left: 1, used_ref: 0 };
         let post_launch = step_brute_player(&vine_st, BIN_RIGHT, &map, &phys, None).unwrap();
         assert_eq!(post_launch.x, 48);
         assert!(
@@ -5776,6 +5823,7 @@ use super::*;
         );
 
         let root = BruteState {
+            ice_motion: 0,
             x: 36,
             y: 181.0,
             vspeed: 0.0,
@@ -5820,23 +5868,23 @@ use super::*;
         );
 
         // CatharsisWater caps vspeed <= 2.0, does NOT restore djump/jumps_left
-        let in_cw = BruteState { x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let in_cw = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let after_cw = step_brute_player(&in_cw, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((after_cw.vspeed - 2.0).abs() < 1e-6);
         assert_eq!(after_cw.jumps_left, 0);
         assert_eq!(after_cw.flags & FL_CAN_DJUMP, 0);
 
         // WaterDisappear jumps once like Water3 and marks used_ref bit; second entry does not refresh
-        let in_dw = BruteState { x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let in_dw = BruteState { ice_motion: 0, x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let after_dw = step_brute_player(&in_dw, BIN_JUMP, &map, &phys, None).unwrap();
         assert!(after_dw.vspeed < -5.0 && after_dw.jumps_left == 1 && after_dw.used_ref == 1);
-        let in_dw_used = BruteState { x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 1 };
+        let in_dw_used = BruteState { ice_motion: 0, x: 120, y: 80.0, vspeed: 4.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 1 };
         let after_dw_used = step_brute_player(&in_dw_used, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert_eq!(after_dw_used.jumps_left, 0);
 
         // UseWaterGravityOffset=false checks current position; true checks y + 1 (just above Water2)
         // Water2 top is at y=50; player [-5..-12..5..8] first touches y=50 when y + 8 == 50 => y = 42.
-        let just_above_w2 = BruteState { x: 180, y: 41.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let just_above_w2 = BruteState { ice_motion: 0, x: 180, y: 41.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let no_off = step_brute_player(&just_above_w2, BIN_JUMP, &map, &phys, None).unwrap();
         assert!(no_off.vspeed > 0.0, "without offset, player at y=41 is 1px above Water2 and must not jump");
         phys.use_water_gravity_offset = true;
@@ -5888,7 +5936,7 @@ use super::*;
         );
 
         // Falling into WaterReset clamps vspeed <= 2.0 and restores djump/jumps_left
-        let in_wr = BruteState { x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let in_wr = BruteState { ice_motion: 0, x: 50, y: 80.0, vspeed: 6.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let after_fall = step_brute_player(&in_wr, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((after_fall.vspeed - 2.0).abs() < 1e-6);
         assert_eq!(after_fall.jumps_left, 1);
@@ -5901,14 +5949,14 @@ use super::*;
         assert_ne!(after_in_j.flags & FL_CAN_DJUMP, 0);
 
         // Jumping OUT of WaterReset (top 1px overlap: y + 8 == 50 => y = 42) consumes djump
-        let exit_wr = BruteState { x: 50, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let exit_wr = BruteState { ice_motion: 0, x: 50, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
         let after_exit_wr = step_brute_player(&exit_wr, BIN_JUMP, &map, &phys, None).unwrap();
         assert!((after_exit_wr.vspeed - (-7.0 + 0.4)).abs() < 1e-6);
         assert_eq!(after_exit_wr.jumps_left, 0);
         assert_eq!(after_exit_wr.flags & FL_CAN_DJUMP, 0);
 
         // Jumping OUT of Water3 under the same setup keeps jumps_left == 1
-        let exit_w3 = BruteState { x: 140, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
+        let exit_w3 = BruteState { ice_motion: 0, x: 140, y: 42.0, vspeed: 0.0, flags: FL_FACING_RIGHT | FL_CAN_DJUMP, jumps_left: 1, used_ref: 0 };
         let after_exit_w3 = step_brute_player(&exit_w3, BIN_JUMP, &map, &phys, None).unwrap();
         assert!((after_exit_w3.vspeed - (-7.0 + 0.4)).abs() < 1e-6);
         assert_eq!(after_exit_w3.jumps_left, 1);
@@ -5939,6 +5987,7 @@ use super::*;
         assert!(h.at(&map, 30, 25.0, true) < u16::MAX);
 
         let root = BruteState {
+            ice_motion: 0,
             x: 30,
             y: 25.0,
             vspeed: 0.0,
@@ -5977,20 +6026,20 @@ use super::*;
             false,
         );
 
-        let st_boost = BruteState { x: 45, y: 215.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let st_boost = BruteState { ice_motion: 0, x: 45, y: 215.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let boosted = step_brute_player(&st_boost, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((boosted.vspeed - (-12.0)).abs() < 1e-6);
         assert_eq!(boosted.jumps_left, 1);
 
-        let st_eu = BruteState { x: 92, y: 185.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let st_eu = BruteState { ice_motion: 0, x: 92, y: 185.0, vspeed: 3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let eu = step_brute_player(&st_eu, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((eu.vspeed - (-4.0)).abs() < 1e-6);
 
-        let st_ed = BruteState { x: 132, y: 185.0, vspeed: -3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let st_ed = BruteState { ice_motion: 0, x: 132, y: 185.0, vspeed: -3.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let ed = step_brute_player(&st_ed, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert!((ed.vspeed - 4.0).abs() < 1e-6);
 
-        let st_ta = BruteState { x: 165, y: 205.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let st_ta = BruteState { ice_motion: 0, x: 165, y: 205.0, vspeed: 0.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let ta = step_brute_player(&st_ta, BIN_NEUTRAL, &map, &phys, None).unwrap();
         assert_eq!(ta.jumps_left, 2);
 
@@ -5998,7 +6047,7 @@ use super::*;
         let h = BruteHeuristic::build(&map, &phys, Some((45, 215)), 0.0, false);
         assert_eq!(h.normal.reset_mask[(165usize) * (map.rw as usize) + 185], RESET_FULL);
         assert_eq!(h.normal.reset_mask[(165usize) * (map.rw as usize) + 184], RESET_NONE);
-        let st_plat_side = BruteState { x: 185, y: 165.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
+        let st_plat_side = BruteState { ice_motion: 0, x: 185, y: 165.0, vspeed: 2.0, flags: FL_FACING_RIGHT, jumps_left: 0, used_ref: 0 };
         let side_j = step_brute_player(&st_plat_side, BIN_JUMP, &map, &phys, None).unwrap();
         assert!(side_j.vspeed < -7.0 && side_j.jumps_left == 1, "side-touching platform must allow first-jump + djump reset");
     }
@@ -6052,6 +6101,20 @@ use super::*;
 
     #[test]
     #[ignore]
+    fn diag_aisaka() {
+        run_room_fixture(&std::env::var("L_EXE").unwrap(), &std::env::var("L_SAVE").unwrap(),
+            ShortcutGoalMode::Auto, false, true);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_needle_l() {
+        run_room_fixture(&std::env::var("L_EXE").unwrap(), &std::env::var("L_SAVE").unwrap(),
+            ShortcutGoalMode::Auto, false, true);
+    }
+
+    #[test]
+    #[ignore]
     fn diag_christmas() {
         run_room_fixture(r"D:\Fangames\Christmas Deliveries\Christmas deliveries.exe",
             r"C:\TAS Emulator\projects\Christmas Deliveries\save1.bin",
@@ -6101,7 +6164,21 @@ use super::*;
         run_room_fixture_inner(exe, save, goal, perturb, require_brute, false)
     }
 
+    #[test]
+    #[ignore = "requires a private copy of Cultured 2 v1.5 and the rNeurosis checkpoint"]
+    fn cultured2_freetrigger_reaches_actual_warp() {
+        let exe = std::env::var("CULTURED2_EXE").expect("CULTURED2_EXE");
+        let save = std::env::var("CULTURED2_SAVE").expect("CULTURED2_SAVE");
+        run_room_fixture_with_transition(&exe, &save, ShortcutGoalMode::Auto, false, true, false,
+            Some((268405, 362, 366)));
+    }
+
     fn run_room_fixture_inner(exe: &str, save: &str, goal: ShortcutGoalMode, perturb: bool, require_brute: bool, full: bool) {
+        run_room_fixture_with_transition(exe, save, goal, perturb, require_brute, full, None)
+    }
+
+    fn run_room_fixture_with_transition(exe: &str, save: &str, goal: ShortcutGoalMode, perturb: bool, require_brute: bool,
+        full: bool, expected: Option<(usize, i32, i32)>) {
         let exe_path = std::path::PathBuf::from(exe);
         let save_path = if exe.contains("Christmas deliveries") {
             std::env::var_os("TEST_SAVE_PATH").map(std::path::PathBuf::from).unwrap_or_else(|| save.into())
@@ -6133,11 +6210,12 @@ use super::*;
         )
         .expect("launch game");
 
-        let save = crate::game::savestate::SaveState::from_file(
-            &save_path,
-            &mut crate::game::savestate::Buffer::new(),
-        )
-        .expect("load save1.bin");
+        let mut buf = crate::game::savestate::Buffer::new();
+        let save = if expected.is_some() {
+            crate::game::savestate::SaveState::from_file_for_game(&save_path, &mut buf, &game)
+        } else {
+            crate::game::savestate::SaveState::from_file(&save_path, &mut buf)
+        }.expect("load checkpoint");
         let christmas = exe.contains("Christmas deliveries");
         let (rep, game_renderer_state) = if let Ok(path) = std::env::var("XMAS_ANCHOR") {
             let mut rep = save.into_replay();
@@ -6206,6 +6284,10 @@ use super::*;
             (rep, game.renderer.state())
         } else { save.load_into(&mut game) };
         let ui_renderer_state = game.renderer.state();
+        if let Some((frame, room, _)) = expected {
+            assert_eq!((rep.frame_count(), game.room.id), (frame, room));
+            game.virtual_fs = true; // fixture searches and independent verification never affect the game directory
+        }
 
         let record_settings = RecordSettings::load_or_default(std::path::Path::new(r"C:\TAS Emulator"));
         let mut proj_cfg = ProjectConfig::from_file_or_default(&temp_dir.join("project.cfg"));
@@ -6213,6 +6295,215 @@ use super::*;
         let mut classifier = ObjectClassifier::new();
         let mut sf = ShortcutFinderState::new();
         sf.config.goal_mode = goal;
+        if std::path::Path::new(exe).file_name().and_then(|name|name.to_str()).is_some_and(|name|name.contains("Aisaka")) {
+            let vks = ShortcutVks::resolve();
+            let mouse = (0,0);
+            let mut held = read_held_mask_from_game(&game,&vks);
+            let mut rec = rep;
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            let out = std::path::PathBuf::from(std::env::var("L_OUT").unwrap());
+            let player = |g: &Game| {
+                let mut it=g.room.instance_list.iter_by_drawing();
+                while let Some(h)=it.next(&g.room.instance_list) {
+                    let p=g.room.instance_list.get(h);
+                    if p.object_index.get()==0 {return Some((p.x.get().into_inner(),p.y.get().into_inner(),p.vspeed.get().into_inner()))}
+                }
+                None
+            };
+            if let Ok(path)=std::env::var("A_FROM"){
+                rec=crate::game::replay::Replay::from_file(&path.into()).unwrap();
+                for i in 0..rec.frame_count(){
+                    let old=game.room.id;
+                    let err=crate::game::recording::replay_player::step_replay_frame_in_batch(&mut game,rec.get_frame(i).unwrap(),true);
+                    assert!(err.is_none());
+                    if old!=game.room.id {println!("AREPLAY {i} {old} -> {}",game.room.id);}
+                }
+                if let Ok(expected)=std::env::var("A_VERIFY_ROOM") {
+                    let expected=expected.parse::<i32>().expect("A_VERIFY_ROOM must be a room ID");
+                    assert_eq!(game.room.id,expected);
+                    assert!(player(&game).is_some(),"Player must be alive at the replay endpoint");
+                    let deaths=game.compiler.find_field_id(b"death").and_then(|id|game.globals.fields.get(&id)).and_then(|v|v.get(1));
+                    assert!(deaths.as_ref().is_some_and(|v|!v.is_truthy()),"Expected a zero-death replay");
+                    println!("AVERIFIED room={} frames={} player={:?} deaths={deaths:?}",game.room.id,rec.frame_count(),player(&game));
+                    return;
+                }
+                held=read_held_mask_from_game(&game,&vks);
+            } else {
+                for _ in 0..60 {
+                    if game.room.id==109 {break}
+                    let mask=if game.room.id!=2 && held==0 {MASK_JUMP} else {0};
+                    let (fr,next)=build_frame_from_mask(held,mask,&vks,mouse);
+                    held=next;
+                    assert!(step_sim_frame(&mut game,&fr));
+                    *rec.new_frame()=fr;
+                }
+                assert_eq!(game.room.id,109);
+            }
+            let mut plan=std::env::var("A_PLAN").unwrap_or_default();
+            if game.room.id==109 && plan.is_empty(){plan="535,464;630,336;485,176;!1*15".into();}
+            let mut goals=plan.split(';').filter(|s|!s.is_empty()).map(|s|s.to_owned()).collect::<std::collections::VecDeque<_>>();
+            for _ in 0..80 {
+                let room=game.room.id;
+                println!("ASTART {room} {} {:?}",rec.frame_count(),player(&game));
+                if room==178 && goals.is_empty(){break}
+                let token=goals.pop_front().unwrap_or_default();
+                let mut frames=Vec::new();
+                let mut warp=false;
+                if let Some(seq)=token.strip_prefix('!'){
+                    for item in seq.split(','){
+                        let (key,n)=item.split_once('*').unwrap();
+                        frames.extend(std::iter::repeat(key.parse::<u16>().unwrap()).take(n.parse().unwrap()));
+                    }
+                } else {
+                    let goal=if let Some((x,y))=token.split_once(',') {
+                        ShortcutGoalMode::CustomPoint(x.parse().unwrap(),y.parse().unwrap())
+                    } else {
+                        warp=true;
+                        ShortcutGoalMode::SpecificObject(if room==109 {272} else if [157,166,167,168,169,170,173,177,176,175].contains(&room) {736} else {249})
+                    };
+                    let mut finder=ShortcutFinderState::new();
+                    finder.config.goal_mode=goal;
+                    proj_cfg.current_frame=rec.frame_count();
+                    let state=game.renderer.state();
+                    finder.start_scan(&mut game,&state,&state,&proj_cfg,&mut classifier,&record_settings,false,Language::English);
+                    if let Some(an)=&finder.last_analysis {
+                        println!("ASCAN {room} {goal:?} moving {} {} mech {:?} plat {} warp {:?}",an.moving_solid_count,an.moving_hazard_count,an.mechanics.iter().map(|m| &m.name).collect::<Vec<_>>(),an.static_platforms.len(),an.warps_and_exits.iter().map(|w|w.bbox).collect::<Vec<_>>());
+                    }
+                    let t=Instant::now();
+                    let limit=std::env::var("A_LIMIT").ok().and_then(|v|v.parse().ok()).unwrap_or(30);
+                    while finder.is_scanning(){
+                        assert!(finder.active_search.as_ref().unwrap().bruteforcer.is_some());
+                        if t.elapsed().as_secs()>=limit {break}
+                        finder.tick_search(&mut game,&state,&state,&mut classifier,&record_settings,15000,Language::English);
+                    }
+                    if let ShortcutStatus::Found(sol)=&finder.status{frames=sol.input_steps.clone();}
+                    else {
+                        if let Some(p)=finder.last_partial{
+                            println!("APARTIAL {:?} {}",p.trajectory.last().map(|p|(p.x,p.y)),p.steps.len());
+                            for m in p.steps{
+                                let (fr,next)=build_frame_from_mask(held,m,&vks,mouse);held=next;
+                                if !step_sim_frame(&mut game,&fr)||player(&game).is_none(){break}
+                                *rec.new_frame()=fr;
+                            }
+                            rec.to_file(&out.with_extension("partial")).unwrap();
+                        }
+                        panic!("failed room {room}");
+                    }
+                }
+                let len=frames.len();
+                for i in 0..len+if warp {8}else{0}{
+                    let m=frames.get(i).copied().unwrap_or(held);
+                    let (fr,next)=build_frame_from_mask(held,m,&vks,mouse);held=next;
+                    assert!(step_sim_frame(&mut game,&fr));
+                    *rec.new_frame()=fr;
+                    if game.room.id!=room{break}
+                    assert!(player(&game).is_some(),"lost player {i}");
+                }
+                println!("AEND {room} {} {} {:?}",game.room.id,rec.frame_count(),player(&game));
+                if warp {assert_ne!(room,game.room.id);}
+                rec.to_file(&out).unwrap();
+                rec.to_file(&out.with_extension(format!("{}.gmtas",rec.frame_count()))).unwrap();
+            }
+            for key in ["clear","death","difficulty"]{
+                if let Some(fid)=game.compiler.find_field_id(key.as_bytes()){println!("A {key} {:?}",game.globals.fields.get(&fid));}
+            }
+            assert_eq!(game.room.id,178);
+            return;
+        }
+        if exe.contains("I wanna L") {
+            let vks = ShortcutVks::resolve();
+            let mouse = (0,0);
+            let mut held = read_held_mask_from_game(&game,&vks);
+            let mut rec = rep;
+            game.virtual_fs = true;
+            game.speculative_sim = true;
+            let out = std::path::PathBuf::from(std::env::var("L_OUT").unwrap());
+            let assert_clear = |g: &Game| {
+                let global = |key: &[u8], slot| {
+                    let id = g.compiler.find_field_id(key).unwrap();
+                    g.globals.fields[&id].get(slot).unwrap()
+                };
+                assert_eq!(g.room.id, 114);
+                assert!(global(b"clear", 0).is_truthy());
+                assert!(!global(b"death", 1).is_truthy());
+            };
+            if std::env::var_os("L_VERIFY").is_some() {
+                let replay = crate::game::replay::Replay::from_file(&out).unwrap();
+                for i in 0..replay.frame_count() {
+                    let before = game.room.id;
+                    let err = crate::game::recording::replay_player::step_replay_frame_in_batch(
+                        &mut game, replay.get_frame(i).unwrap(),true);
+                    assert!(err.is_none());
+                    if game.room.id != before {println!("L REPLAY {} -> {} at {}",before,game.room.id,i+1);}
+                }
+                assert_clear(&game);
+                return;
+            }
+            // Start a new game in slot 1 and jump into the upper difficulty portal.
+            let mut select_frame = 0;
+            for _ in 0..180 {
+                let mask = match game.room.id {
+                    147 => break,
+                    111 | 110 if held == 0 => MASK_JUMP,
+                    109 => {
+                        let j = select_frame;
+                        select_frame += 1;
+                        (if j >= 22 { MASK_LEFT } else { 0 }) | if j == 0 || j == 20 { 0 } else { MASK_JUMP }
+                    },
+                    _ => 0,
+                };
+                let (frame, next) = build_frame_from_mask(held, mask, &vks, mouse);
+                held = next;
+                assert!(step_sim_frame(&mut game, &frame));
+                *rec.new_frame() = frame;
+            }
+            assert_eq!(game.room.id, 147);
+            let mut targets=Vec::new();
+            for point in std::env::var("L_VIA").unwrap_or_default().split(';').filter(|s|!s.is_empty()){
+                let (x,y)=point.split_once(',').unwrap();
+                targets.push(ShortcutGoalMode::CustomPoint(x.parse().unwrap(),y.parse().unwrap()));
+            }
+            targets.push(ShortcutGoalMode::SpecificObject(249));
+            for target in targets {
+                let mut finder=ShortcutFinderState::new();
+                finder.config.goal_mode=target;
+                proj_cfg.current_frame=rec.frame_count();
+                let state=game.renderer.state();
+                finder.start_scan(&mut game,&state,&state,&proj_cfg,&mut classifier,&record_settings,false,Language::English);
+                if let Some(an)=&finder.last_analysis {
+                    println!("L scan {target:?} {:?} moving {} {} mech {:?} plat {} warp {:?}",an.player_start,an.moving_solid_count,an.moving_hazard_count,an.mechanics.iter().map(|m| &m.name).collect::<Vec<_>>(),an.static_platforms.len(),an.warps_and_exits.iter().map(|w|w.bbox).collect::<Vec<_>>());
+                }
+                let t=Instant::now();
+                while finder.is_scanning(){
+                    assert!(finder.active_search.as_ref().unwrap().bruteforcer.is_some());
+                    assert!(t.elapsed().as_secs()<120);
+                    finder.tick_search(&mut game,&state,&state,&mut classifier,&record_settings,15000,Language::English);
+                }
+                let ShortcutStatus::Found(sol)=&finder.status else{panic!("L failed {target:?}")};
+                for &mask in &sol.input_steps {
+                    let (frame,next)=build_frame_from_mask(held,mask,&vks,mouse);
+                    held=next;
+                    assert!(step_sim_frame(&mut game,&frame));
+                    *rec.new_frame()=frame;
+                    if game.room.id==114 {break}
+                }
+                println!("L end {target:?} frame {} room {} pos {:?} {:?}",rec.frame_count(),game.room.id,inspect_player_basic(&game,&mut classifier).map(|p|(p.2,p.3)),t.elapsed());
+                if game.room.id==114 {break}
+            }
+            // The solver itself must take the warp. Only idle on the clear screen.
+            assert_eq!(game.room.id, 114);
+            for _ in 0..19 {
+                let (frame, next) = build_frame_from_mask(held, 0, &vks, mouse);
+                held = next;
+                assert!(step_sim_frame(&mut game, &frame));
+                *rec.new_frame() = frame;
+            }
+            assert_clear(&game);
+            rec.to_file(&out).unwrap();
+            println!("L clear {}",rec.frame_count());
+            return;
+        }
         if christmas && std::env::var("XMAS_MODE").as_deref() == Ok("chain") {
             let mut trace = String::from("frame,room,mask\n");
             let entry = FastSearchSnapshot::capture(&game);
@@ -6524,7 +6815,7 @@ use super::*;
                     }
                 }
             }
-            if elapsed_s >= if full { 170.0 } else { 105.0 } {
+            if elapsed_s >= if expected.is_some() { 300.0 } else if full { 170.0 } else { 105.0 } {
                 println!("Diagnostic time limit reached.");
                 break;
             }
@@ -6619,6 +6910,26 @@ use super::*;
             assert_eq!(hm.cell_px, 1);
             assert!(hm.max_count > 0 && !started_brute);
         }
+        if let Some((_frame, from, to)) = expected {
+            let ShortcutStatus::Found(sol) = &sf.status else { panic!("no verified warp route") };
+            assert!(started_brute);
+            assert_eq!((game.room.id, sol.anchor_room, sol.reach_room), (from, from, to));
+            crate::game::savestate::SaveState::from_file_for_game(
+                &save_path, &mut crate::game::savestate::Buffer::new(), &game,
+            ).expect("read unchanged checkpoint").load_into(&mut game);
+            game.virtual_fs = true;
+            let vks = ShortcutVks::resolve();
+            let mouse = (game.input.mouse_x(), game.input.mouse_y());
+            let mut held = read_held_mask_from_game(&game, &vks);
+            for &mask in &sol.input_steps {
+                assert_eq!(game.room.id, from, "route must end at the first transition");
+                let (frame, next) = build_frame_from_mask(held, mask, &vks, mouse);
+                held = next;
+                assert!(step_sim_frame(&mut game, &frame));
+            }
+            assert_eq!(game.room.id, to, "mere warp contact or another exit is not success");
+            assert!(inspect_player_basic(&mut game, &mut classifier).is_some());
+        }
         if require_brute && game.room.id == 274 {
             use crate::game::recording::{overlay::RoomViewport, room_camera::Scene};
             let view = RoomViewport {
@@ -6658,6 +6969,7 @@ use super::*;
         let inputs = [BIN_JUMP, 0, 0, BIN_RELEASE, 0, 0, BIN_JUMP, 0, 0, 0, 0, 0].map(|k| k | BIN_RIGHT);
         let trace = |p: BrutePhysicsParams| {
             let mut s = BruteState {
+                ice_motion: 0,
                 x: 80, y: 291.0, vspeed: 0.0, flags: FL_CAN_DJUMP, jumps_left: 1, used_ref: 0,
             };
             let mut before = Vec::new();
@@ -6693,6 +7005,7 @@ use super::*;
         );
         let phys = test_brute_phys();
         let spawn = BruteState {
+            ice_motion: 0,
             x: 80, y: 119.0, vspeed: 0.0, flags: FL_CAN_DJUMP | FL_SKIP_INITIAL_GRAVITY,
             jumps_left: 1, used_ref: 0,
         };
@@ -6714,6 +7027,7 @@ use super::*;
         );
         let phys = test_brute_phys();
         let start = BruteState {
+            ice_motion: 0,
             x: 135, y: 119.0, vspeed: 0.0, flags: FL_CAN_DJUMP,
             jumps_left: 1, used_ref: 0,
         };
@@ -6741,6 +7055,7 @@ use super::*;
             &[], &[], &[], &[[110, 20, 120, 40]], false, false,
         );
         let free = BruteState {
+            ice_motion: 0,
             x: 37, y: 40.0, vspeed: 2.4, flags: FL_CAN_DJUMP | FL_FACING_RIGHT,
             jumps_left: 1, used_ref: 0,
         };
@@ -6895,6 +7210,7 @@ use super::*;
             112,
         );
         let root_state = BruteState {
+            ice_motion: 0,
             x: 443,
             y: 55.4,
             vspeed: 0.0,
@@ -6980,6 +7296,7 @@ use super::*;
         );
 
         let st_with_djump = BruteState {
+            ice_motion: 0,
             x: 105,
             y: 115.0,
             vspeed: 0.0,
@@ -6988,6 +7305,7 @@ use super::*;
             used_ref: 0,
         };
         let st_low_rise = BruteState {
+            ice_motion: 0,
             x: 105,
             y: 115.0,
             vspeed: -3.0, // mom = 9.8px <= max_low_rise (28), cannot clear 48px wall
@@ -6996,6 +7314,7 @@ use super::*;
             used_ref: 0,
         };
         let st_falling_step = BruteState {
+            ice_motion: 0,
             x: 105,
             y: 115.0,
             vspeed: -0.4, // v_up <= gravity (0.4), next step v >= 0 (dist_fall)
@@ -7069,6 +7388,7 @@ use super::*;
         ];
         let mut states_1 = Vec::with_capacity(inputs_1.len());
         let mut cur = BruteState {
+            ice_motion: 0,
             x: 40,
             y: 87.4,
             vspeed: 0.0,
@@ -7100,6 +7420,7 @@ use super::*;
         let mut phys3 = test_brute_phys();
         phys3.max_jumps = 3;
         let root3 = BruteState {
+            ice_motion: 0,
             x: 40,
             y: 87.4,
             vspeed: 0.0,
@@ -7162,3 +7483,6 @@ use super::*;
         assert_eq!(masks_2b[3], MASK_RIGHT | MASK_JUMP | MASK_JUMP_RSHIFT);
         assert!(masks_2b.iter().all(|m| (m & MASK_JUMP_REPRESS) == 0));
     }
+
+#[path = "hundred_trials_test.rs"]
+mod hundred_trials_test;

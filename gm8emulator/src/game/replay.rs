@@ -1,14 +1,30 @@
-use crate::gml::Value;
+use crate::{gml::Value, util::packed_file};
 use byteorder::{ReadBytesExt, WriteBytesExt, LE};
 use lzzzz::lz4;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::hash_map::DefaultHasher,
-    fs::{File, OpenOptions},
+    fs::File,
     hash::{Hash, Hasher},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::PathBuf,
 };
+
+const HASH_STRIDE: usize = 256;
+
+// Checkpoints are derived from complete frame blocks, never serialized or copied into saves.
+#[derive(Debug, Default)]
+struct PrefixCache(std::sync::Mutex<Vec<DefaultHasher>>);
+
+impl Clone for PrefixCache {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl PartialEq for PrefixCache {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+impl Eq for PrefixCache {}
 
 // Represents an entire replay (TAS) file
 #[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +41,8 @@ pub struct Replay {
 
     // List of frames in this replay.
     frames: Vec<Frame>,
+    #[serde(skip)]
+    prefixes: PrefixCache,
 }
 
 #[derive(Eq, PartialEq, Clone, Debug, Hash, Serialize, Deserialize)]
@@ -36,7 +54,7 @@ pub enum FrameRng {
 impl FrameRng {
     pub fn increase(&mut self) {
         *self = match self {
-            FrameRng::Increment(amount) => FrameRng::Increment(*amount+1),
+            FrameRng::Increment(amount) => FrameRng::Increment(amount.saturating_add(1)),
             FrameRng::Override(seed) => FrameRng::Override(seed.wrapping_add(1))
         }
     }
@@ -103,7 +121,7 @@ pub enum WriteError {
 
 impl Replay {
     pub fn new(start_time: u128, start_seed: i32) -> Self {
-        Self { start_time, start_seed, startup_events: Vec::new(), frames: Vec::new() }
+        Self { start_time, start_seed, startup_events: Vec::new(), frames: Vec::new(), prefixes: PrefixCache::default() }
     }
 
     // Loads a Replay from a gmtas-format file (doesn't check the file extension)
@@ -112,33 +130,16 @@ impl Replay {
         let mut bin_buf = Vec::new();
         let mut file = File::open(path).map_err(ReadError::IOErr)?;
 
-        match file.read_u32::<LE>() {
-            Ok(1) => {
-                let init_size = file.metadata().map(|m| m.len() as usize + 1).unwrap_or(0);
-                lz4_buf.reserve(init_size);
-                match file.read_to_end(&mut lz4_buf) {
-                    Ok(_) => match (lz4_buf.as_slice().read_u64::<LE>().map(|x| x as usize), lz4_buf.get(8..)) {
-                        (Ok(len), Some(block)) => {
-                            bin_buf.reserve(len);
-                            unsafe { bin_buf.set_len(len) };
-                            match lz4::decompress(block, bin_buf.as_mut_slice()) {
-                                Ok(len) => {
-                                    unsafe { bin_buf.set_len(len) };
-                                    bincode::deserialize::<'_, Self>(bin_buf.as_slice())
-                                        .map_err(ReadError::DeserializeErr)
-                                },
-                                Err(err) => Err(ReadError::DecompressErr(err)),
-                            }
-                        },
-                        (Ok(_), None) => Err(ReadError::IOErr(io::Error::from(io::ErrorKind::UnexpectedEof))),
-                        (Err(err), _) => Err(ReadError::IOErr(err)),
-                    },
-                    Err(err) => Err(ReadError::IOErr(err)),
-                }
-            },
-            Ok(v) => Err(ReadError::UnknownVersion(v)),
-            Err(e) => Err(ReadError::IOErr(e)),
+        let version = file.read_u32::<LE>().map_err(ReadError::IOErr)?;
+        if version != 1 {
+            return Err(ReadError::UnknownVersion(version));
         }
+        packed_file::read_block(file, &mut lz4_buf, &mut bin_buf, packed_file::REPLAY_LIMIT)
+            .map_err(|e| match e {
+                packed_file::ReadError::Io(e) => ReadError::IOErr(e),
+                packed_file::ReadError::Lz4(e) => ReadError::DecompressErr(e),
+            })?;
+        bincode::deserialize(&bin_buf).map_err(ReadError::DeserializeErr)
     }
 
     // Serializes this replay into a file
@@ -146,33 +147,16 @@ impl Replay {
         let mut lz4_buf = Vec::new();
         let mut bin_buf = Vec::new();
         bincode::serialize_into(&mut bin_buf, self).map_err(WriteError::SerializeErr)?;
+        packed_file::check_size(bin_buf.len() as u64, packed_file::REPLAY_LIMIT).map_err(WriteError::IOErr)?;
         lz4::compress_to_vec(bin_buf.as_slice(), lz4_buf.as_mut(), lz4::ACC_LEVEL_DEFAULT)
             .map_err(WriteError::CompressErr)?;
 
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-
-        let write_res = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .and_then(|mut f| {
-                f.write_u32::<LE>(1)?;
-                f.write_u64::<LE>(bin_buf.len() as u64)?;
-                f.write_all(lz4_buf.as_slice())?;
-                f.flush()
-            });
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(WriteError::IOErr(e));
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(WriteError::IOErr(e));
-        }
-        Ok(())
+        super::recording::project_config_store::replace_with(path, |f| {
+            f.write_u32::<LE>(1)?;
+            f.write_u64::<LE>(bin_buf.len() as u64)?;
+            f.write_all(lz4_buf.as_slice())?;
+            f.flush()
+        }).map_err(WriteError::IOErr)
     }
 
     // Adds a new frame of input to the end of the replay.
@@ -202,6 +186,7 @@ impl Replay {
             Some(frame) => (frame.mouse_x, frame.mouse_y),
             None => (0, 0),
         };
+        self.prefixes.0.get_mut().unwrap().truncate(index / HASH_STRIDE);
         self.frames.insert(index, Frame {
             mouse_x,
             mouse_y,
@@ -214,6 +199,7 @@ impl Replay {
     }
 
     pub fn delete_frame(&mut self, index: usize) -> Frame {
+        self.prefixes.0.get_mut().unwrap().truncate(index / HASH_STRIDE);
         self.frames.remove(index)
     }
 
@@ -231,11 +217,13 @@ impl Replay {
     pub fn splice_frames(&mut self, start: usize, end: usize, replacement: &[Frame]) {
         let s = start.min(self.frames.len());
         let e = end.clamp(s, self.frames.len());
+        self.prefixes.0.get_mut().unwrap().truncate(s / HASH_STRIDE);
         self.frames.splice(s..e, replacement.iter().cloned());
     }
 
     // Gets the data associated with a given frame, if any
     pub fn get_frame_mut(&mut self, index: usize) -> Option<&mut Frame> {
+        self.prefixes.0.get_mut().unwrap().truncate(index / HASH_STRIDE);
         self.frames.get_mut(index)
     }
 
@@ -245,20 +233,16 @@ impl Replay {
     }
 
     pub fn truncate_frames(&mut self, len: usize) {
+        self.prefixes.0.get_mut().unwrap().truncate(len / HASH_STRIDE);
         self.frames.truncate(len)
     }
 
     // Returns whether this replay begins the same way as the other one.
     pub fn contains_part(&self, other: &Replay) -> bool {
-        if self.frame_count() > other.frame_count() {
-            let mut part = self.clone();
-            part.frames.truncate(other.frame_count());
-            part == *other
-        } else if self.frame_count() == other.frame_count() {
-            *self == *other
-        } else {
-            false
-        }
+        self.start_time == other.start_time
+            && self.start_seed == other.start_seed
+            && self.startup_events == other.startup_events
+            && self.frames.starts_with(&other.frames)
     }
 
     pub fn prefix_hash(&self, frame_count: usize) -> u64 {
@@ -303,15 +287,11 @@ impl Replay {
         }
 
         let count = frame_count.min(self.frames.len());
-        let mut hasher = DefaultHasher::new();
-        self.start_time.hash(&mut hasher);
-        self.start_seed.hash(&mut hasher);
-        self.startup_events.len().hash(&mut hasher);
-        for ev in &self.startup_events {
-            hash_event(ev, &mut hasher);
-        }
-        count.hash(&mut hasher);
-        for frame in &self.frames[..count] {
+        let mut cache = self.prefixes.0.lock().unwrap();
+        let blocks = (count / HASH_STRIDE).min(cache.len());
+        let start = blocks * HASH_STRIDE;
+        let mut hasher = if blocks == 0 { DefaultHasher::new() } else { cache[blocks - 1].clone() };
+        for (i, frame) in self.frames[start..count].iter().enumerate() {
             frame.mouse_x.hash(&mut hasher);
             frame.mouse_y.hash(&mut hasher);
             frame.inputs.hash(&mut hasher);
@@ -321,7 +301,18 @@ impl Replay {
             }
             frame.new_seed.hash(&mut hasher);
             frame.new_time.hash(&mut hasher);
+            if (i + 1) % HASH_STRIDE == 0 {
+                cache.push(hasher.clone());
+            }
         }
+        // Public startup fields can change independently of frame edits.
+        self.start_time.hash(&mut hasher);
+        self.start_seed.hash(&mut hasher);
+        self.startup_events.len().hash(&mut hasher);
+        for ev in &self.startup_events {
+            hash_event(ev, &mut hasher);
+        }
+        count.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -338,6 +329,48 @@ mod tests {
         assert_eq!(rep.frame_count(), 1);
         rep.insert_new_frame(0);
         assert_eq!(rep.frame_count(), 2);
+    }
+
+    #[test]
+    fn replay_prefix_checks_startup_and_frame_state() {
+        let mut part = Replay::new(1, 2);
+        part.new_frame();
+        let mut full = part.clone();
+        full.new_frame();
+        assert!(full.contains_part(&part));
+        assert!(!part.contains_part(&full));
+        part.start_seed += 1;
+        assert!(!full.contains_part(&part));
+        part.start_seed -= 1;
+        part.startup_events.push(Event::ShowMessage);
+        assert!(!full.contains_part(&part));
+        part.startup_events.clear();
+        part.frames[0].new_time = Some(42);
+        assert!(!full.contains_part(&part));
+    }
+
+    #[test]
+    fn cached_prefix_survives_edits_and_rewind() {
+        let mut r = Replay::new(1, 2);
+        for i in 0..800 { r.new_frame().mouse_x = i; }
+        let check = |r: &Replay| {
+            for n in [800, 255, 256, 511, 512, r.frame_count()] {
+                assert_eq!(r.prefix_hash(n), r.clone().prefix_hash(n));
+            }
+        };
+        check(&r);
+        r.get_frame_mut(255).unwrap().new_time = Some(3);
+        check(&r);
+        r.delete_frame(256);
+        check(&r);
+        r.insert_new_frame(0);
+        check(&r);
+        r.splice_frames(128, 300, &[]);
+        check(&r);
+        r.truncate_frames(257);
+        for _ in 0..300 { r.new_frame(); }
+        r.start_seed += 1;
+        check(&r);
     }
 
     #[test]

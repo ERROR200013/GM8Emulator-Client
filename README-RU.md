@@ -100,6 +100,12 @@ cargo +stable test -q -p gm8emulator game::replay
 cargo +stable test -q -p gm8emulator record_settings
 ```
 
+Обычные тесты не требуют FFmpeg. Чтобы отдельно проверить экспорт в MP4/MKV и декодирование Ogg, добавьте FFmpeg с кодировщиками libx264, AAC, FLAC и libvorbis в `PATH` и выполните:
+
+```powershell
+cargo +stable test --release -p gm8emulator --bin gm8emulator -- ::ffmpeg_ --ignored
+```
+
 ---
 
 ## Краткая инструкция по эксплуатации
